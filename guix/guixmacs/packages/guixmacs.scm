@@ -1,0 +1,114 @@
+;;; guixmacs --- Clean-slate Guile Scheme Emacs
+;;; SPDX-License-Identifier: GPL-3.0-or-later
+
+(define-module (guixmacs packages guixmacs)
+  #:use-module ((guix licenses) #:prefix license:)
+  #:use-module (gnu packages guile)
+  #:use-module (gnu packages pkg-config)
+  #:use-module (guix build-system gnu)
+  #:use-module (guix gexp)
+  #:use-module (guix packages)
+  #:use-module (guix utils)
+  #:use-module (guixmacs packages guile-whippet)
+  #:use-module (guixmacs packages tree-sitter)
+  #:use-module (srfi srfi-1)
+  #:export (make-guixmacs-package
+            guixmacs
+            guixmacs-whippet))
+
+(define %source-dir
+  (let ((this-file (or (current-filename)
+                       (string-append (getcwd)
+                                      "/guix/guixmacs/packages/guixmacs.scm"))))
+    (dirname (dirname (dirname (dirname this-file))))))
+
+(define (guixmacs-source-file? file _stat)
+  (let* ((prefix (string-append %source-dir "/"))
+         (rel (if (string-prefix? prefix file)
+                  (substring file (string-length prefix))
+                  file))
+         (base (basename file)))
+    (not (or (string=? rel ".git")
+             (string-prefix? ".git/" rel)
+             (string=? rel "build")
+             (string-prefix? "build/" rel)
+             (string=? base "result")
+             (string-prefix? "result-" base)
+             (string=? base ".guix-profile")
+             (string-prefix? ".guix-profile-" base)
+             (any (lambda (ext) (string-suffix? ext base))
+                  '(".o" ".d" ".so" ".a" ".go"))))))
+
+(define* (make-guixmacs-package #:key name guile-pkg fibers-pkg eff-ver whippet?)
+  (package
+    (name name)
+    (version "0.1.0-m0")
+    (source
+     (local-file %source-dir
+                 (string-append name "-checkout")
+                 #:recursive? #t
+                 #:select? guixmacs-source-file?))
+    (build-system gnu-build-system)
+    (native-inputs
+     (list pkg-config guile-pkg))
+    (inputs
+     (list guile-pkg
+           fibers-pkg
+           libtree-sitter-runtime
+           c-tree-sitter-c
+           c-tree-sitter-scheme))
+    (arguments
+     (list
+      #:make-flags
+      #~(list (string-append "PREFIX=" #$output)
+              (string-append "CC=" #$(cc-for-target))
+              (string-append "GUILE_PKG=" #$(if whippet? "guile-4.0" "guile-3.0"))
+              (string-append "BAKED_GUILE_LOAD_PATH="
+                             #$fibers-pkg "/share/guile/site/" #$eff-ver ":"
+                             #$output "/share/guile/site/" #$eff-ver)
+              (string-append "BAKED_GUILE_COMPILED_PATH="
+                             #$fibers-pkg "/lib/guile/" #$eff-ver "/site-ccache:"
+                             #$output "/lib/guile/" #$eff-ver "/site-ccache")
+              (string-append "TS_GRAMMAR_PATHS="
+                             #$c-tree-sitter-c "/lib/tree-sitter:"
+                             #$c-tree-sitter-scheme "/lib/tree-sitter"))
+      #:phases
+      #~(modify-phases %standard-phases
+          (delete 'configure)
+          (add-before 'build 'set-build-env
+            (lambda _
+              (setenv "GUILE_AUTO_COMPILE" "0")
+              #$@(if whippet?
+                     #~((setenv "GUILE_GC_OPTIONS"
+                                "heap-size-policy=growable,heap-size=32m,heap-expansiveness=2.5"))
+                     #~())))
+          (add-after 'make-dynamic-linker-cache 'verify-ld-so-cache
+            (lambda* (#:key outputs #:allow-other-keys)
+              (let ((cache (string-append (assoc-ref outputs "out")
+                                          "/etc/ld.so.cache")))
+                (unless (file-exists? cache)
+                  (error "expected per-application ld.so.cache was not generated"
+                         cache))))))))
+    (home-page "https://guix.gnu.org/")
+    (synopsis "Clean-slate Guile Scheme Emacs with non-reentrant C11 leaf microkernel")
+    (description
+     "guixmacs is a clean-slate, non-WebView, zero-Rust, zero-Elisp Scheme Emacs
+built on GNU Guile, Fibers, a pure-C11 leaf microkernel, and full-source
+bootstrappable GNU Guix packages.")
+    (license license:gpl3+)))
+
+(define-public guixmacs
+  (make-guixmacs-package
+   #:name "guixmacs"
+   #:guile-pkg guile-3.0-latest
+   #:fibers-pkg guile-fibers-3.0.11
+   #:eff-ver "3.0"
+   #:whippet? #f))
+
+(define-public guixmacs-whippet
+  (make-guixmacs-package
+   #:name "guixmacs-whippet"
+   #:guile-pkg guile-whippet
+   #:fibers-pkg guile-fibers-whippet
+   #:eff-ver "4.0"
+   #:whippet? #t))

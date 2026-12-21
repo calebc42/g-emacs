@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+VERSION ?= 0.1.0-m0
+PREFIX  ?= /usr/local
+DESTDIR ?=
+
+CC         ?= gcc
+PKG_CONFIG ?= pkg-config
+INSTALL    ?= install
+
+# --- Toolchain & Guile Matrix Auto-Detection (3.0 vs 4.0 wip-whippet) ---
+# Deferred safely so `make clean` works even outside `guix shell`.
+GUILE_PKG ?= $(shell $(PKG_CONFIG) --exists guile-4.0 2>/dev/null && echo guile-4.0 || \
+                     ($(PKG_CONFIG) --exists guile-3.0 2>/dev/null && echo guile-3.0 || echo MISSING))
+GUILE_EFF_VER := $(patsubst guile-%,%,$(GUILE_PKG))
+
+ifeq ($(GUILE_PKG),guile-4.0)
+  WHIPPET_FLAG := -DGUIXMACS_WHIPPET=1
+else
+  WHIPPET_FLAG := -DGUIXMACS_WHIPPET=0
+endif
+
+GUILE        ?= $(shell $(PKG_CONFIG) --variable=guile $(GUILE_PKG) 2>/dev/null || echo guile)
+GUILD        ?= $(shell $(PKG_CONFIG) --variable=guild $(GUILE_PKG) 2>/dev/null || echo guild)
+GUILE_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GUILE_PKG) 2>/dev/null)
+GUILE_LIBS   := $(shell $(PKG_CONFIG) --libs $(GUILE_PKG) 2>/dev/null)
+
+TS_CFLAGS := $(shell $(PKG_CONFIG) --cflags tree-sitter 2>/dev/null)
+TS_LIBS   := $(shell $(PKG_CONFIG) --libs tree-sitter 2>/dev/null)
+
+# Optional store paths baked into bin/guixmacs by Guix (avoids outer shell wrapper)
+BAKED_GUILE_LOAD_PATH     ?=
+BAKED_GUILE_COMPILED_PATH ?=
+TS_GRAMMAR_PATHS          ?=
+
+# --- Install Layout (always under $(PREFIX), never Guile's store prefix) ---
+BINDIR           := $(PREFIX)/bin
+LIBDIR           := $(PREFIX)/lib
+BUNDLE_DIR       := $(LIBDIR)/guixmacs
+GUILE_SITE_DIR   := $(PREFIX)/share/guile/site/$(GUILE_EFF_VER)
+GUILE_CCACHE_DIR := $(LIBDIR)/guile/$(GUILE_EFF_VER)/site-ccache
+GUILE_EXT_DIR    := $(LIBDIR)/guile/$(GUILE_EFF_VER)/extensions
+
+# --- Directories & Sources ---
+BUILD_DIR    := build
+OBJ_DIR      := $(BUILD_DIR)/obj
+CCACHE_DIR   := $(BUILD_DIR)/ccache
+SCM_DIR      := scm
+
+KERNEL_SRCS  := $(sort $(wildcard c/kernel/*.c))
+KERNEL_OBJS  := $(patsubst c/kernel/%.c,$(OBJ_DIR)/kernel/%.o,$(KERNEL_SRCS))
+KERNEL_LIB   := $(BUILD_DIR)/libguixmacs-kernel.so
+
+LAUNCHER_SRC := c/launcher/main.c
+LAUNCHER_OBJ := $(OBJ_DIR)/launcher/main.o
+LAUNCHER_BIN := $(BUILD_DIR)/guixmacs
+
+SCM_SRCS     := $(sort $(shell find $(SCM_DIR)/guixmacs -name '*.scm' 2>/dev/null))
+SCM_GOS      := $(patsubst $(SCM_DIR)/%.scm,$(CCACHE_DIR)/%.go,$(SCM_SRCS))
+CORE_GO      := $(BUILD_DIR)/core.go
+
+TS_SMOKE_BIN := $(BUILD_DIR)/test-treesitter-smoke
+
+# --- Strict C11 & Guile Compiler Flags ---
+BASE_CFLAGS := -std=c11 -O2 -g -D_GNU_SOURCE \
+               -Wall -Wextra -Werror -Wpedantic -Wshadow \
+               -MMD -MP
+KERNEL_CFLAGS   := $(BASE_CFLAGS) -fPIC $(GUILE_CFLAGS) -Ic/kernel \
+                   $(WHIPPET_FLAG) \
+                   -DGUIXMACS_VERSION='"$(VERSION)"'
+LAUNCHER_CFLAGS := $(BASE_CFLAGS) $(GUILE_CFLAGS) $(TS_CFLAGS) -Ic/kernel \
+                   $(WHIPPET_FLAG) \
+                   -DGUIXMACS_VERSION='"$(VERSION)"' \
+                   -DGUIXMACS_GUILE_EFF_VER='"$(GUILE_EFF_VER)"' \
+                   -DGUIXMACS_BAKED_LOAD_PATH='"$(BAKED_GUILE_LOAD_PATH)"' \
+                   -DGUIXMACS_BAKED_COMPILED_PATH='"$(BAKED_GUILE_COMPILED_PATH)"'
+
+GUILD_FLAGS := -O2 \
+               -Warity-mismatch \
+               -Wunbound-variable \
+               -Wunused-variable \
+               -Wshadowed-toplevel
+
+# --- Primary Targets ---
+.PHONY: all check check-invariants check-unit check-treesitter check-stress \
+        bench-boot install clean print-config check-toolchain
+
+all: check-toolchain $(KERNEL_LIB) $(LAUNCHER_BIN) $(SCM_GOS) $(CORE_GO)
+
+check-toolchain:
+	@if [ "$(GUILE_PKG)" = "MISSING" ]; then \
+	  echo "ERROR: Neither guile-4.0 nor guile-3.0 found via pkg-config." >&2; \
+	  echo "Hint: enter development shell with 'guix shell -D -f guix.scm'" >&2; \
+	  exit 1; \
+	fi
+	@if [ -z "$(TS_LIBS)" ]; then \
+	  echo "ERROR: tree-sitter.pc not found via pkg-config." >&2; \
+	  exit 1; \
+	fi
+
+# C11 Kernel Shared Library
+$(OBJ_DIR)/kernel/%.o: c/kernel/%.c | $(OBJ_DIR)/kernel
+	$(CC) $(KERNEL_CFLAGS) $(CFLAGS) -c $< -o $@
+
+$(KERNEL_LIB): $(KERNEL_OBJS) | $(BUILD_DIR)
+	$(CC) -shared -Wl,-soname,libguixmacs-kernel.so $(LDFLAGS) \
+	      -o $@ $(KERNEL_OBJS) $(GUILE_LIBS) -lpthread
+
+# C11 ELF Launcher (triggers Guix make-dynamic-linker-cache)
+$(LAUNCHER_OBJ): $(LAUNCHER_SRC) | $(OBJ_DIR)/launcher
+	$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) -c $< -o $@
+
+$(LAUNCHER_BIN): $(LAUNCHER_OBJ) $(KERNEL_LIB) | $(BUILD_DIR)
+	$(CC) $(LDFLAGS) -o $@ $(LAUNCHER_OBJ) \
+	      -L$(BUILD_DIR) -Wl,-rpath,$(LIBDIR) \
+	      -lguixmacs-kernel $(GUILE_LIBS) \
+	      -Wl,--no-as-needed $(TS_LIBS) -Wl,--as-needed -lpthread
+
+# Per-module Scheme .go compilation (for REPL/dev)
+$(CCACHE_DIR)/guixmacs/utf8.go: $(CCACHE_DIR)/guixmacs/result.go $(CCACHE_DIR)/guixmacs/kernel/raw.go
+$(CCACHE_DIR)/guixmacs/kernel/reactor.go: $(CCACHE_DIR)/guixmacs/result.go $(CCACHE_DIR)/guixmacs/kernel/raw.go
+$(CCACHE_DIR)/guixmacs/kernel/pool.go $(CCACHE_DIR)/guixmacs/kernel/pty.go: $(CCACHE_DIR)/guixmacs/utf8.go $(CCACHE_DIR)/guixmacs/kernel/reactor.go
+
+$(CCACHE_DIR)/%.go: $(SCM_DIR)/%.scm $(KERNEL_LIB)
+	@mkdir -p $(dir $@)
+	GUILE_AUTO_COMPILE=0 \
+	GUILE_LOAD_PATH="$(CURDIR)/$(SCM_DIR)$${GUILE_LOAD_PATH:+:$$GUILE_LOAD_PATH}" \
+	GUILE_LOAD_COMPILED_PATH="$(CURDIR)/$(CCACHE_DIR)$${GUILE_LOAD_COMPILED_PATH:+:$$GUILE_LOAD_COMPILED_PATH}" \
+	GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}" \
+	LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
+	$(GUILD) compile $(GUILD_FLAGS) -o $@ $<
+
+# Consolidated single-file core.go ELF bytecode archive
+$(CORE_GO): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/bundle-go.scm $(KERNEL_LIB) | $(BUILD_DIR)
+	GUILE_AUTO_COMPILE=0 \
+	GUILE_LOAD_PATH="$(CURDIR)/$(SCM_DIR)$${GUILE_LOAD_PATH:+:$$GUILE_LOAD_PATH}" \
+	GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}" \
+	LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
+	$(GUILE) --no-auto-compile tools/bundle-go.scm $(SCM_DIR)/manifest.scm $(SCM_DIR) $@
+
+# Pure-C11 Tree-sitter Smoke Test Binary
+$(TS_SMOKE_BIN): tests/test-treesitter-smoke.c | $(BUILD_DIR)
+	$(CC) $(BASE_CFLAGS) $(TS_CFLAGS) $(CFLAGS) $(LDFLAGS) \
+	      -o $@ $< $(TS_LIBS) -ldl
+
+# Verification Targets (in-tree LD_LIBRARY_PATH; zero build-dir rpath leak)
+RUN_ENV = GUILE_AUTO_COMPILE=0 \
+          GUIXMACS_CORE_GO="$(CURDIR)/$(CORE_GO)" \
+          LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
+          GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}"
+
+check: check-invariants check-unit check-treesitter check-stress
+
+check-invariants: $(KERNEL_LIB)
+	bash tests/test-static-invariants.sh $(KERNEL_LIB)
+
+check-unit: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-kernel.scm
+
+check-treesitter: $(TS_SMOKE_BIN)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(TS_SMOKE_BIN)
+
+check-stress: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-fibers-stress.scm
+
+bench-boot: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(GUILE) --no-auto-compile tests/bench-boot.scm $(LAUNCHER_BIN)
+
+# Install Target (Guix-compatible DESTDIR + PREFIX)
+install: all
+	$(INSTALL) -d "$(DESTDIR)$(BINDIR)" \
+	              "$(DESTDIR)$(LIBDIR)" \
+	              "$(DESTDIR)$(BUNDLE_DIR)" \
+	              "$(DESTDIR)$(GUILE_EXT_DIR)" \
+	              "$(DESTDIR)$(GUILE_SITE_DIR)" \
+	              "$(DESTDIR)$(GUILE_CCACHE_DIR)"
+	$(INSTALL) -m 0755 $(LAUNCHER_BIN) "$(DESTDIR)$(BINDIR)/guixmacs"
+	$(INSTALL) -m 0755 $(KERNEL_LIB) "$(DESTDIR)$(LIBDIR)/libguixmacs-kernel.so"
+	$(INSTALL) -m 0644 $(CORE_GO) "$(DESTDIR)$(BUNDLE_DIR)/core.go"
+	ln -sf ../../../libguixmacs-kernel.so "$(DESTDIR)$(GUILE_EXT_DIR)/libguixmacs-kernel.so"
+	@for f in $(SCM_SRCS); do \
+	  rel=$${f#$(SCM_DIR)/}; \
+	  $(INSTALL) -D -m 0644 "$$f" "$(DESTDIR)$(GUILE_SITE_DIR)/$$rel"; \
+	done
+	@for f in $(SCM_GOS); do \
+	  rel=$${f#$(CCACHE_DIR)/}; \
+	  $(INSTALL) -D -m 0644 "$$f" "$(DESTDIR)$(GUILE_CCACHE_DIR)/$$rel"; \
+	done
+
+# Directories & Utilities
+$(BUILD_DIR) $(OBJ_DIR)/kernel $(OBJ_DIR)/launcher:
+	@mkdir -p $@
+
+print-config:
+	@echo "VERSION          = $(VERSION)"
+	@echo "PREFIX           = $(PREFIX)"
+	@echo "CC               = $(CC)"
+	@echo "GUILE_PKG        = $(GUILE_PKG)"
+	@echo "GUILE_EFF_VER    = $(GUILE_EFF_VER)"
+	@echo "WHIPPET_FLAG     = $(WHIPPET_FLAG)"
+	@echo "GUILE            = $(GUILE)"
+	@echo "GUILD            = $(GUILD)"
+	@echo "GUILE_SITE_DIR   = $(GUILE_SITE_DIR)"
+	@echo "GUILE_CCACHE_DIR = $(GUILE_CCACHE_DIR)"
+	@echo "GUILE_EXT_DIR    = $(GUILE_EXT_DIR)"
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+-include $(wildcard $(OBJ_DIR)/kernel/*.d $(OBJ_DIR)/launcher/*.d)

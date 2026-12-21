@@ -1,0 +1,20 @@
+# Build outputs
+/build/
+*.o
+*.d
+*.so
+*.so.*
+*.a
+*.go
+
+# Guix / local dev profiles
+.guix-profile
+.guix-profile-*
+result
+result-*
+
+# Editor / OS clutter
+*~
+\#*#
+.\#*
+.DS_Store

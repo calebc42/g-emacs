@@ -1,0 +1,468 @@
+﻿Clean-Slate Scheme Emacs: Final Architectural and GNU Guix Full-Source Feasibility Study
+Building a clean-slate, non-WebView, zero-Rust, zero-Elisp Scheme Emacs that adheres strictly to Software Freedom and GNU Guix full-source bootstrappability while sustaining 120 Hz (8.33 ms) interactive responsiveness is feasible when structured around an estimated ~35,300-SLOC desktop/terminal target budget split into an 87.3% pure Guile 3 Scheme core (~30,800 SLOC) and a 12.7% non-reentrant C11 leaf microkernel (~4,500 SLOC), reserving pure Java (~2,200 SLOC via Gradle-free javac + d8/dx) exclusively for an optional Android target1. Dropping Emacs Lisp backward compatibility eliminates the 1,393 built-in primitives, #x3FFFFF raw-byte character extensions, mutable case tables, #nil truthiness shims, and mid-redisplay C-to-Lisp reentrancy (xdisp.c invoking safe_eval and eval_sub) that slowed or stalled prior efforts including Guile-Emacs, Gypsum, Remacs, and emacs-ng3. Concurrently, retiring the Jetpacs and EBP codebases removes their unbootstrappable Kotlin Multiplatform, Gradle Wrapper, and durable Room/SQLite outbox dependencies8, while preserving their four core architectural lessons: pure deterministic UI builders separated from side-effecting actions, Foundation-versus-design-token separation, declarative semantic accessibility trees, and standalone data-file contracts when optional remote companions are attached10.
+Three findings from 2025–2026 systems and distribution audits anchor every architectural boundary in this design:
+1. Guix Bootstrap Purity Disfavors Desktop JVM Hosts Under Zero-Rust Rules: Guile 3 and all required C11 native libraries (wayland, pixman, harfbuzz, freetype, fontconfig, fribidi/sheenbidi, and the pure-C libtree-sitter runtime split from its Rust CLI) compile from source atop Guix's 357-byte hex0-seed and C/Mes bootstrap chain15. By contrast, a July 2026 reachability audit of Guix's openjdk-25 closure shows that bootstrapping Java requires 876 dedicated JDK-bootstrap derivations across 19 sequential JDK builds and transitively pulls rustc into its build graph via IcedTea 8 → GTK 2 → Mesa → rust-bindgen, while Project Wakefield (WLToolkit) remains unmerged in mainline OpenJDK 25 and Kotlin/Gradle remain unbootstrappable in Guix11.
+2. Wayland wl_shm + Pixman Avoids WSL2/WSLg's Severe vGPU Readback Bottleneck: Diagnostic benchmarks reported in microsoft/wslg#1498 on Windows 11 (WSLg 1.0.79) show that hardware-accelerated OpenGL (Mesa d3d12) and Vulkan (Dozen) incur a synchronous GPU-to-CPU system-memory readback (util_copy_rect) across the VM boundary costing 106–153 ms per frame at 640×480 (7–9 FPS) and 327–359 ms at 1280×720 (~2.8 FPS), capping 1080p throughput around ~7 FPS even with 32 worker threads21. Conversely, CPU damage-tracked Wayland wl_shm rendering bypasses vGPU readback completely, publishing dirty regions into WSLg's SectionFs shared memory in ~0.16 ms21 and matching 64×32 tile-hashed software rendering benchmarks that complete single-line Wayland updates in 0.27–0.56 ms22.
+3. Generational Whippet GC + Batched Non-Reentrant gsubr Calls Fit Comfortably Inside 120 Hz: Synthesizing component benchmarks into an analytical frame-budget model indicates that combining Andy Wingo's embeddable C11 Whippet collector (0.256 ms median and 0.272 ms p95 minor pauses measured in April 2026 Wastrel/Hoot native-C runs, targeting Guile 4.0 via wip-whippet)23, a macro-compiled pure-Guile Compose runtime, persistent SumTree ropes with 1.05 ns C11 u128 bitmask lookups25, and a single batched bytevector scene handoff yields projected 4K single-line edit latencies of 1.10 ms on Linux Wayland and 1.29 ms on WSL2/WSLg—under 16% of the 8.33 ms 120 Hz budget (caveated by the absence of end-to-end benchmarks until the clean-slate prototype is assembled)2.
+1. GNU Guix Full-Source Bootstrappability and Toolchain Audit
+Full-source bootstrappability in GNU Guix requires that every compiler, build tool, virtual machine, and system library in the transitive build graph (guix graph -t bag-emerged) trace back to human-auditable source code and minimal binary seeds without opaque prebuilt blobs15. As documented by the Guix project in April 2023, Guix roots its package graph of over 22,000 nodes in bootstrap-seeds, starting from a 357-byte hex0-seed x86 program (232 KiB total seed footprint across fewer than 500 lines of commented hand-written assembly)15. From hex0, stage0-posix builds hex1 → catm → hex2 → M0 → cc_x86 → M1 → M2 → M2-Planet, which compiles GNU Mes (mes-boot 0.24.2, a ~5,000-line simple C Scheme interpreter paired with the Scheme-authored MesCC C compiler)15. Mes and MesCC then compile tcc-boot and bootstrappable-tcc, bringing up GNU Make, binutils-mesboot, glibc-mesboot 2.2.5, gcc-core-mesboot 2.95.3, and gcc-mesboot 4.9.4 (with RISC-V support backported to GCC 4.6.5 and bootstrappable-tcc to circumvent GCC 4.8.0's C++ circularity and glibc 2.28's Python build requirement)15. As audited by Guix contributor Simon Tournier, the only remaining binary driver alongside bootstrap-seeds is guile-bootstrap (an uncompressed 14 MiB static guile-2.0.9 binary plus static tar, bash, mkdir, and xz helpers totaling under 20–25 MiB, slated for replacement as Mes and gash-boot mature)—avoiding the >450 MiB opaque bootstrap seeds that still underlie non-C ecosystems such as Haskell (ghc, affecting 2,181 Guix packages) and modern OCaml15.
+  
+
+1.1 Guile 3.0 and Whippet Generational GC Audit
+GNU Guile 3.0 is Guix's own host runtime, powering all package derivations and GNU Shepherd 1.0 system services while occupying 53.2 MiB self and 132.8 MiB total store closure (compared to 182.9 MiB for emacs-minimal, 859.7 MiB for full GUI emacs, and a 450 MiB transitive closure increase whenever webkitgtk / WebEngine is enabled)28. Guile 3 achieves just-in-time native code generation without LLVM or C++ compiler dependencies through Lightening, an embedded pure-C machine-code emitter paired with ahead-of-time compilation into custom ELF .go bytecode objects33. In community Lisp comparisons (sema-lang), Guile 3 executes idiomatic workloads roughly 3.2× faster than byte-compiled Emacs Lisp (5,009 ms vs 16,147 ms, while trailing native-code Chez Scheme at 2,421 ms by ~2.1× and SBCL at 3,025 ms by ~1.7×; informal single-run R7RS geometric means on draketo.de place Guile ~2.5× behind Chez)36. While GNU Emacs's libgccjit-based native-comp narrows raw Elisp microbenchmark execution gaps (2.3×–42× speedup over Elisp bytecode per Corallo et al.), single-threaded C/Elisp synchronization continues to bottleneck UI latency38.
+Historically, Guile 3.0's main runtime limitation for high-refresh interactive UIs has been its reliance since 2008 on the conservative Boehm-Demers-Weiser garbage collector (BDW-GC), which cannot compact fragmented memory, exhibits higher baseline heap overhead, and scales poorly across concurrent mutator threads24. Between 2023 and 2026, Guile co-maintainer Andy Wingo developed Whippet, a zero-dependency C11 embeddable garbage-collection library specialized at compile time to Guile's object layout24. Whippet's Mostly-Marking Collector (mmc) pairs an Immix-derived Nofl ("no free-list") space for allocations under 8,192 bytes (using fast thread-local bump-pointer allocation into sweepable holes) with an mmap-backed Large Object Space (lospace)44. By storing mark state in an external side table (1 byte per 16 payload bytes, bounding mark metadata to 6.25% and total Nofl overhead to ~12%), Whippet preserves Guile's two-word (16-byte) Scheme pairs without object-header inflation42. Objects ambiguously referenced from the C stack or registers are conservatively pinned in place, whereas precise heap edges support opportunistic block evacuation, parallel tracing (7.6× speedup on 8 workers in nboyer-4 vs 5.4× for BDW-GC), lock-free ephemeron weak hash tables, and sticky-mark generational collection via aligned XOR field-logging write barriers42.
+Engineering against Whippet requires accounting for both its measured gains and its integration maturity as of late 2026. In FOSDEM '25 and arXiv (2503.16971) benchmarks, Whippet delivered 20–40% throughput gains and ran in 30–50% smaller heaps than BDW-GC, though Wingo documented two edge cases: on the earley benchmark at a tight 1.5× heap multiplier, mmc suffered 6× higher CPU overhead than BDW-GC (cut in half by adding just 10% heap headroom)42, and during Guile bootstrap under non-evacuating 1.75× growable-heap sizing, alternating 16-byte objects and 16-byte holes livelocked a 7,072-byte vector allocation46. In April 2026 benchmarks of Whippet's --gc=stack-conservative-parallel-generational-mmc mode running Wingo's Wastrel/Hoot native-C Scheme target, GC stops averaged a 0.256 ms median and 0.272 ms p95 pause across 281 minor collections, with 3 major collections peaking at 7.168 ms23. Because wip-whippet (~350 commits adding ~18.5 KLOC and removing ~3 KLOC in libguile, refactoring scm_trace_object and pending automatic weak-table resizing) is scheduled for incremental merge toward Guile 4.0 rather than shipping enabled in stock Guile 3.0.x24, our Guix build definition supports stock Guile 3.0 (BDW-GC) as a fallback while targeting a guile-whippet package variant configured with a 2.5× heap multiplier (GUILE_GC_OPTIONS=heap-size=32M,heap-size-multiplier=2.5) to prevent tight-heap fragmentation and deferring opportunistic major compactions to idle frame intervals so ~7.2 ms major pauses do not collide with active typing. All C11 leaf modules strictly avoid storing SCM pointers in malloc structs or holding SCM arrays on deep C stacks, preventing conservative block pinning42.
+1.2 C11 System Libraries and Severing Rust from Tree-Sitter
+Every native dependency required by our display, typography, input, and syntax microkernel compiles from source in GNU Guix on top of the Mes/GCC bootstrap chain with zero Rust, WebAssembly, or Python runtime dependencies:
+
+
+Subsystem / Library
+	Language Standard
+	Upstream & Guix Provenance
+	Role & Bootstrap Isolation Rule
+	GNU Guile 3.0 / wip-whippet
+	C99/C11 + Scheme
+	Official Guix core (gnu/packages/guile.scm, 53.2 MiB self)30
+	Core VM, compiler tower, Lightening pure-C JIT, Fibers concurrency, macro Compose runtime33
+	wayland + wayland-protocols
+	C99
+	Official Guix (wayland-1.22.0+); pure-C wayland-scanner49
+	Client protocol (wl_shm, xdg-shell, wp_fractional_scale_v1, wp_viewporter, zwp_text_input_v3)50
+	libxkbcommon
+	C99
+	FSF-Free standard Wayland keyboard library in Guix52
+	XKB keymap compilation, dead-key compose state, modifier translation
+	pixman (0.46.4)
+	C99 + SIMD
+	Official Guix (pixman-0.46.4)53
+	SIMD (AVX2/scalar) rectangle fills, clip regions, A8/subpixel/BGRA32 glyph compositing22
+	harfbuzz (15.2.0)
+	C++11 (Pure C ABI)
+	Old-MIT license; in Guix (harfbuzz)53
+	OpenType/AAT/USE shaping (libharfbuzz), COLRv1 (libharfbuzz-raster), optional Slug (libharfbuzz-gpu)57
+	freetype (2.13.3) + fontconfig
+	C99
+	Official Guix (freetype-2.13.3, fontconfig-minimal)53
+	TrueType/CFF hinting & autohinting, LCD subpixel filtering, system font alias fallback59
+	fribidi (1.0.12) / sheenbidi (3.1.0)
+	C99 / Pure C11
+	fribidi (LGPLv2.1+) in Guix61; sheenbidi (3.1.0) in Debian Main62
+	UAX #9 bidirectional paragraph/line reordering; sheenbidi uses only 4 stdc headers (145 KB dev)63
+	libtree-sitter (Split C Runtime)
+	Pure ISO C11
+	Expat (MIT) license; pure-C runtime in gnu/packages/tree-sitter.scm16
+	Split C11 derivation (lib/src/lib.c) + pre-generated src/parser.c compiled directly via gcc -shared65
+	guile-ac-d-bus (1.0.0-beta.0)
+	100% Scheme (R6RS)
+	Official Guix package; used by Guix gnu/build/dbus-service.scm67
+	Pure-Scheme D-Bus wire protocol marshalling for AT-SPI2 accessibility & desktop portals68
+	Two explicit packaging guards keep this C11 closure strictly zero-Rust. First, HarfBuzz 14–15 introduced optional experimental integrations with HarfRust and Fontations70; our Guix recipe leaves both disabled so libharfbuzz builds purely with its native C++11 OpenType/AAT shapers behind its permanent hb.h C ABI guarantee56. Second, upstream Guix's tree-sitter / tree-sitter-cli (0.25.3) package bundles the Rust-authored CLI tool (triggering Guix's mrustc → rustc bootstrap chain) and invokes tree-sitter test / Node.js to regenerate parser.c from grammar.js16. However, Tree-sitter's runtime library (lib/src/lib.c) is 100% dependency-free ISO C, and upstream grammar tarballs commit pre-generated C source files (src/parser.c and optional src/scanner.c)16. Defining a split libtree-sitter-runtime Guix package that compiles lib/src/lib.c with GCC and a c-tree-sitter-grammar rule (gcc -std=c11 -O2 -shared -fPIC -I./src src/parser.c src/scanner.c -o libtree-sitter-<lang>.so) completely severs rustc, cargo, and node from the editor's build graph65. Similarly, for bidirectional text, fribidi@1.0.12 is immediately available in official Guix61, while sheenbidi@3.1.0 (packaged in Debian Main and requiring only stddef.h, stdint.h, stdlib.h, and string.h plus UAX #24 script-run location) can be added as a trivial 20-line cmake-build-system or gnu-build-system Guix package62.
+1.3 Pure Java 25 and Gradle-Free Android Audit in GNU Guix
+GNU Guix is one of the very few distributions to achieve a full-source bootstrap of OpenJDK 25 without binary JDK tarballs18. The bootstrap chain starts from jikes 1.22 (written in C++), compiles GNU Classpath 0.93, brings up JamVM 1.5.1 (written in C), builds vintage Ant and ecj, rebuilds GNU Classpath 0.99, compiles IcedTea 2.6.13 (OpenJDK 7) → IcedTea 3.19.0 (OpenJDK 8) → OpenJDK 9, and then climbs 16 sequential single-version JDK rungs (9 → 10 → … → 24 → 25)18.
+Despite this achievement, a July 2026 reachability analysis of Guix's openjdk-25 derivation graph (3,556 total closure derivations) highlights three obstacles to using Java 25 as a primary desktop host under our constraints18. First, 876 derivations (spanning 14 pre-JDK tool rungs and 19 complete JDK builds) exist solely to bootstrap Java18. Second, IcedTea 8 in that chain depends on GTK 2, which pulls in Mesa, which requires rust-bindgen, leaking rustc into OpenJDK 25's build closure unless a custom headless IcedTea 8 bootstrap variant is maintained18. Third, OpenJDK's Project Wakefield (WLToolkit, JDK-8281970)—which provides native Java Wayland and Vulkan rendering—lives in the separate wakefield (jdk25-wayland) repository and JetBrains Runtime (JBR 2026.1–2026.3) rather than mainline OpenJDK 25, meaning stock Guix openjdk-25 still defaults to X11/XWayland (XAWT) unless patched with the Wakefield tree19.
+In contrast, Kotlin and Gradle cannot be bootstrapped from source in Guix. Gradle requires a prior Gradle binary, Groovy, Scala (whose initial bootstrap depended on proprietary software), and Kotlin; Kotlin circularly requires Kotlin and Gradle11. As documented in Guix issue #70886, Julien Lepiller's guix-android effort built kotlin 1.0.0, but the very next compiler version failed to self-host, leaving Guix without a gradle-build-system17.
+For optional Android packaging, GNU Emacs's java/INSTALL and java/Makefile.in establish a clean, Gradle-free pure-Java pattern: compiling pure .java sources with a Java 7-compatible OpenJDK javac against android.jar (Android 17 / API level 37), converting .class files into DEX bytecode via d8 (or dx), packaging manifests and resources with aapt/aapt2, bundling cross-compiled C .so libraries built with Android NDK r27+ (required for 16 KB kernel page sizes on Android 15+ aarch64/x86_64), and signing with apksigner1. Within Guix, Lepiller's (android build soong-build-system) uses a pure-Guile (ice-9 peg) parser to translate AOSP .bp Blueprint files into Makefiles (stripping AOSP's prebuilt binaries) and has already built aapt, aapt2, apksigner, dx, aidl, zipalign, and adb from source79. Because d8 and an API-37 android.jar stub were not yet confirmed as finished packages in guix-android79, our optional Android target keeps its Java source compatible with Java 7/8 classfiles so it can build either against Guix's source-built dx + AOSP android.jar stubs or against Debian/F-Droid's free Android SDK (d8 + android-37 android.jar, as recommended in Emacs java/INSTALL1).
+2. Maximizing the Pure Guile Scheme Core (~87% Scheme)
+Prior Emacs rewrites demonstrate the cost of mixing C throughout the editor's control flow or retaining Elisp's global state. Incremental ports—Ken Raeburn's and Robin Templeton's Guile-Emacs (Lisp_Object → SCM smobs), Remacs (642 of 1,465 C DEFUNs ported to Rust before stalling), emacs-ng (Deno/V8 worker threads isolated from sequential Elisp), and Neomacs (replacing ~300 KLOC of C with an LLM-accelerated multi-crate Rust workspace while chasing 100% MELPA compatibility)—inherit Emacs's ~500 un-redefinable dual C/Lisp functions, global obarray/buffer locks, and string/marker translation overhead3. Meanwhile, pure-Scheme clones such as Gypsum and xpusostomos/schemacs validated Guile 3's ergonomics for daily editing, but binding directly to GTK3 via Guile-GI (GObject Introspection) produced C-level crashes with zero Scheme stack traces4.
+Abandoning Elisp and retiring the Jetpacs/EBP codebases allows a clean unidirectional inversion: Guile 3 Scheme owns all mutable state, buffer trees, reactive UI composition, layout geometry, concurrency, accessibility, and terminal rendering (~87.3% of desktop/TTY SLOC), while the C11 microkernel (~12.7% of SLOC) acts strictly as a stateless, non-reentrant leaf accelerator with zero C-to-Scheme upcalls2. From the retired Jetpacs and EBP proofs of concept, we carry forward four architectural rules without importing a line of their code: (1) composable builders are pure, deterministic functions of state while all side effects live in Actions or Fiber producers12; (2) (emacs ui foundation) owns toolkit-neutral layout/focus primitives separated from (emacs ui design) semantic style tokens10; (3) accessibility semantics attach directly to UI nodes (with-semantics, collections, bounded actions)10; and (4) any remote companion wire vocabulary is projected from a standalone data schema (contract.scm) with a tolerant unknown-tag handler and opaque buffer revision IDs—avoiding Cash App Redwood's code-annotated schema fragility (51.6% purely additive commits vs 65.3% for standalone data schemas, and client crashes from ProtocolMismatchHandler.Throwing)13.
+
+
+Architectural Tier
+	Target SLOC Share
+	Core Subsystems Owned
+	Unidirectional Boundary & Continuation-Barrier Rule
+	Pure Guile 3 Scheme Core
+	~30,800 SLOC (87.3%)
+	Snapshot MVCC state, macro-compiled SlotTable Compose runtime, Modifier.Node & single-pass Flex/Box layout, persistent SumTree rope & 5-stage DisplayMap, Fibers actor/epoll scheduler, Mosaic POSIX TTY Applier (-nw), pure-Scheme AT-SPI2 D-Bus (guile-ac-d-bus), modes & LSP/Git porcelain2
+	Runs 100% inside Guile VM frames; delimited continuations (abort-to-prompt) suspend and resume freely across all I/O and background actors3.
+	Non-Reentrant Leaf Boundary
+	Zero glue state
+	Compiled scm_c_define_gsubr leaf calls (bytevector / Foreign Object handles) downward; non-blocking Linux epoll / eventfd / signalfd readiness upward48
+	Zero C-to-Scheme callbacks (scm_call_*) anywhere—eliminating accidental C-stack continuation barriers and Guile-GI segfaults4.
+	C11 Native Microkernel
+	~4,500 SLOC (12.7%)
+	u128 chunk bitmask gsubrs (~250), non-reentrant libtree-sitter TSInput cursor (~500), epoll/eventfd/PTY/thread-pool syscall leaves (~650), Fontconfig + SheenBidi/FriBidi + HarfBuzz + FreeType 2-tier cache (~1,450), Wayland wl_shm + 64×32 Pixman tile workers (~1,650)2
+	Stateless or arena-owned C11 execution; returns immediately to Scheme caller or signals eventfd from background pthread workers2.
+	Optional Android Pure-Java Leaf
+	+~2,200 SLOC (Optional)
+	Gradle-free javac + d8/dx Activity, RenderNode/Canvas, MeasuredText/StaticLayout (Minikin), InputConnection IME, TalkBack AccessibilityNodeProvider, SAF VFS1
+	Consumes single-call direct ByteBuffer JNI frame batches (in-process) or contract.scm S-expression frames (remote daemon mode)2.
+	2.1 Macro-Compiled Compose Runtime in Pure Guile
+Jetpack Compose avoids Virtual-DOM tree allocation and full-tree diffing by pairing an UI-agnostic Compose Runtime (SlotTable, Snapshot, Applier) with a Kotlin compiler IR plugin that injects $composer and $changed bitmasks into @Composable functions95. In Guile 3, we achieve the same compilation transform without external compiler plugins by using Guile's Chez-derived procedural syntax-case expander, (syntax-source x) source-location extraction, and (system syntax) binding analysis98.
+When expanding a (define-composable (StatusLine buf-name line col #:key (modified? #f)) ...) form, the macro computes a deterministic 31-bit integer group key from (syntax-source stx) (filename, line, column), appends implicit $composer and $changed fixnum parameters, and emits a bitwise skip preamble directly into Guile Tree-IL95. Each argument occupies 2 bits in $changed encoding change certainty and stability95. Because all idiomatic values in our Scheme core—strings, symbols, fixnums, immutable define-immutable-record-type structs, and persistent SumTree snapshots—are deeply immutable, pointer identity (eq?) guarantees structural stability in    time, avoiding Compose's common java.util.List instability trap that forces unnecessary recompositions95. When inputs match stored slots and no observed Snapshot state inside the scope is dirty, (composer-skip-to-group-end! $composer) jumps the cursor past the entire group in    with zero allocations88. Inline layout containers (Row, Column, Box) expand to start-replace-group! rather than allocating a RecomposeScope, allowing Guile 3.0.8+'s cross-module inliner (peval) and 3.0.5+'s case table-dispatch pass to compile UI builders into tight fixnum code34.
+The SlotTable mirrors Compose's flattened two-array gap-buffer layout88. A packed SRFI-4 s32vector (groups) stores 5 int32 fields (20 bytes) per group—key, group-info (bitflags for Node, Data, and mark bits), parent-anchor, group-size (slot span), and data-anchor (gap-adjusted offset into slots)—while a companion Scheme vector (slots) holds positional remember caches, RecomposeScope closures, Applier node handles, and persistent CompositionLocal maps88. Because tree traversal proceeds sequentially, gap shifts are rare and local insertions/deletions at the active gap execute in   88. Composition operates in two phases88: Phase 1 reads the SlotTable inside a read-only Snapshot and records deferred operations (insert-bottom-up, remove, move, update-modifier, side-effect) into a ChangeList without touching live UI nodes. If urgent user input arrives mid-frame, Phase 1 can be safely aborted and restarted; otherwise, Phase 2 (apply-changes!) flushes the ChangeList atomically into the active Applier88. Large lists and multi-megabyte buffers use SubcomposeLayout and LazyLayout group-reuse pools so scrolling recycles parked groups rather than rebuilding subtrees96.
+Reactive state is governed by a pure-Guile Snapshot MVCC engine95. Active snapshot visibility is tracked by a SnapshotIdSet bit-packing the 128 most recent snapshot IDs into two 64-bit integers for    lookups (falling back to a sorted s64vector only for older background snapshots)102. Each StateObject heads a singly-linked list of pooled StateRecord nodes (snapshot-id, value, next)—reusing obsolete records in-place (assign!) on copy-on-write rather than allocating or deleting nodes101. Reads consult (current-read-observer) bound via a Fiber-safe Guile parameter/fluid, while derived-state caches computed projections using (snapshot-id, write-count) and direct-dependency record IDs to coalesce high-frequency scroll or cursor streams into low-frequency boolean/structural triggers91. Following Jake Wharton's Mosaic runtime (mosaic.kt), the frame driver separates read observation across Recompose, Layout (read-states-on-layout), and Draw (read-states-on-draw), ensuring that cursor blinks or color animations re-run only the Draw pass without triggering recomposition or layout104.
+Below composition, modifiers follow Compose 1.5's Modifier.Node architecture rather than Modifier.composed (whose elimination in Jetpack Compose delivered 3×–10× microbenchmark speedups and up to 80% faster clickable-list composition by removing per-modifier subcompositions)99. Stateless immutable ModifierElement structs diff via equal? and mutate long-lived stateful ModifierNode instances attached to each LayoutNode via update!105. Layout executes a single-pass constraint walk (SizeConstraint(min-w, max-w, min-h, max-h) down, Size(w, h) up), measuring each node at most once per pass108. Platform independence (expect/actual) is enforced via a compile-time Guile interface macro (define-applier-contract ...) satisfied by (emacs applier wayland-c11), (emacs applier tty-mosaic), (emacs applier headless-golden), and (emacs applier remote-sexp), enabling a single background Guile daemon to drive simultaneous Wayland GUI and -nw terminal frames4.
+Desktop Linux and WSLg accessibility runs in 100% pure Guile Scheme over guile-ac-d-bus (1.0.0-beta.0, packaged in Guix), avoiding libdbus or libatspi C bindings67:
+1. Accessibility Bus Discovery and Socket.Embed: On a background Fiber, the bridge reads AT_SPI_BUS_ADDRESS or invokes org.a11y.Bus.GetAddress on /org/a11y/bus on the session bus, opens a non-blocking Unix socket to the dedicated accessibility dbus-daemon, authenticates via SASL EXTERNAL, sends Hello, and calls org.a11y.atspi.Socket.Embed on org.a11y.atspi.Registry with /org/a11y/atspi/accessible/root (AtspiVersion = "2.1")69.
+2. Zero-Overhead Lazy Activation: The Fiber queries org.a11y.atspi.Registry.GetRegisteredEvents and listens for EventListenerRegistered / Deregistered signals; when no screen reader (Orca) or automation client is listening, zero accessibility tree snapshots are materialized69.
+3. Tree Cache and Multi-Unit Text Offsets: When active, SemanticsModifierNode trees serve /org/a11y/atspi/cache (GetItems) and /org/a11y/atspi/accessible/<id> peers (Accessible, Component, Action, Text, EditableText)69. Official GNOME at-spi2-core documentation defines org.a11y.atspi.Text (CharacterCount, CaretOffset, GetStringAtOffset) using UTF-8 strings and character (codepoint) offsets116 (whereas some cross-platform bridges such as WPF-NT index by UTF-16 code units69); because our SumTree maintains both Unicode codepoint counts and UTF-16 offsets in every node summary, all offset queries resolve in    time89.
+2.2 Persistent SumTree Text Ropes and Non-Reentrant C11 Leaf Primitives
+GNU Emacs's single gap buffer (struct buffer_text) coupled to mutable interval trees and doubly-linked marker chains incurs    gap copies on non-local edits, degrades severely on long-line minified files or large logs, and prevents lock-free background reading5. We replace it in pure Guile with Zed's unified persistent Copy-on-Write SumTree (TREE_BASE = 6, branching factor up to 2 * TREE_BASE = 12)89. Every internal and leaf node aggregates an 8-field TextSummary: UTF-8 byte length (len), UTF-16 code units (len-utf16), Unicode codepoints (chars), hard line/column Point (lines), first-line-chars, last-line-chars, last-line-len-utf16, and longest-row / longest-row-chars89. Because Guile/Whippet manages node memory automatically, sharing an immutable buffer snapshot with an asynchronous LSP diagnostic Fiber, search Fiber, or UI render pass is an    root-pointer copy with zero locks88. Text properties, markers, and narrowing compose cleanly as immutable layered SumTree maps forming a 5-stage DisplayMap (InlayMap → FoldMap → TabMap → WrapMap → BlockMap for inline composable widgets and tables)92. Rather than adopting Guile's experimental UTF-8 string-port migration or Emacs's #x3FFFFF extended character set globally, leaf chunks store 128-byte UTF-8 bytevectors alongside an optional sparse u128 raw-byte side-mask for invalid byte sequences (0x80–0xFF), preserving lossless editing of corrupted/binary files without polluting normal string operations5.
+Three tiny, strictly non-reentrant C11 leaf modules registered via scm_c_define_gsubr accelerate inner loops while safeguarding Guile Fibers48. First, 128-byte chunk u128 bitmask primitives (~250 SLOC C11) attach four 128-bit (__uint128_t) bitmasks (chars, chars_utf16, newlines, tabs) to each 128-byte SCM_BYTEVECTOR_CONTENTS leaf chunk25. Computing row/column coordinates or character offsets inside a chunk uses branchless hardware population count (count_ones / __builtin_popcountll), leading_zeros (__builtin_clzll), and nth_set_bit_u64 SWAR selection—measured in Zed's rope microbenchmarks at 1.05 ns versus 57.0 ns for a character loop (57× faster, 250% higher throughput)25. Second, a zero-copy libtree-sitter TSInput cursor (~500 SLOC C11) feeds full 128-byte rope chunk slices directly to ts_parser_parse_with_options in C (avoiding the 1-byte-per-read bottleneck noted in tree-sitter#1277) and enforces a 1.5 ms TSParseOptions progress-callback budget so large initial parses yield cleanly back to the background Fiber between slices93. Third, continuation-barrier-safe I/O (~650 SLOC C11) eliminates every accidental C-stack barrier documented in fibers.texi48. Because Guile cannot suspend and reinstate a delimited continuation across intermediate C stack frames (such as C callbacks, nonlocal dynamic-wind handlers, sort, or GOOPS primitive generics)48, our C11 layer never calls back into Scheme. Wayland's display fd, PTY master fds, signalfd, timerfd, and an internal C11 pthread pool for blocking local filesystem I/O and getaddrinfo DNS lookups48 notify Fibers strictly by writing to non-blocking eventfd descriptors polled by Fibers' epoll reactor.
+3. Auditable C11 Native Display and Text Microkernel
+Replacing GNU Emacs's ~38,000–50,000-line src/xdisp.c5 without adopting a 450 MiB WebView engine (as Lem did after deprecating lem-sdl2 over SDL2's broken CJK IME and missing rounded-rect primitives, or as æmacs did via Hoot WASM + WebKit)31 or Rust crates (cosmic-text, which 2026 audits show suffers 1.34 s /usr/share/fonts startup walks, full-buffer line-break cascades, unbounded SwashCache growth, missing COLRv1 emoji in swash, and bypassed Linux Fontconfig aliases)124 requires a focused ~3,100-SLOC C11 Display & Typography Microkernel paired with a ~1,500-SLOC Pure-Guile Mosaic TTY Applier2.
+3.1 Typography Pipeline and Two-Tier Line Layout Cache
+The C11 typography engine (~1,450 SLOC) integrates four specialized C/C++ libraries behind a pure-C interface. Fontconfig resolves user font aliases (monospace, per-script fallbacks, hinting/LCD flags) lazily per codepoint script without upfront directory walks59. SheenBidi 3.1 (or GNU FriBidi 1.0.12) performs thread-safe UAX #9 paragraph embedding resolution, L1–L2 visual line reordering, L4 glyph mirroring, and UAX #24 script itemization63. HarfBuzz 15.2 (libharfbuzz) shapes OpenType, AAT, and Universal Shaping Engine runs (GSUB/GPOS ligatures, kerning, mark positioning, and variable-font axes) using under 80 KB of heap memory56.
+For glyph metrics and rasterization, a critical design boundary emerges from Pango 1.44's migration history and HarfBuzz's own documentation: HarfBuzz's native OpenType font functions, libharfbuzz-raster, and libharfbuzz-gpu do not implement font hinting or autohinting58. Unhinted monospace text at 9–12 pt on standard desktop displays loses stem crispness and pixel alignment60. Our microkernel therefore drives primary outline loading, bytecode/autohinting (FT_LOAD_TARGET_LIGHT / FT_LOAD_TARGET_LCD), and 4-phase horizontal subpixel positioning (0..3) through FreeType 2.13.3+ (hb-ft)58. Color emojis (COLRv0, COLRv1, SVG, CBDT) rasterize either through FreeType 2.12+ or HarfBuzz 15.2's newly ABI-stabilized libharfbuzz-raster (BGRA32, decoded from sRGB to linear for premultiplied compositing as in fcft 3.3; note that hb-raster, hb-vector, and hb-gpu were recently authored via maintainer-reviewed generative AI ports in HarfBuzz 14–15)57. For light-on-dark editor themes, grayscale A8 masks apply GPUI's 5-bucket luminance-quantized stem dilation using foreground luminance   92.
+To avoid redundant shaping during scrolling or interactive split-pane resizing, shaped runs sit behind GPUI's Two-Tier LineLayoutCache with Two-Frame Epoch Eviction92. Tier 1 caches unwrapped shaped lines keyed by (utf8_slice, font_id, size, style_runs), storing positioned glyphs and UTF-8 cluster advances. Tier 2 caches soft-wrapped line breaks keyed by (tier1_handle, wrap_width_px), recomputing wrap boundaries purely from cached Tier-1 glyph advances when a window width changes. In Pretext benchmarks across 500 mixed markdown/code paragraphs, cached width-table re-wrapping finished in 0.23 ms compared to 17.75 ms for cold shaping and 106.44 ms for naive framework measurement92. At the end of each frame, current_epoch and prev_epoch hash maps swap: visible lines touched during layout promote in    without re-hashing, while scrolled-off entries in prev_epoch evict automatically without memory leaks92.
+3.2 Wayland wl_shm + Pixman vs. GPU/Slug and WSL2/WSLg Realities
+  
+
+Empirical terminal and editor benchmarks confirm that damage-tracked CPU wl_shm + Pixman rendering outperforms complex GPU pipelines in common text workloads while eliminating shader compilation and driver instability. Daniel Eklöf's C11 foot terminal—built directly on libwayland-client (wl_display_prepare_read / wl_display_read_events in epoll), wl_shm buffer_age tracking, pixman_image_composite32, and semaphore-signaled row worker threads—achieved 15.0 ms physical key-LED-to-screen high-speed camera latency (ahead of GPU-rendered Alacritty at 16.7 ms, Kitty at 18.3 ms, WezTerm at 30.8 ms, and Ghostty at 38.3 ms) and processed dense colored cells 3.3× faster than Alacritty (29.58 ms with PGO vs 97.45 ms in vtebench)55. Similarly, 2026 benchmarks in zed-industries/zed#57066 evaluating a 64×32 pixel tile-binned CPU wl_shm renderer (gpui_software running in a 12-vCPU Fedora 44 VM under Weston 15.0.1's Pixman compositor against Mesa llvmpipe) measured median render-and-submit times of 0.178 ms for caret blinks (0.393 ms p95), 0.267 ms for single-line edits (0.563 ms p95), 1.144 ms for scrolls (1.512 ms p95), and 1.171 ms for full-frame repaints (1.459 ms p95), with dirty-to-submit p95 latency at 4.61–5.53 ms and process CPU time reduced by 90.6%–94.4% (on Windows 11 Core Ultra 9 AVX2, single_line p95 was 0.625 ms and full_frame p95 was 4.303 ms)22.
+Our ~1,650-SLOC C11 Wayland presenter adapts this exact 64×32 tile-hashing pipeline directly onto Pixman rather than Cairo. Whereas Cairo adds vector path/state overhead (cairo_show_text_glyphs) and suffered font-stretching/hint-metrics regressions in Pango 1.44 (and HarfBuzz itself ported hb-cairo paint logic into libharfbuzz-raster specifically to drop its Cairo dependency)128, Pixman executes direct SIMD fills (pixman_image_fill_rectangles) and pre-multiplied glyph blits (pixman_image_composite32) straight into shm_open-mapped XRGB8888 triple buffers22. Each frame, Guile lowers the visible scene into a single bytevector command buffer; C11 bins primitives into 64×32 tiles, skips occluded ops behind the topmost opaque rectangle per tile, hashes tile contents, skips unchanged tiles using buffer_age, renders small updates (≤32 dirty tiles) inline on the calling thread, and fans larger scroll/resize updates across 4–8 lock-free pthread horizontal scanline bands before committing merged rectangles via wl_surface_damage_buffer22. (Note: while foot and gpui_software validate every piece of this design, no standalone benchmark yet exists for a combined C11 Pixman 64×32 tile engine.)
+On WSL2/WSLg—our primary Windows desktop platform while native Win32 support remains unmerged in upstream Guile86—choosing wl_shm + Pixman over OpenGL/Vulkan avoids a severe architectural cliff while requiring four targeted WSLg mitigations:
+
+
+WSL2 / WSLg Subsystem Issue
+	Root Cause in WSLg (1.0.79 / Weston RDP)
+	Built-In C11 & Guile Engineering Mitigation
+	vGPU d3d12 / Dozen Readback Stall (wslg#1498)
+	WSLg v1 GFXREDIR over /dev/dxg lacks cross-VM ID3D12Resource handle sharing (E_HANDLE / E_INVALIDARG), forcing synchronous CPU readback (util_copy_rect: 103–149 ms @ 640×480, 327–359 ms @ 720p, ~7 FPS cap @ 1080p)21.
+	Auto-detect /dev/dxg or /mnt/wslg at boot and lock presenter to Wayland wl_shm + Pixman, publishing dirty rects to SectionFs (virtio-fs) in ~0.16 ms21.
+	Weston Clipboard SIGABRT Crash (wslg#1407, wslg#1519)
+	Overlapping Windows rdpclip transfers or native Wayland mouse-drag zwp_primary_selection_v1 auto-sync hits xwayland/selection.c:610 assertion (requestor != wm->selection_window), aborting Weston and closing all GUI apps137.
+	On WSLg, disable zwp_primary_selection_v1 claims on mouse drag (keep active region in Scheme kill-ring; sync wl_data_device only on explicit M-w/copy), apply a 50 ms selection-claim debounce, and retry EPIPE/EOF paste pipes cleanly.
+	Background Clipboard Focus Stealing (wslg#1512)
+	WSLg's Weston lacks ext-data-control-v1 / wlr-data-control; external tools (wl-paste) spawn dummy surfaces to steal keyboard focus, causing dropped/doubled key repeats139.
+	Perform all clipboard reads/writes strictly in-process via the focused wl_data_device listener; never shell out to wl-clipboard.
+	Fractional HiDPI Rounding (wslg#23)
+	Weston RDP drops or rounds fractional Windows scaling (150% → 200%) unless custom .wslconfig flags are set140.
+	Support native Wayland wp_fractional_scale_v1 (scale / 120) + wp_viewporter51 and expose an in-editor Scheme design-token font/UI scale multiplier (0.75× @ 200% = sharp 150% text).
+	CJK IME & /mnt/c 9P Latency (wslg#9, wslg#117, wslg#1437)
+	Host Windows IME flyout is not bridged natively; Weston uses zwp_text_input_v1 while Linux desktop compositors use v3143; /mnt/c 9P filesystem is 5×–50× slower on small-file Git/build I/O than WSL2 ext4146.
+	Bind zwp_text_input_v3 (<4,000 B surrounding text + set_cursor_rectangle50) + v1 Weston shim + built-in pure-Guile quail-style CJK/Unicode IME; warn when opening projects on /mnt/c vs native ~/.
+	Two supplementary rendering backends complement the wl_shm + Pixman default. First, an optional bare-metal Linux GPU backend (--with-wayland-gpu-slug, ~900 SLOC C11) links HarfBuzz 15.2.0's newly ABI-stabilized libharfbuzz-gpu (which encodes quadratic Bézier glyph curves on the GPU via Eric Lengyel's now-public-domain Slug algorithm in GLSL) alongside GPUI-style instanced SDF rounded-rectangle and analytical Gaussian-erf shadow shaders57. Because libharfbuzz-gpu omits font hinting58 and triggers the vGPU readback stall on WSLg21, it remains strictly an opt-in build target for bare-metal 4K/5K zoomable canvases. Second, our 100% pure-Guile Mosaic-style POSIX TTY Applier (-nw, ~1,500 SLOC Scheme) requires zero ncurses or terminfo C libraries: following libvaxis and Mosaic (rendering.kt), it queries terminal capabilities via DA1/XTVERSION, negotiates the Kitty Keyboard Protocol (disambiguating C-i vs Tab and full modifiers) and optional Kitty inline graphics, paints the LayoutNode tree onto a character-cell TextCanvas, emits minimal row-delta cursor jumps (CSI <N> F + clearLine), and brackets every frame inside DEC Mode 2026 Synchronized Output (\x1b[?2026h … \x1b[?2026l) for tear-free atomic updates90.
+4. Evaluating Pure Java: Desktop Wakefield/Panama vs. Gradle-Free Android Applier
+Because OpenJDK 25 is source-bootstrapped in Guix18, we evaluate whether pure Java 25 should act as the primary desktop/cross-platform UI host (Option B: Java 25 Project Wakefield + Project Panama Desktop Applier) or whether desktop and terminal targets should remain 100% Guile + C11 while pure Java is confined to an optional, Gradle-free Android leaf (Option A: Guile+C11 Desktop/TTY + Minimal javac+d8 Android Applier).
+4.1 Desktop Audit of Java 25 (Wakefield, Panama FFM, and Leyden AOT)
+Java 25 LTS incorporates substantial runtime improvements. Project Panama's Foreign Function & Memory (FFM) API (JEP 454) replaces JNI C glue with Arena-managed MemorySegment buffers and Linker MethodHandle downcalls/upcalls, running 2.7×–4× faster than JNI in Java 22 benchmarks (43 ns vs 144 ns for 100-byte string conversions)152. Project Leyden's AOT Cache—combining class loading/linking (JEP 483), single-flag -XX:AOTCacheOutput ergonomics (JEP 514), and cached method execution profiles (JEP 515)—cuts JVM startup time by 42%–75% (for example, 2,017 ms → 424 ms cold desktop UI startup in JetBrains Runtime 25 benchmarks, and 31 ms → 18 ms on a minimal CLI), while Compact Object Headers (-XX:+UseCompactObjectHeaders, JEP 519, opt-in in JDK 25) reduce heap usage by up to ~30% and Generational ZGC / Generational Shenandoah (JEP 521) keep Java GC pauses sub-millisecond153. Meanwhile, Project Wakefield (WLToolkit) became the default Wayland toolkit in JetBrains Runtime 2026.1 (WLSMSurfaceData over POSIX shm_open wl_shm buffers) and enabled hardware Vulkan rendering (-Dsun.java2d.vulkan=true) by default on native Linux Wayland in 2026.3 (November 2026)20.
+Even with these advances, Option B is a net architectural regression on Linux and WSL2/WSLg desktop. First, depending on OpenJDK 25 inflates the Guix build graph by 876 JDK-bootstrap derivations, introduces rustc transitively via IcedTea 8/Mesa, and requires patching stock OpenJDK 25 with the unmerged jdk25-wayland Wakefield branch18. Second, hosting HotSpot and libguile in one process duplicates JIT code caches, metaspace (11–66 MB .aot files), and garbage collectors—raising projected empty boot RSS from 38–101 MiB to 185–240 MiB, slowing cold window launch from 22–42 ms to 210–425 ms, and requiring LD_PRELOAD=libjsig.so signal chaining so HotSpot's SIGSEGV-based implicit null/safepoint handlers do not collide with native C/GC traps2. Third, JetBrains' own February and November 2026 Wakefield engineering reports document that WLToolkit's software wl_shm mode (RepaintManager offscreen double-buffering) lags during fractional-scaled scrolling even on modern Ryzen 7 CPUs, whereas its new Vulkan mode still lacks Java 2D primitives for color emojis and certain shapes, renders blurry text under fractional scaling configurations, clamps popups inside the main window frame, and on WSL2/WSLg triggers the severe Dozen Vulkan-on-D3D12 CPU readback stall20. Because Java2D on Wayland ultimately uses HarfBuzz + FreeType to paint into shm_open wl_shm or Vulkan buffers58, it adds an entire JVM layer without offering any capability our 3,100-SLOC C11 microkernel lacks.
+4.2 Option A Verdict: Isolated Pure-Java Leaf for Android Only
+On Android, pure Java provides irreplaceable platform value that C11 and Wayland cannot replicate. Android's OS pre-warms the ART runtime via Zygote, and native platform integration—soft-keyboard IME (InputConnection, getSurroundingText, postponed IME resets during multi-key sequences as in Emacs's EmacsInputConnection.java), touch gesture/selection handles, TalkBack screen-reader trees (AccessibilityNodeProvider), Storage Access Framework directory access (DocumentsContract / EmacsSafThread.java), and hardware-accelerated SurfaceView / Canvas / RenderNode drawing—requires Android's Java SDK80. Furthermore, android.text.MeasuredText and StaticLayout bind directly to Android's C++ Minikin + HarfBuzz layout cache, reusing shaped glyph runs across width changes94.
+
+
+Comparison Criterion
+	Option A (Selected): Pure Guile+C11 Desktop/TTY + Optional javac+d8 Android Leaf
+	Option B (Rejected): Java 25 Wakefield (WLToolkit) + Panama Desktop Applier
+	Guix Desktop Bootstrap Graph
+	0 Java derivations, 0 Rust crates; traces straight to hex0-seed + Mes/GCC15
+	+876 JDK bootstrap derivations, transitive rustc leak, unmerged jdk25-wayland patchset18
+	Projected Desktop Cold Start
+	22–42 ms (Wayland GUI), 12–18 ms (POSIX TTY -nw)2
+	210–425 ms even with Project Leyden .aot cache (JEP 483/514/515)2
+	Projected Desktop RSS (10 Buffers)
+	68 MiB (1080p) / 133 MiB (4K)2
+	260–320 MiB (HotSpot heap/metaspace/code-cache + Guile heap)2
+	GC & Signal Interop Risk
+	Single Whippet GC; standard signalfd handling23
+	Dual GCs (JVM + Whippet) + mandatory libjsig.so SIGSEGV signal chaining159
+	Wayland & WSL2/WSLg Fidelity
+	Hinted FreeType + COLRv1; ~0.54 ms WSLg SectionFs single-line render2
+	Missing Vulkan COLRv1 emoji, fractional-scale blur, WSLg Dozen readback stall20
+	Code Reuse on Android
+	Android leaf (~2,200 SLOC Java) directly binds ART Canvas, StaticLayout, IME, SAF1
+	Zero reuse—Android ART lacks AWT/Swing, Wakefield WLToolkit, and JDK 25 Panama FFM
+	Under Option A, the optional Android build replicates GNU Emacs's java/Makefile.in (javac + d8/dx + aapt2 + apksigner + NDK r27+ 16 KB-page-aligned libguile/C11 .so) with zero Gradle, zero Kotlin, and zero AndroidX dependencies1. Guile flushes each frame's batched draw/semantics buffer across JNI in a single DirectByteBuffer call (~18 µs), or—when configured as a thin remote client—streams binary S-expressions validated against contract.scm over SSH/TLS to a remote Guile Emacs server2.
+5. 120 Hz Budgets, MELPA-Free Ecosystem Strategy, and Engineering Blueprint
+5.1 End-to-End 120 Hz Latency and Memory Footprint Budgets
+Meeting a 120 Hz refresh rate imposes a strict 8,333.3 µs (8.33 ms) ceiling per frame108. Across language boundaries, call granularity determines whether a high-level runtime meets or misses this deadline. In x86-64 benchmarks published by libffi maintainer Anthony Green (June 2026, Intel Core Ultra 7 255H), a direct C call takes 1.9 ns, a pre-cached ffi_call_plan_invoke takes 5.1 ns, and a standard dynamic ffi_call takes 31.0 ns (~650 instructions)165; once dynamic SCM type-checking/unboxing is added (~85 ns modeled per dynamic Guile FFI call, compared to 144 ns for Java JNI string conversion vs 43 ns for Panama FFM152), issuing 12,600 per-glyph dynamic FFI calls across a 4K split-screen viewport (140 lines × 90 cols) wastes 12,600 × 85 ns = 1,071 µs (12.9% of the entire 120 Hz budget) purely in marshalling overhead2. Batching the frame's lowered scene (~1.6 KB for a dirty line, ~26.9 KB for a full 4K repaint) into one Guile bytevector passed to a single compiled scm_c_define_gsubr primitive reduces FFI crossing cost to an estimated 0.08–1.06 µs (<0.015% of budget)2. (For out-of-process local UI clients, a May 2026 Linux IPC benchmark by Victor Anderssen measured 4 KB round-trip latency at 7.29 µs over a lock-free mmap SPSC shared-memory ring buffer and 15.21 µs over a Unix Domain Stream Socket—vastly faster than the 2.61–5.35 ms modeled cost of the retired EBP JSON + SQLite/Room durable outbox path2.)
+  
+
+Because a complete clean-slate prototype does not yet exist, the table below synthesizes an analytical 120 Hz latency and RSS memory budget model by summing published component timings (272 µs Whippet p95 minor GC pause from Wastrel/Hoot benchmarks23, 1.05 ns u128 rope chunk lookups25, 230 µs cached wrap reflow92, <100 µs single-line HarfBuzz shaping127, 267–563 µs 64×32 tile wl_shm single-line rasterization22, and 160 µs WSLg Wayland SectionFs commit21) alongside mmap buffer/heap allocations (3 × 8.29 MB wl_shm @ 1080p vs 2–3 × 33.18 MB @ 4K, ~15 MiB base Guile/Whippet heap23, and Tree-sitter CST overhead which tree-sitter#1277 notes can reach 10× source size on active code buffers121)2:
+Target Configuration
+	Input + SumTree
+	Compose + Layout
+	Shaping (1 Dirty Line)
+	GC p95 Pause
+	FFI + Raster & Present
+	Projected Total E2E (% of 8.33 ms)
+	Projected Cold Start
+	Projected RSS (Empty / 10-Buf / 50-Buf+50MiB Log)
+	Pure-Guile POSIX TTY (-nw)
+	43 µs
+	275 µs
+	15 µs
+	272 µs
+	190 µs
+	0.80 ms (9.5%)
+	12–18 ms
+	18 / 46 / 145 MiB
+	Linux Wayland C11 wl_shm + Pixman
+	48 µs
+	300 µs
+	95 µs
+	272 µs
+	381 µs
+	1.10 ms (13.2%)
+	22–42 ms
+	38 / 68 / 168 MiB (1080p); 101 / 133 / 233 MiB (4K mid)
+	Linux Wayland C11 GPU + hb-gpu Slug
+	48 µs
+	300 µs
+	85 µs
+	272 µs
+	521 µs
+	1.23 ms (14.7%)
+	45–75 ms
+	64 / 96 / 196 MiB (+VRAM)
+	WSL2/WSLg C11 wl_shm + Pixman
+	55 µs
+	320 µs
+	100 µs
+	272 µs
+	541 µs
+	1.29 ms (15.5%)
+	30–48 ms
+	42–105 / 72–138 / 175–240 MiB
+	WSL2/WSLg Vulkan/GL (d3d12/Dozen)
+	55 µs
+	320 µs
+	95 µs
+	272 µs
+	142,001 µs
+	142.74 ms (FAIL)
+	80–130 ms
+	~145 MiB (10-Buf)
+	Option B: Java 25 Wakefield + Panama
+	67 µs
+	315 µs
+	120 µs
+	580 µs
+	962 µs
+	2.04 ms (24.5%)
+	210–425 ms
+	212 / 290 / 450 MiB (4K mid)
+	Android Pure-Java (javac+d8) + JNI
+	83 µs
+	390 µs
+	160 µs
+	690 µs
+	1,168 µs
+	2.49 ms (29.9%)
+	140–240 ms
+	78 / 112 / 210 MiB
+	During full-viewport 4K scrolling or live split-pane drags on C11 wl_shm + Pixman, combining Tier-2 cached wrap calculation (230 µs) with parallel 8–12 band Pixman blitting (1.14–1.65 ms p50, 1.51–3.10 ms p95) projects to 2.05 ms median and 3.77 ms p95—under half of the 8.33 ms 120 Hz budget2. Cold startup targets 22–42 ms (versus 320.1 ms empty-init and 616.9 ms 7-package init measured on GNU Emacs 31.1 in December 2026 notes167) by leveraging two mechanisms measured in Guile and Guix: Guile's custom ELF .go mmap loader maps .rtl-text and .rodata segments directly from disk read-only without heap-dumping (1,852 kB private dirty RAM and 8 ms boot measured in Guile 2.2; ~17 ms REPL boot in 2026, further accelerated by linking core modules into a consolidated .go bundle to avoid per-module stat calls)23, while Guix's per-application etc/ld.so.cache reduces dynamic-linker syscalls by 3× (3,325 → 1,128 syscalls) and cuts failed ENOENT library probes by 98.9% (2,227 → 24, per August 2021 Guix benchmarks on Emacs 27.2)169.
+5.2 Package and Mode Bootstrapping Strategy Without Elisp or MELPA
+Breaking with Elisp relinquishes MELPA's ~6,300 packages170, requiring a deliberate strategy so the editor launches as a complete software-engineering environment rather than an empty core. Modern Emacs 29–31 usage analyses show that daily workflows have consolidated around built-in infrastructure plus 4–7 core capabilities: Tree-sitter major modes (treesit), LSP (eglot), project and file navigation (project/dired), key-chord discovery (which-key), fuzzy vertical completion and live search (vertico/orderless/marginalia/consult), Git porcelain (magit), and structured Org notebooks167. Shipping these seven capabilities in-tree as native reactive Guile Compose modules covers the overwhelming majority of daily development out of the box.
+Language coverage scales without authoring imperative regex modes by pairing one ~4,100-SLOC pure-Guile Tree-sitter query engine (highlights.scm, indents.scm, folds.scm, textobjects.scm) with Guix's existing gnu/packages/tree-sitter.scm grammar definitions compiled directly from src/parser.c via GCC, while delegating semantic completions/refactorings and version control to asynchronous Fibers actors speaking JSON-RPC 2.0 to external LSP servers and streaming git / ripgrep subprocesses over non-blocking pipes (avoiding brittle C library bindings like libgit2)4. Third-party extensions distribute natively as GNU Guix Channels (and project-local guix.scm manifests), providing cryptographic provenance, deterministic .go AOT compilation, atomic rollbacks, and hermetically isolated CLI dependencies.
+For intricate domain algorithms worth porting from GNU Emacs 31's Lisp tree (such as Org table formulas, agenda recurrence math, Calc, or Paredit S-expression transformations), xpusostomos/schemacs showed that LLM-assisted porting can accelerate line-by-line translation into Guile87. However, 2025–2026 academic repository-translation benchmarks caution strongly against unverified single-pass generation: one-shot LLM translation achieves only 0.0%–26.65% repository-level pass rates on RepoTransBench and TransRepo-Bench, with 62% API misuse and 77.9% of errors caused by semantic construct mismatches (such as Elisp dynamic scope and nil/'()/#f equivalence versus Scheme hygiene and distinct #f/'())6. Closed-loop agentic verification pipelines (RepoTransAgent, AlphaTrans, and multi-cycle compiler-plus-test repair loops) raise functional pass rates to 45.8%–92.1%, letting engineers finish verified project migrations in 5.5–34 hours173. All ported algorithms must therefore pass a strict four-stage gate:
+   1. Idiomatic Immutable Target Spec: Re-architect mutable buffer-local globals into explicit immutable Snapshot records and pure functions before translation.
+   2. Oracle Golden Extraction: Generate deterministic input/output S-expression golden corpora using batch-mode GNU Emacs 31 as a black-box specification oracle10.
+   3. Closed-Loop Guix Compile & SRFI-64 Repair: Run multi-turn guild compile -Warity-mismatch -Wunbound-variable and SRFI-64 property/golden test verification inside an isolated guix shell --container sandbox173.
+   4. Human Architectural Audit: Require manual review for continuation-barrier safety, asymptotic SumTree complexity, and clean GPLv3+ licensing provenance.
+5.3 Concrete Milestone-by-Milestone Engineering Blueprint
+Execution is organized into seven sequential milestones (M0–M6) totaling an estimated ~35,300 SLOC (30,800 Guile Scheme + 4,500 C11) for Linux Wayland, WSL2/WSLg, and POSIX TTY, plus ~2,200 SLOC of optional pure Java for Android2:
+
+
+Milestone
+	Core Engineering Deliverables
+	Target SLOC (Scheme / C11 / Java)
+	Verifiable Guix Bootstrap & Performance Exit Gates
+	M0: Guix Bootstrap & Non-Reentrant Kernel Spine
+	guix.scm channel; split pure-C11 libtree-sitter-runtime & GCC parser.c grammar builder (zero rustc/node); Guile 3.0 + guile-whippet (2.5× heap multiplier) build matrix; C11 eventfd/epoll/signalfd/PTY/pthread-pool non-reentrant syscall shim for Fibers; per-app ld.so.cache + consolidated .go archive.
+	1,200 / 650 / 0
+	guix graph -t bag-emerged verifies 0 Rust, 0 Node, 0 Kotlin/Gradle nodes; cold VM boot <20 ms; 100,000 concurrent Fiber turns complete with 0 continuation-barrier exceptions48.
+	M1: Persistent SumTree Rope & Tree-Sitter Engine
+	Persistent CoW SumTree (TREE_BASE=6, 8-field TextSummary), 128-byte UTF-8 leaf chunks + raw-byte side-mask, C11 u128 popcount/clz gsubr primitives, transactional undo tree, non-reentrant TSInput chunk cursor (1.5 ms slice cap), 5-stage DisplayMap (Inlay→Fold→Tab→Wrap→Block).
+	5,800 / 750 / 0
+	offset->point microbenchmark <1.5 ns/chunk25; editing a 100 MiB log or 1 MB single-line JSON file stays <0.5 ms; 1M-op concurrent Fiber snapshot fuzz test passes with zero corruption.
+	M2: Macro Compose Runtime & Mosaic TTY Applier (-nw)
+	syntax-case + syntax-source define-composable macro ($changed 2-bit skipping); SlotTable (s32vector + vector) + interruptible ChangeList; Snapshot MVCC (SnapshotIdSet 128-bit + pooled StateRecord + derived-state + 3-phase observers); Modifier.Node; single-pass Flex/Box layout; expect/actual contracts; headless Golden Applier + Pure-Guile Mosaic TTY Applier (DEC 2026, Kitty kbd).
+	6,400 / 0 / 0
+	Self-hosting terminal editor (schemacs -nw); 0 bytes allocated on skipped subtrees; measured TTY single-line edit E2E <1.0 ms (120 Hz); 100% deterministic headless golden screen snapshots90.
+	M3: C11 Wayland wl_shm + Pixman & Typography Microkernel
+	C11 Fontconfig + SheenBidi 3.1/FriBidi + HarfBuzz 15.2 + FreeType hinted/subpixel/COLRv1 rasterizer + 5-bucket luminance dilation; Two-Tier LineLayoutCache (2-frame epoch swap); single-call bytevector scene gsubr; Wayland wl_shm triple-buffer + 64×32 tile content-hash + 4–8 pthread Pixman scanline bands + wp_fractional_scale_v1/wp_viewporter.
+	1,400 / 3,100 / 0
+	Cold GUI window launch <42 ms; measured 4K single-line edit E2E <1.5 ms p95; 4K full-viewport scroll & split-drag <4.0 ms p95; 500-paragraph resize wrap reflow <1.0 ms2.
+	M4: WSL2/WSLg Hardening & Pure-Scheme AT-SPI2 A11y
+	/dev/dxg & /mnt/wslg auto-detection locking wl_shm; Weston RDP clipboard SIGABRT guards (drag-primary isolation + 50 ms selection debounce + in-process wl_data_device); zwp_text_input_v3 + v1 Weston shim + pure-Guile Quail IME; /mnt/c 9P banner; pure-Scheme guile-ac-d-bus AT-SPI2 provider (Socket.Embed, lazy EventListenerRegistered,    Text/EditableText).
+	2,400 / 0 (in M3) / 0
+	10,000 rapid Windows↔WSLg copy/paste & mouse-drag cycles cause 0 Weston crashes137; Linux Orca screen reader navigates buffers & edits accurately; 0 µs a11y overhead when no listener is attached69.
+	M5: Seven-Pillar Daily-Driver Suite & Guix Channel
+	Built-in pure-Guile reactive suite: (1) Tree-sitter syntax/indent/structural-edit engine (25+ C grammars), (2) Fiber async LSP client, (3) Fuzzy vertical minibuffer + live ripgrep preview, (4) Async Git porcelain UI, (5) Project/Dired file manager, (6) Pure-Guile PTY multiplexer, (7) Deterministic Org outline/table/agenda suite + Foundation/Design token themes.
+	13,600 / 0 / 0
+	Self-hosting daily driver; measured 10-buffer RSS <85 MiB (1080p) / <150 MiB (4K); 50-buffer + 50 MiB log RSS <250 MiB; guix time-machine channel reproducibility tests green.
+	M6: Optional Targets (Gradle-Free Android & Bare-Metal Slug GPU)
+	(6a) Pure-Java javac + d8/dx + aapt2 + apksigner Makefile.in Android APK (~2,200 SLOC Java + NDK r27+ 16 KB-page libguile/C11 .so, plus Guix source packaging for android.jar API-37 stubs): RenderNode/Canvas, MeasuredText/StaticLayout, InputConnection, TalkBack, SAF, and optional contract.scm remote daemon client. (6b) Optional --with-wayland-gpu-slug C11 libharfbuzz-gpu 15.2 backend.
+	Optional: +0 / +900 (Slug) / +2,200 (Android)
+	Reproducible APK built via make with 0 Gradle/Kotlin/AndroidX JARs1; Android 120 Hz touch scroll <3.0 ms p95 on 16 KB-page ARM64 kernels; tolerant contract.scm mismatch tests pass.
+	Sequencing M0 through M2 prior to any graphical windowing work ensures that 87% of the editor—its reactive SlotTable, Snapshot MVCC state, persistent SumTree ropes, non-reentrant Fibers concurrency, and Tree-sitter structural engine—is verified deterministically in pure Guile Scheme via headless golden tests and the -nw Mosaic terminal Applier. Attaching the 3,100-SLOC C11 Wayland wl_shm + Pixman + HarfBuzz/FreeType/SheenBidi microkernel in M3–M4 then delivers a 120 Hz, full-source-bootstrapped desktop environment across native Linux and WSL2/WSLg, keeping pure Java cleanly isolated in M6 where Android's native OS boundary genuinely requires it.
+Works cited
+   1. https://github.com/emacs-mirror/emacs/blob/master/java/INSTALL
+   2. unknown_url
+   3. https://emacsconf.org/2024/talks/guile/
+   4. talks - Gypsum: my clone of Emacs and ELisp written in Scheme, https://emacsconf.org/2024/talks/gypsum/
+   5. https://kyo.iroiro.party/en/posts/why-rewriting-emacs-is-hard/
+   6. Nil (Guile Reference Manual) - GNU Guix, https://doc.guix.gnu.org/guile/2.2.7/en/html_node/Nil.html
+   7. Re: Emacs crashes, http://emacs-w3m.namazu.org/ml/msg08028.html
+   8. Jetpacs-Composer: Emacs as a No-Code platform proof of concept., https://www.reddit.com/r/emacs/comments/1uwsgzf/jetpacscomposer_emacs_as_a_nocode_platform_proof/
+   9. https://github.com/calebc42/jetpacs
+   10. https://github.com/calebc42/jetpacs-poc
+   11. Bootstapping Java Tools - Bootstrappable builds, https://www.bootstrappable.org/projects/java-tools.html
+   12. grove-native/AGENTS.md at main - calebc42 - GitHub, https://github.com/calebc42/grove-native/blob/main/AGENTS.md
+   13. The Evolution of Config-Driven (Server-Driven) UI Frameworks - MDPI, https://www.mdpi.com/2674-113x/5/4/52
+   14. https://github.com/calebc42/orgzly-native
+   15. The Full-Source Bootstrap: Building from source all the way down, https://guix.gnu.org/en/blog/2023/the-full-source-bootstrap-building-from-source-all-the-way-down/
+   16. tree-sitter-cli 0.25.3 - GNU Guix packages, https://packages.guix.gnu.org/packages/tree-sitter-cli/0.25.3/
+   17. Packaging a gradle application - Guix issue tracker - GNU.org, https://issues.guix.gnu.org/70886
+   18. Nix finally has a source-bootstrapped OpenJDK - Farid Zakaria, https://fzakaria.com/2026/07/30/nix-finally-has-a-source-bootstrapped-openjdk
+   19. Pure Wayland toolkit prototype - Wakefield - OpenJDK Wiki, https://wiki.openjdk.org/spaces/wakefield/pages/77693134/Pure+Wayland+toolkit+prototype
+   20. Vulkan Rendering Is Now The Default on Linux Wayland, https://blog.jetbrains.com/platform/2026/11/vulkan-rendering-is-now-the-default-on-linux-wayland/
+   21. https://github.com/microsoft/wslg/issues/1498
+   22. https://github.com/zed-industries/zed/discussions/57066
+   23. https://wingolog.org/archives/2026/04/09/wastrel-milestone-full-hoot-support-with-generational-gc-as-a-treat
+   24. https://wingolog.org/pub/fosdem-wastrel-2026-slides.pdf
+   25. https://zed.dev/blog/zed-decoded-rope-optimizations-part-1
+   26. Bootstrappable builds - Wikipedia, https://en.wikipedia.org/wiki/Bootstrappable_builds
+   27. Is Guix full-source bootstrap a lie? - Simon Tournier, https://simon.tournier.info/posts/2023-10-01-bootstrapping.html
+   28. The Shepherd 1.0.0 released! — 2024 — Blog - Guix, https://guix.gnu.org/en/blog/2024/the-shepherd-1.0.0-released/
+   29. [Work in progress] gnu: emacs: update to 27.1 - Guix issue tracker, https://issues.guix.gnu.org/42738
+   30. Let's Try Guix - Ubuntu Buzz, https://www.ubuntubuzz.com/2021/04/lets-try-guix.html
+   31. [PATCH 00/33] *** Update Jami to 20220725, core Qt packages, https://issues.guix.gnu.org/56771
+   32. Comparing b082ea94 and 17b408e6 - Guix Data Service - GNU.org, http://data.guix.gnu.org/compare-by-datetime?base_branch=master&base_datetime=2021-03-15%2000:00:00&target_branch=master&target_datetime=2021-03-21%2023:59:59
+   33. lightening run-time code generation - wingolog, https://wingolog.org/archives/2019/05/24/lightening-run-time-code-generation
+   34. News — GNU Guile, https://www.gnu.org/software/guile/news/
+   35. https://wingolog.org/archives/2014/01/19/elf-in-guile
+   36. Is Guile fast?, https://www.draketo.de/software/guile-fast
+   37. Lisp Dialect Benchmark | Sema Internals, https://sema-lang.com/docs/internals/lisp-comparison
+   38. Emacs-ng: Emacs with Deno runtime and TypeScript | Hacker News, https://news.ycombinator.com/item?id=26453174
+   39. Bringing GNU Emacs to Native Code - arXiv, https://arxiv.org/pdf/2004.02504
+   40. https://github.com/eval-exec/neomacs/blob/main/docs/faq.md
+   41. lessons learned from guile, the ancient & spry - wingolog, https://wingolog.org/archives/2020/02/07/lessons-learned-from-guile-the-ancient-spry
+   42. https://arxiv.org/html/2503.16971
+   43. https://wingolog.org/archives/2025/05/15/guile-on-whippet-waypoint-goodbye-bdw-gc
+   44. whippet hacklog: adding freelists to the no-freelist space - wingolog, https://wingolog.org/archives/2025/08/07/whippet-hacklog-adding-freelists-to-the-no-freelist-space
+   45. https://wingolog.org/pub/fosdem-whippet-2025-slides.pdf
+   46. whippet lab notebook: guile, heuristics, and heap growth - wingolog, https://wingolog.org/archives/2025/05/22/whippet-lab-notebook-guile-heuristics-and-heap-growth
+   47. guile lab notebook: on the move! - wingolog, https://wingolog.org/archives/2025/07/08/guile-lab-notebook-on-the-move
+   48. fibers/fibers.texi at master - wingo - GitHub, https://github.com/wingo/fibers/blob/master/fibers.texi
+   49. Build eb8fb1e0-cb45-4f7c-a3f7-13b447cda830 — bordeaux.guix, https://bordeaux.guix.gnu.org/build/eb8fb1e0-cb45-4f7c-a3f7-13b447cda830
+   50. Text input protocol | Wayland Explorer, https://wayland.app/protocols/text-input-unstable-v3
+   51. wp_fractional_scale_v1 - python-wayland, https://python-wayland.org/wayland/wp_fractional_scale_v1/
+   52. tintty - maxischmaxi - GitHub, https://github.com/maxischmaxi/tintty
+   53. Build ce1be637-7856-45c2-8513-f74a441a8b73 — bordeaux.guix, https://bordeaux.guix.gnu.org/build/ce1be637-7856-45c2-8513-f74a441a8b73
+   54. Build 9f0215c4-876c-4f2e-9191-1deb4a1b3c23 - bordeaux - GNU.org, https://bordeaux.guix.gnu.org/build/9f0215c4-876c-4f2e-9191-1deb4a1b3c23
+   55. https://github.com/deepin-community/foot/blob/master/render.c
+   56. HarfBuzz - Wikipedia, https://en.wikipedia.org/wiki/HarfBuzz
+   57. https://github.com/harfbuzz/harfbuzz/blob/main/NEWS
+   58. HarfBuzz text shaping engine - GitHub, https://github.com/harfbuzz/harfbuzz
+   59. fcft - Rust - Docs.rs, https://docs.rs/fcft/
+   60. Treatise on Font Rasterisation - Freddie Witherden, https://freddie.witherden.org/pages/font-rasterisation/
+   61. Toys / Webring for GNU Guix channels, https://toys.whereis.social/?page=1316&channel=guix
+   62. libsheenbidi-dev_3.1.0-1_arm64.deb Debian Sid Download, https://debian.pkgs.org/sid/debian-main-arm64/libsheenbidi-dev_3.1.0-1_arm64.deb.html
+   63. GitHub - Tehreer/SheenBidi: A sophisticated implementation of, https://github.com/Tehreer/SheenBidi
+   64. libsheenbidi-dev_3.0.0-1_amd64.deb Ubuntu 26.10 Download, https://ubuntu.pkgs.org/26.10/ubuntu-universe-amd64/libsheenbidi-dev_3.0.0-1_amd64.deb.html
+   65. How do I compile tree-sitter parsers? - Stack Overflow, https://stackoverflow.com/questions/61868994/how-do-i-compile-tree-sitter-parsers
+   66. How to put custom grammar and tree-sitter together? #643 - GitHub, https://github.com/tree-sitter/tree-sitter/issues/643
+   67. Installation tests are failing - Guix issue tracker - GNU.org, https://issues.guix.gnu.org/54786
+   68. Guile Show Hub - jointhefreeworld, https://jointhefreeworld.org/guile-show-hub/
+   69. WPF-NT/docs/ACCESSIBILITY.md at main - GitHub, https://github.com/iceteagroup/WPF-NT/blob/main/docs/ACCESSIBILITY.md
+   70. harfrust/HARFBUZZ.md at main - GitHub, https://github.com/harfbuzz/harfrust/blob/main/HARFBUZZ.md
+   71. Releases · harfbuzz/harfbuzz - GitHub, https://github.com/harfbuzz/harfbuzz/releases
+   72. HarfBuzz - Bazel Central Registry, https://registry.bazel.build/modules/harfbuzz/
+   73. Rust: Add Rust 1.59, set default to 1.59. - Guix issue tracker - GNU, https://issues.guix.gnu.org/54439
+   74. https://issues.guix.gnu.org/49946
+   75. Writing Tree-sitter Syntaxes - 010 Editor Manual, https://www.sweetscape.com/010editor/manual/WritingTreesitter.htm
+   76. Nix finally has a source-bootstrapped OpenJDK | daily.dev, https://daily.dev/posts/nix-finally-has-a-source-bootstrapped-openjdk-ltokagcrl
+   77. From C++ to Java - Bootstrappable builds, https://www.bootstrappable.org/projects/java.html
+   78. Wayland By Default in 2026.1 EAP - The JetBrains Blog, https://blog.jetbrains.com/platform/2026/02/wayland-by-default-in-2026-1-eap/
+   79. Towards building modern Android as a Guix package, https://10years.guix.gnu.org/static/slides/07-lepiller.pdf
+   80. emacs/ChangeLog.android at master - GitHub, https://github.com/emacs-mirror/emacs/blob/master/ChangeLog.android
+   81. Advanced features - Emacs NG - A new approach to Emacs, https://emacs-ng.github.io/emacs-ng/js/adv-features/
+   82. https://www.mit.edu/~raeburn/guilemacs/
+   83. https://github.com/remacs/remacs
+   84. NEO Emacs: Experimenting with a Modern Rust + Multi-threads +, https://github.com/remacs/remacs/issues/1597
+   85. https://gwern.net/doc/cs/lisp/emacs/2026-karlsson.pdf
+   86. https://lwn.net/Articles/1001645/
+   87. https://github.com/xpusostomos/schemacs
+   88. 3️⃣ Chapter 3 — The Compose Runtime - PrepLearn, https://preplearn-inky.vercel.app/templates/jetpack-compose-internals-complete-deep-dive/chapter-3-the-compose-runtime
+   89. https://zed.dev/blog/zed-decoded-rope-sumtree
+   90. https://github.com/JakeWharton/mosaic/blob/trunk/mosaic-runtime/src/commonMain/kotlin/com/jakewharton/mosaic/rendering.kt
+   91. Guile Reference Manual - GNU.org, https://www.gnu.org/software/guile/manual/guile.html
+   92. rune/research/05-text-ime-a11y-layout.md at dev - GitHub, https://github.com/anomalyco/rune/blob/dev/research/05-text-ime-a11y-layout.md
+   93. tree-sitter/lib/include/tree_sitter/api.h at master - GitHub, https://github.com/tree-sitter/tree-sitter/blob/master/lib/include/tree_sitter/api.h
+   94. Diff - platform/frameworks/base - Git at Google, https://android.googlesource.com/platform/frameworks/base/+/4312b2dbab27e130a33c1fd9ca4435a4758f5354%5E2..4312b2dbab27e130a33c1fd9ca4435a4758f5354/
+   95. Medium: Inside Jetpack Compose: Composition, Lifecycle, and How, https://tiwariashuism.medium.com/inside-jetpack-compose-composition-lifecycle-and-how-recomposition-actually-gets-optimized-ab8d69a7cf6c
+   96. Decomposing Jetpack Compose - ProAndroidDev, https://proandroiddev.com/decomposing-jetpack-compose-7b7abcd6c81b
+   97. Native UI and multiplatform Compose with Redwood - Reddit, https://www.reddit.com/r/androiddev/comments/14rpezy/native_ui_and_multiplatform_compose_with_redwood/
+   98. Syntax Transformer Helpers (Guile Reference Manual) - GNU Guix, https://doc.guix.gnu.org/guile/2.2.7/en/html_node/Syntax-Transformer-Helpers.html
+   99. Jetpack Compose Performance: 2026 Vkompose Guide | Fora Soft, https://www.forasoft.com/blog/article/vkompose-jetpack-compose-performance
+   100. 探索SlotTable 系统及原理| 你好Compose, https://jetpackcompose.cn/docs/principle/slotTable/
+   101. Implementing snapshot-aware data structures, https://blog.zachklipp.com/implementing-snapshot-aware-data-structures/
+   102. Android, Kotlin & Jetpack Compose MCP Server | Dove Letter, https://doveletter.dev/mcp
+   103. How derivedStateOf works: a deep d(er)ive, https://blog.zachklipp.com/how-derivedstateof-works-a-deep-d-er-ive/
+   104. https://github.com/JakeWharton/mosaic/blob/trunk/mosaic-runtime/src/commonMain/kotlin/com/jakewharton/mosaic/mosaic.kt
+   105. Exploring Modifier.Node for creating custom Modifiers in Jetpack, https://www.revenuecat.com/blog/engineering/compose-custom-modifier
+   106. What's new in the Jetpack Compose August '23 release, https://android-developers.googleblog.com/2023/08/whats-new-in-jetpack-compose-august-23-release.html
+   107. Migrate from Modifier.composed to Modifier.Node | Jetpack Compose, https://developer.android.com/develop/ui/compose/custom-modifiers-node
+   108. https://zed.dev/blog/videogame
+   109. Compose中的经典Modifier（LayoutModifier）本文主要介绍了Lay, https://juejin.cn/post/7350985823079235635
+   110. GitHub - eval-exec/neomacs: NEO Emacs (WIP): GPU powered, https://github.com/eval-exec/neomacs
+   111. Launcher for the accessibility bus - GNOME/at-spi2-core - GitHub, https://github.com/GNOME/at-spi2-core/blob/main/bus/README.md
+   112. How do I access the ATSPI dbus service [closed] - Stack Overflow, https://stackoverflow.com/questions/79842267/how-do-i-access-the-atspi-dbus-service
+   113. org.a11y.atspi.Socket - Ubuntu OS documentation, https://ubuntu.com/os/docs/latest/reference/graphical-interface/at-spi-dbus-xml-interfaces/org.a11y.atspi.Socket/
+   114. org.a11y.atspi.Application:Version - GNOME GitLab, https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Application.html
+   115. https://ubuntu.com/os/docs/latest/reference/graphical-interface/at-spi-dbus-xml-interfaces/org.a11y.atspi.Text/
+   116. https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Text.html
+   117. Buffer Internals (GNU Emacs Lisp Reference Manual), https://www.gnu.org/software/emacs/manual/html_node/elisp/Buffer-Internals.html
+   118. Release Notes — GPUI Kit, https://gpui-kit.com/releases
+   119. https://wingolog.org/archives/2023/10/19/requiem-for-a-stringref
+   120. https://lwn.net/Articles/615220/
+   121. Tree-sitter on large files · Issue #1277 - GitHub, https://github.com/tree-sitter/tree-sitter/issues/1277
+   122. https://git.emacsconf.org/emacsconf-wiki/tree/2026/talks/guile.md?id=f09e6da59da3b8a579557e7f2d0ec1fd4e73e7f0
+   123. https://github.com/lem-project/lem/issues/1867
+   124. https://github.com/intendednull/buiy/blob/main/docs/prior-art/cosmic-text/critiques.md
+   125. Migrating to harfrust · Issue #107 · dfrg/swash - GitHub, https://github.com/dfrg/swash/issues/107
+   126. GNU SRC Release Collection package list - Free Software Foundation, https://www.gnu.org/software/gsrc/package-list.html
+   127. Q: performance benchmarks · Issue #21 · JimmyLefevre/kb - GitHub, https://github.com/JimmyLefevre/kb/issues/21
+   128. rounding differences between harfbuzz and cairo · Issue #1892, https://github.com/harfbuzz/harfbuzz/issues/1892
+   129. Concerns about generative AI uses. #5897 - harfbuzz - GitHub, https://github.com/harfbuzz/harfbuzz/discussions/5897
+   130. fcft/README.md at master · neonkore/fcft · GitHub, https://github.com/neonkore/fcft/blob/master/README.md
+   131. fcft-3.3.2-bp161.1.2 - SUSE Package Hub -, https://packagehub.suse.com/packages/fcft/3_3_2-bp161_1_2/
+   132. https://github.com/AtomUICommunity/TKCode/blob/main/docs/terminal/research/04-rendering-performance.md
+   133. https://github.com/r-c-f/foot/blob/master/wayland.c
+   134. Cairo integration: HarfBuzz Manual, https://harfbuzz.github.io/integration-cairo.html
+   135. Best C drawing libraries for Wayland? : r/GraphicsProgramming, https://www.reddit.com/r/GraphicsProgramming/comments/s9f9rs/best_c_drawing_libraries_for_wayland/
+   136. Windows Binary · Issue #1075 - lepton-eda - GitHub, https://github.com/lepton-eda/lepton-eda/issues/1075
+   137. WSLg Weston aborts on Xwayland clipboard selection assertion and, https://github.com/microsoft/wslg/issues/1519
+   138. Clipboard integration on libweston may cause race condition and, https://github.com/microsoft/wslg/issues/1407
+   139. Weston implements no data-control protocol: background clipboard, https://github.com/microsoft/wslg/issues/1512
+   140. WSLg does not seem to support fractional scaling · Issue #23 - GitHub, https://github.com/microsoft/wslg/issues/23?timeline_page=1
+   141. WSLg does not seem to support fractional scaling · Issue #23 - GitHub, https://github.com/microsoft/wslg/issues/23
+   142. Possible bug with fractional scaling? · Issue #4600 · hyprwm/Hyprland, https://github.com/hyprwm/Hyprland/issues/4600
+   143. Using Fcitx 5 on Wayland, https://fcitx-im.org/wiki/Using_Fcitx_5_on_Wayland
+   144. IME (Input Method Editor) Support · Issue #9 · microsoft/wslg - GitHub, https://github.com/microsoft/wslg/issues/9
+   145. Unable to boot fcitx5(input method) #117 - microsoft/wslg - GitHub, https://github.com/microsoft/wslg/issues/117
+   146. WSL 1 vs WSL 2 - Offtopic - Julia Programming Language, https://discourse.julialang.org/t/wsl-1-vs-wsl-2/133599
+   147. WSL2 vs Native Linux: Performance, GPU and Dev Workflow, https://www.kunalganglani.com/blog/wsl2-vs-native-linux-development
+   148. Slug Algorithm For On-GPU Rendering Of Fonts With Bézier Curves, https://hackaday.com/2026/03/20/slug-algorithm-for-on-gpu-rendering-of-fonts-with-bezier-curves-now-in-public-domain/
+   149. Libvaxis: A modern TUI library - Showcase - Ziggit, https://ziggit.dev/t/libvaxis-a-modern-tui-library/4380
+   150. Synchronized output | vtdn, https://vtdn.dev/docs/decset/mode2026-sync-output
+   151. @mariozechner/pi-tui - npm, https://www.npmjs.com/package/@mariozechner/pi-tui
+   152. https://www.happycoders.eu/java/foreign-function-memory-api/
+   153. What's new in Compose Multiplatform 1.13.0 - Kotlin, https://kotlinlang.org/docs/multiplatform/whats-new-compose-113.html
+   154. JEP 483: Ahead-of-Time Class Loading & Linking - OpenJDK, https://openjdk.org/jeps/483
+   155. Java 25: Updates You Must Know - Medium, https://medium.com/@achrafhasbi/java-25-updates-you-must-know-c15bb1d4c55b
+   156. Java 25 Performance Optimizations (AOT + Leyden + JVM Tuning), https://github.com/geoserver/geoserver-acl/issues/101
+   157. Before you enable virtual threads: test these three bottlenecks, https://mehenna-missoum.com/writing/java-8-to-25/
+   158. https://blog.jetbrains.com/platform/2026/04/from-java-to-wayland-a-pixel-s-journey/
+   159. Signal Chaining, https://docs.oracle.com/javase/8/docs/technotes/guides/vm/signal-chaining.html
+   160. 7.3 Signal Chaining, https://docs.oracle.com/javase/8/docs/technotes/guides/troubleshoot/signals003.html
+   161. Let's Take a Look at... JEP 483: Ahead-of-Time Class Loading, https://www.morling.dev/blog/jep-483-aot-class-loading-linking/
+   162. Platform Ports | emacs-mirror/emacs - DeepWiki, https://deepwiki.com/emacs-mirror/emacs/5.5-platform-ports
+   163. https://behdad.org/doc/text2024/
+   164. 2.6 文字渲染性能, https://wiki.androidperformance.com/part1-fundamentals/ch02-rendering/06-text-rendering-performance.html
+   165. https://atgreen.github.io/repl-yell/posts/libffi-plan-cache/
+   166. https://victoranderssen.com/blog/linux-ipc-benchmark/
+   167. Modern Emacs 31 init.el in 2026: Built-ins, leaf, 4 Packages, https://s.conao3.com/blog/2026/5aa352
+   168. guile compiler tasks - wingolog, https://wingolog.org/archives/2016/02/04/guile-compiler-tasks
+   169. https://guix.gnu.org/en/blog/2021/taming-the-stat-storm-with-a-loader-cache/
+   170. MELPA Packages Dataset Scraper — Emacs Archive - Apify, https://apify.com/confidential_marina/melpa-packages-scraper
+   171. tree-sitter-c 0.24.1 - Guix Packages, https://packages.guix.gnu.org/packages/tree-sitter-c/0.24.1/
+   172. DeepSoftwareAnalytics/RepoTransBench - GitHub, https://github.com/DeepSoftwareAnalytics/RepoTransBench
+   173. AI Code Migration: How Agent Loops Port Codebases Fast, https://www.augmentcode.com/guides/ai-code-migration
+   174. Skeleton-Guided-Translation: A Benchmarking Framework for Code, https://aclanthology.org/2025.findings-emnlp.986.pdf
+   175. Multi-Agent LLM Framework for Repository-Aware Code Translation, https://arxiv.org/html/2508.17720v1
+   176. Ali Reza Ibrahimzada: Home, https://alirezai.cs.illinois.edu/
+   177. Invoking guix shell (GNU Guix Reference Manual), https://guix.gnu.org/manual/devel/en/html_node/Invoking-guix-shell.html

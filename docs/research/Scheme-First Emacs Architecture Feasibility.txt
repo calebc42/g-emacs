@@ -1,0 +1,271 @@
+﻿Feasibility Analysis of a Scheme-Based Emacs Architecture
+Rebuilding or re-hosting Emacs on a Scheme runtime—specifically GNU Guile—is technically feasible today as an independent architectural fork, but architecturally inefficient and socio-technically unviable as an in-place drop-in replacement for upstream GNU Emacs1. Across three decades of engineering experiments—spanning Ken Raeburn’s and Robin Templeton’s guile-emacs, Larry Valkama’s lyrra/guilemacs, Ramin Honary’s Gypsum (later Schemacs), ground-up clones such as xpusostomos/schemacs and guenchi/Schemacs, and Akira Kyle’s December 2026 æmacs (aemacs) prototype—a consistent architectural pattern has emerged: attempts to graft a Scheme virtual machine underneath GNU Emacs’s existing ~300,000-line C core bog down in conformance overhead and C-stack continuation barriers, whereas deleting the C core entirely and pairing a pure-Scheme Emacs Lisp runtime with a decoupled UI protocol proves substantially more tractable1.
+The feasibility calculus shifted decisively between 2020 and late 2026 due to parallel advances in both ecosystems. Upstream GNU Emacs (through releases 28 to 31.1) systematically neutralized the original speed and memory-management arguments for guile-emacs by landing libgccjit native compilation (2.3x to 42x microbenchmark speedups over bytecode), the pdumper portable heap serializer, an experimental Ravenbrook MPS incremental/generational garbage collector (feature/igc3), and boot-time warnings enforcing explicit lexical-binding headers7. At the same time, four developments unlocked a clean-break pure-Scheme pathway demonstrated by æmacs: Spritely’s Hoot compiler targeting WebAssembly GC (Wasm-GC) alongside the Wastrel native ahead-of-time (AOT) compiler, Andy Wingo’s Whippet Immix/Nofl garbage collector replacing Guile’s conservative BDW-GC, cross-platform WebView/GPU display decoupling (independently validated by Common Lisp’s Lem and Rust’s Neomacs), and closed-loop agentic LLM refactoring2.
+Consequently, feasibility depends on which of three architectural paradigms you pursue and which backward-compatibility invariants you are willing to trade away:
+1. Paradigm A — In-Place C-Core VM Replacement (guile-emacs / lyrra/guilemacs): Low practical return on effort. Preserves C and Elisp compatibility by mapping Lisp_Object to Guile SCM descriptors and smob wrappers, but incurs heavy adaptation overhead across roughly 500 dual C/Lisp functions and Emacs’s 22-bit raw-byte string representation, while intermediate C call frames erect continuation barriers that block Guile’s Fibers concurrency and delimited continuations1.
+2. Paradigm B — C-Free Pure-Scheme Elisp Runtime with Decoupled UI (æmacs): High technical feasibility and strongest architectural balance. Eliminates legacy C src/ completely, drops niche compatibility constraints (such as non-Unicode #x3FFFFF raw-byte charsets), loads most of upstream lisp/ and major packages (org-mode, magit) unmodified on Guile Scheme, and delegates font shaping, IME, and smooth scrolling to a WebView/Wasm or GPU frontend over an RPC socket2.
+3. Paradigm C — Ground-Up Pure-Scheme Clone with Package Transpilation (xpusostomos/schemacs, guenchi/Schemacs): High solo-prototype feasibility, low ecosystem viability. Achieves clean native Scheme semantics by translating Elisp packages line-by-line into Scheme using AI tooling, but permanently severs live compatibility with user init.el files and the ~6,300-package MELPA ecosystem4.
+Empirical Post-Mortems Across the Scheme-Emacs Ecosystem
+Evaluating a Scheme-powered Emacs requires examining why historical efforts stalled and how adjacent runtime migrations (Racket CS, Remacs, emacs-ng, Neomacs, NeLisp, and Lem) navigated structurally identical boundaries. For over twenty-five years, developers treated "Emacs on Scheme" as an in-place transplant of the Lisp evaluator inside GNU Emacs17. In practice, projects that retained GNU Emacs’s C substrate stalled on C-boundary impedance mismatches, while ground-up clones that discarded both C and Elisp struggled to replicate GNU Emacs’s 1,393+ built-in primitives and ~80% Elisp core (part of a ~2.4-million-line total repository including bundled ELPA packages)17.
+  
+
+The In-Place Hybrid Lineage of Guile-Emacs and Guilemacs
+Following early-1990s discussions among Richard Stallman, Tom Lord, and Aubrey Jaffer, Ken Raeburn (1999–2009) initiated the classic guile-emacs design: replacing GNU Emacs’s internal Lisp engine and alloc.c mark-and-sweep collector with libguile while retaining the surrounding C subsystems3. Raeburn’s implementation notes highlight how intrusive this boundary was in C: replacing Lisp_Object with Guile’s SCM broke XFASTINT macros (which assumed identical bit representations between C integers and tagged Lisp fixnums), required wrapping non-primitive Emacs vectors, windows, and buffers in Guile smob structures, and introduced mid-allocation GC crash hazards because Guile’s collector can trigger on any allocation rather than strictly at predictable interpreter checkpoints17. Between 2009 and 2014, Daniel Kraft and Robin Templeton (across five Google Summer of Code cycles mentored by Guile co-maintainers Andy Wingo and Ludovic Courtès) built an Elisp-to-Tree-IL front-end on Guile’s compiler tower and rewired Emacs’s data structures onto libguile, yielding a functional 2014 prototype that booted standard Emacs and ran third-party packages1.
+Despite this milestone, guile-emacs went dormant from 2015 to 2024, revealing severe maintenance and performance fragility25. First, contributing to the hybrid required rare simultaneous expertise in Guile VM internals, Emacs’s C macros, and BDW-GC, creating a single-maintainer bottleneck25. Meanwhile, the unintegrated Elisp front-end shipped inside upstream Guile (,L elisp) lacked buffer or file primitives; in a 2020 executable-spec audit by Vasilij Schneidermann (wasamasa), stock Guile Elisp passed only 137 of more than 9,000 Emacs symbols and took ~77 seconds on Guile 2.2.6 and over 6 minutes on Guile 3.0.2 to run a test suite that GNU Emacs 26.3 completed in ~0.1 seconds25. Second, when Larry Valkama (lyrra/guilemacs) and Templeton’s democratic workers cooperative revived the project in 2024—splitting work between a conservative upstream-tracking guile-emacs branch (rebased onto Emacs 30/31) and an experimental opinionated guilemacs fork that drops legacy platforms—Templeton reported that moving from Guile 2 to Guile 3’s JIT yielded no perceptible performance gain in Emacs because C-level conformance overhead overwhelmed baseline VM improvements1.
+The C-Free Web and Wasm Pivot in Aemacs
+While minor unrelated repositories have used the aemacs or Æmacs name on GitHub28, the pivotal architectural experiment is Akira Kyle’s æmacs (aemacs), presented at EmacsConf 20262. Motivated by earlier work embedding a browser inside PGTK Emacs (emacs-webkit), Kyle concluded that inverting the stack—running Emacs inside the web platform—was superior, but had been blocked by the prospect of refactoring GNU Emacs’s C src/ directory2. By combining Valkama’s lyrra/guilemacs Emacs 31 branch with an in-editor LLM coding harness (gptel-agent), Kyle stripped out the legacy C src/ codebase altogether, producing a pure Guile Scheme backend that holds all editor state and communicates over an s-expression WebSocket protocol with a WebView frontend written in Guile and compiled to WebAssembly via Spritely’s Hoot (Wasm-GC) compiler2.
+Crucially, æmacs intentionally breaks 100% GNU Emacs backward compatibility—operating as Unicode-only—to shed legacy C string and display invariants2. Even with that break, æmacs loads most of GNU Emacs’s standard lisp/ tree unmodified, runs major packages including org-mode and magit, and delivers smooth, continuous, inertial scrolling across inline images, PDFs (aemacs-pdf), and embedded web pages (aemacs-webkit), with the UI optionally rendered on a remote machine2. Important caveats apply: as a late-2026 "vibe-coded" research prototype, æmacs has not published public source repository links in its talk abstract, quantitative execution or memory benchmarks, or formal ERT compatibility percentages2.
+Ground-Up Clones Across the Schemacs Lineage
+Three distinct ground-up Scheme editors associated with the Schemacs name illustrate the steep trade-offs of abandoning GNU Emacs’s C and Elisp substrate entirely. Ramin Honary’s Gypsum (subsequently renamed Schemacs16), presented at EmacsConf 2024, targeted portable R7RS Scheme (using Guile as reference host) via functional lenses, parameterized platform APIs, and a custom monadic Elisp interpreter22. Gypsum hit three roadblocks: prioritizing R7RS portability precluded compiling Elisp directly to Guile’s Tree-IL JIT pipeline; reimplementing enough of GNU Emacs’s 1,393 built-in functions just to evaluate subr.el and boot ERT overwhelmed solo development; and driving GTK via Guile-GI (GObject Introspection) produced frequent C-level segfaults with no Scheme stack traces, forcing full GDB debug builds of GTK, GIO, and GLib22.
+Taking the opposite tack on compatibility, xpusostomos/schemacs (2026) built a 100% Guile 3 Emacs clone supporting both a terminal UI and a GTK3/Guile-Cairo pixel UI, UTF-32 internal buffer arrays, narrowing, overlays, font-lock, isearch, Dired, and Magit4. Rather than hosting an Elisp VM, the author uses AI tooling to translate Elisp packages and test suites line-by-line into native Guile Scheme4. While daily-usable as an editor, dropping an Elisp runtime severs live compatibility with user init.el configs and upstream MELPA updates4. Earlier still, guenchi/Schemacs (and newer Chez experiments like paveluv/e) targeted Chez Scheme for its superior native compiler, but guenchi/Schemacs stalled ~6–7 years ago as an early skeleton (emacs.c, init.ss), showing that raw Scheme compiler speed cannot compensate for Emacs’s vast primitive and display surface20.
+
+
+Project
+	Architectural Paradigm
+	Host Runtime & GC
+	Elisp Strategy
+	Display / UI Layer
+	Compatibility & Status (Late 2026)
+	Primary Engineering Lesson
+	GNU Emacs 31.18
+	Reference C microcode + Elisp machine
+	C core (~300k LoC) + libgccjit + alloc.c (feature/igc3 MPS WIP)
+	Native reference (1,393+ built-ins; lexical transition)
+	Monolithic C xdisp.c (~38k LoC); GTK/PGTK, NS, Win32, Android, TTY
+	100% baseline (~6,300 MELPA pkgs; >7,000 ERT tests)
+	libgccjit and MPS GC removed "Elisp is slow" as a reason to switch VMs.
+	guile-emacs / lyrra/guilemacs1
+	Paradigm A: In-place VM & GC replacement in C fork
+	Guile 3 VM (liblightening JIT) + BDW-GC
+	Elisp -> Guile Tree-IL compiler; SCM_ELISP_NIL
+	Legacy Emacs C xdisp.c & toolkits
+	High compatibility; rebased on Emacs 30/31 interactive boot
+	Conformance to C structs & Emacs strings masks Guile 3 JIT speedups; C blocks Fibers.
+	æmacs (aemacs)2
+	Paradigm B: C-free pure-Scheme Elisp VM + RPC UI
+	Pure Guile 3 backend + Hoot Wasm-GC frontend
+	Pure Guile Elisp VM (forked from guilemacs, C src/ removed)
+	WebView rendering Wasm frontend over sexp WebSocket
+	Loads most lisp/ (org-mode, magit) unmodified; Unicode-only; unbenchmarked
+	Dropping C src/ and #x3FFFFF raw bytes is the highest-leverage Pareto cut.
+	Gypsum (Schemacs)16
+	Paradigm B/C hybrid: Portable R7RS editor + Elisp env
+	Portable R7RS Scheme (Guile reference)
+	Custom monadic Elisp interpreter in Scheme
+	GTK via Guile-GI (no TTY)
+	Pre-alpha; blocked on subr.el & 1,393 built-ins
+	Guile-GI C crashes lack Scheme backtraces; avoiding Tree-IL sacrifices speed.
+	xpusostomos/schemacs4
+	Paradigm C: Ground-up 100% Scheme clone
+	Guile 3 (BDW-GC)
+	None; AI translates Elisp packages line-by-line to Scheme
+	Terminal UI + GTK3 / Guile-Cairo pixel UI
+	Self-reported daily-usable clone (ports of Dired, Magit); 0% native Elisp
+	Fast to prototype with AI, but permanently forks away from MELPA & init.el.
+	Racket CS (v8.0+)32
+	Control Case: C runtime replaced by Scheme
+	Chez Scheme + rumble Scheme adapter + rktio C OS shim
+	Racket -> schemify -> Chez nanopass native code
+	Platform GUI bindings over FFI (C core evicted first)
+	Production default; >1,800 pkgs tested (only 12 compile & 5 test failures)
+	Succeeds by moving expanders and control flow out of C before swapping VMs.
+	Neomacs5
+	Control Case: Full C-to-Rust + GPU rewrite
+	Custom Rust NeoVM + Cranelift/JIT + SATB concurrent GC
+	100% native Elisp ABI target (no emulation layer)
+	Dedicated wgpu 120 FPS render thread + TTY
+	Alpha; project reports ~95% compat (495/500 top MELPA pkgs via Emacs oracle)
+	Using stock GNU Emacs as an automated differential test oracle scales parity.
+	Control-Group Validation from Racket CS, Remacs, and Emacs-ng
+Adjacent runtime migrations explain why incremental C-core hybrids stall while clean-boundary replacements succeed. When Matthew Flatt’s team migrated Racket to Chez Scheme (Racket CS), discarding ~200,000 lines of C and adding ~150,000 lines of Scheme and Racket (rumble for delimited continuations, applicable structs, chaperones, and immutable hashes; schemify; and a small portable rktio OS I/O shim), only 12 of more than 1,800 tested packages failed to compile and 5 failed tests—with 14 of those 17 failures caused directly by C API extensions32. Crucially, Racket’s developers spent 2016 rewriting their C macro expander and module system in Racket before introducing Chez Scheme, eliminating Chez’s need to cooperate with pervasive C data structures33. Conversely, incremental GNU Emacs C forks—such as Remacs (which ported 642 primitive DEFUNs to Rust via #[lisp_fn] while 823 remained in C as of May 2019, representing roughly 10% of total C source lines before becoming unmaintained) and emacs-ng (which layered Deno/V8, Tokio WebWorkers, and WebRender atop Remacs, only to find WebWorkers isolated from sequential Elisp calls and native Lisp tests failing)—bogged down in C FFI boundaries and merge maintenance35.
+Deep-Dive Technical Bottlenecks Between Emacs and Guile
+Any viable Scheme-based Emacs must directly resolve four low-level architectural conflicts between GNU Emacs internals and GNU Guile.
+Pervasive C Interleaving and Continuation Barriers
+GNU Emacs’s C core is not a thin OS syscall wrapper like Racket’s rktio or NeLisp’s runtime crate; across 268 C source and header files averaging 2,150 lines (roughly 25% of the core codebase, with 33% of C files utilizing goto an average of 17 times per file), C execution frames interleave across every layer of computation1. Approximately 500 C functions are called directly from both C internals and Lisp, preventing practical dynamic redefinition from Elisp3. More critically, Emacs routinely recurses from C into Lisp and back into C: during screen redraws, redisplay_internal in src/xdisp.c invokes safe_eval and eval_sub (src/eval.c) to evaluate mode-line specs, jit-lock fontification hooks, and window-change callbacks, while xgselect.c multiplexes GLib g_main_context_query descriptors directly inside Emacs’s pselect wait loop40.
+In Guile, lightweight concurrency (Fibers) and delimited continuations suspend execution by saving pending VM stack frames up to a prompt (abort-to-prompt) onto the heap and copying them back onto the stack upon resumption6. However, Guile can only unwind and reinstate stack frames created by the Guile VM; it cannot rewind intermediate stack frames generated by a C compiler6. Any recursion from Scheme through C and back into Scheme—whether through explicit scm_c_with_continuation_barrier calls or accidental barriers inside dynamic-wind nonlocal entry/exit handlers, GOOPS primitive generics, sort, or C hook dispatchers—establishes a continuation barrier6. Attempting to suspend a fiber across a continuation barrier immediately throws an unresumable error6. Retaining GNU Emacs’s C call paths therefore neutralizes Guile’s continuation and concurrency model1.
+The 22-Bit String Format, Buffer Metadata, and Conformance Tax
+The primary runtime bottleneck identified in guile-emacs is string and buffer conformance1. As documented in architectural analyses of Emacs internals, standard Unicode spans U+0000 to U+10FFFF, whereas GNU Emacs extends codepoints to 22 bits (0 to #x3FFFFF): #x110000–#x3FFF7F encodes un-unified legacy character sets (such as Tibetan ISO-2022), and #x3FFF80–#x3FFFFF represents raw invalid bytes (#x80–#xFF)16. This allows Emacs to open corrupted or mixed-encoding files, manipulate them with normal Elisp string functions, and save them back losslessly without replacing invalid sequences with U+FFFD16. Additionally, Emacs strings carry text-property interval trees (preserving stickiness and 0-to-1-based offset translations when copied to and from gap buffers), obey mutable per-buffer case tables (used by packages like erc.el to remap []\ to {}| under RFC 1459), execute custom Code Conversion Language (CCL) bytecode, and interact with a backtracking regexp engine (regex-emacs.c) that reads buffer syntax tables, text-property overrides, and cursor position assertions (\=)16.
+Guile Scheme strings share none of these properties. Historically, Guile stored strings as Latin-1 (8-bit narrow) or UTF-32 (32-bit wide) Unicode scalar arrays to satisfy Scheme’s O(1) string-ref expectation, raising errors on invalid byte sequences to prevent security vulnerabilities such as SQL injection48. Andy Wingo’s planned string overhaul transitions Guile to UTF-8 (and WTF-8 on Wasm targets) using Swift-style indexing "breadcrumbs" to accelerate codepoint lookups51. In guile-emacs, reconciling these models required implementing Elisp strings as a distinct VM data type alongside Scheme strings—avoiding transcoding inside pure Elisp, but requiring encoding/decoding conversions whenever strings crossed between Elisp and Scheme libraries and adding conformance overhead that masked Guile 3’s JIT gains1. By contrast, xpusostomos/schemacs uses UTF-32 buffer arrays behind an abstract chunked interface4, while æmacs adopts a Unicode-only design that sacrifices lossless raw-byte string editing to unlock native Guile and Wasm performance2.
+Semantic Impedance Across Nil, Lisp-2 Namespaces, and Dynamic Scope
+Hosting Elisp on Guile is cleaner than bridging JavaScript (emacs-ng), yet three language-level mismatches require dedicated runtime handling. The first is the #nil equality trilemma: Elisp merges boolean false and the empty list into nil, whereas Scheme distinguishes #f and '()48. Guile defines a low-level immediate constant SCM_ELISP_NIL (#nil) in libguile/boolean.h whose bit representation differs by one bit from #f, #t, and '(), allowing single-bit mask checks where Scheme (boolean? #nil), (not #nil), and (null? #nil) all return #t53. While this lets Scheme fold traverse Elisp nil-terminated lists seamlessly, transitivity of Scheme’s equal? dictates that (eq? #nil #f) and (eq? #nil '()) return #f in Scheme (while evaluating as equal—and per Templeton, targeted to be eq—inside Elisp)48. Consequently, standard Scheme code written with (eq? x #f) or (eq? l '()) rather than (not x) or (null? l) breaks when touching Elisp data53.
+Second, classic Elisp depends heavily on dynamic variable binding (specpdl) and C-struct per-buffer variable slots declared via DEFVAR_PER_BUFFER (BVAR fields and local_var_alist in buffer.h)40. Mapping dynamic variables onto Guile’s Fluids (compile-tree-il.scm) introduces lookup overhead relative to lexical closures, requiring ongoing Guile-side dynamic-binding optimizations3. Fortunately, upstream GNU Emacs 30.1 and 31.1 aggressively accelerated the ecosystem’s transition by failing builds or emitting startup warnings on .el files missing a lexical-binding directive ahead of making lexical scope the future default7. Third, reconciling Elisp’s Lisp-2 separate function/value namespaces with Scheme’s Lisp-1 single namespace forces Scheme extensions to import Elisp namespaces explicitly and deal with Elisp-centric stack traces, advice (nadvice.el), generalized variables (gv.el), and pcase.el macro expansions—an area Templeton is actively researching via a polyglot Elisp/Common Lisp/Scheme MOP layer1.
+Concurrency Limits When Pairing Fibers With Shared Global State
+Replacing Emacs’s cooperative Global Interpreter Lock (GIL)—which switches OS threads only at explicit yields or wait_reading_process_output I/O boundaries while swapping specpdl dynamic bindings40—with Guile’s Fibers does not make Emacs parallel automatically. As Templeton emphasized at EmacsConf 2024, Fibers does not make Emacs buffers, cons cells, vectors, windows, or the global Vobarray thread-safe1. Preempting mutator fibers across peer kernel threads (which Fibers schedules at 100 Hz CPU time by default6) over shared mutable editor globals triggers immediate data races6.
+Production architectures in GNU Shepherd 1.0, Commercial Emacs, and NeLisp define the viable concurrency boundary40. Shepherd 1.0 encapsulates each service’s mutable state inside an isolated fiber actor accessed strictly via Concurrent ML message channels, avoiding shared-memory mutexes and callback chains6. In a C-free Guile Emacs, Fibers immediately solves asynchronous I/O latency (LSP streams, AI agent responses, network sockets) on a single editor mutator thread, while true multi-core parallelism must be restricted either to isolated compute actors, explicit thread-local buffers, or thread-local symbol/allocation heaps (analogous to Commercial Emacs’s shadowing thread_state->obarray and red-black memory branches or NeLisp’s clone(2) worker pools)1.
+Production-Scale Runtime Lessons from GNU Guix, Whippet, and Emacs Evolution
+GNU Guix—which added 12,525 new packages and 29,932 package updates in its January 2026 v1.5.0 release to remain among the ten largest software distributions tracked by Repology—demonstrates in production that Guile 3 scales to a massive, multi-hundred-contributor Lisp codebase62. Simultaneously, Guix’s operational bottlenecks expose startup I/O and garbage-collection constraints that any Guile-based Emacs must engineer around to match GNU Emacs 31.1.
+  
+
+Execution Throughput Across Guile 3 JIT, Libgccjit, and Chez Scheme
+No independent peer-reviewed study benchmarks Guile 3’s Tree-IL Elisp compiler directly against GNU Emacs 31’s libgccjit native compiler on identical editor workloads, so runtime ceilings must be triangulated from cross-dialect benchmarks and compiler papers. On Sema’s simple/idiomatic cross-Lisp I/O and parsing benchmark, Guile 3 finishes in 5,009 ms—3.2x faster than interpreted Emacs Lisp (16,147 ms), though 2.1x slower than Chez Scheme (2,421 ms), 2.4x slower than Gambit (2,092 ms), and 1.7x slower than SBCL (3,025 ms)64. Similarly, Arne Babenhauserheide’s January 2026 compilation of single-run R7RS microbenchmarks places Guile 3’s geometric mean slowdown at 4.50 versus Chez Scheme’s 1.81 (~2.5x gap, and ~3.5x behind SBCL)65.
+Crucially, Guile 3’s liblightening JIT is a fast baseline template native code generator rather than a type-specializing optimizing JIT1. Meanwhile, Andrea Corallo’s native-comp in GNU Emacs 28+ lowers lexically scoped Elisp bytecode (LAP) into an SSA representation (LIMPLE) with type and value propagation before invoking GCC’s full optimization pipeline via libgccjit (.eln), delivering 2.3x to 42x speedups over Elisp bytecode (typically 4x–5x on general Elisp workloads)9. Experimental runtimes such as Juicemacs (Graal Truffle speculative JIT) likewise match native-comp68. Thus, raw loop throughput is no longer a compelling justification for migrating Emacs to Guile22. Guile’s true compiler value lies in structural capabilities Elisp lacks: mandatory tail-call elimination (lowering tail recursion into goto jumps without stack growth), native multiple return values, the full numeric tower, cross-module inlining (Guile 3.0.8), O(1) jump-table dispatch on case/match chains (3.0.5), and WebAssembly compilation via Hoot1.
+Startup Architecture Comparing Pdumper Images With ELF Stat Storms
+Startup mechanics highlight a critical operational contrast between Emacs’s monolithic heap snapshots and Guile’s per-module object files. During bootstrap (loadup.el), GNU Emacs preloads core .elc/.eln libraries and dumps the live heap via pdumper into a single emacs.pdmp file mapped at startup9. In a December 2026 community benchmark on Emacs 31.1 by developer Conao3 (median of seven runs), a 31-line built-in configuration booted in 320.1 ms (151 features, adding +57.0 ms over empty startup), and a practical 73-line daily setup with seven external completion packages (leaf, vertico, orderless, marginalia, consult, plus built-in eglot and treesit) booted in 616.9 ms (200 features)72. Guile, lacking an unexec/pdumper heap dumper, compiles each Scheme module into an ELF .go file mapped read-only via Guile’s custom mmap loader—sharing .rtl-text bytecode and .rodata pages across processes while relocating only a small writable .data root segment—so a bare Guile 2.2+ process starts in 8 ms using 1,852 kB of private dirty memory17.
+At Guix scale, however, splitting hundreds of modules across separate .go files and search-path directories creates severe filesystem stat storms74. In Guix’s official dynamic-loader telemetry on Emacs (89 shared libraries across 39 RUNPATH directories), simply running emacs --version without a loader cache triggered 3,325 system calls—including 1,851 openat calls and 501 stat calls, of which 2,227 (67%) were failed file probes—before a per-application loader cache cut total syscalls 3x to 1,128 and failed probes by 98.9% to 2474. Guile’s own module loader exhibits the same pathology when traversing large %load-compiled-path trees: entangled module imports cause excessive .go files to be mmapped (Guix issue #54539), and unmodularized scripts trigger slow on-the-fly auto-compilation (lepton-eda issue #727)75. (Even Racket CS observed cold startup rise from 268 ms to 461 ms on racket -l racket in 2019 due to larger machine-code images before v8.0 code-size reductions32.) To match pdumper, a Guile-based Emacs must either link core modules into bundled multi-module ELF .go images (as proposed by Wingo75) or use Hoot + Wastrel AOT compilation, which compiles a full 6.6 MB Wasm REPL (-fruntime-modules) via C into a self-contained 33 MB native x86-64 binary that boots and exits in ~17 ms (running within ~27% of native Guile speed: 4.44 s vs. 3.5 s on Wingo’s April 2026 quad-tree benchmark, and 5x–6x faster than browser Wasm)12.
+Garbage Collection Upgrades Across Whippet and Ravenbrook MPS
+Memory management has simultaneously matured on both sides, removing historical dealbreakers for each runtime. Guile relied since 2008 on the conservative Boehm-Demers-Weiser (BDW-GC) collector (libgc) to accommodate unrooted SCM pointers on the C stack80, incurring uncompacted pinned fragmentation, slower free-list allocation, and weaker multi-core tracing scalability on heavy Guix heaps66. In 2025–2026, Andy Wingo integrated Whippet into Guile (wip-whippet, removing ~3,000 lines of BDW C glue), introducing an Immix-inspired Nofl Mostly-Marking Collector (mmc)15. Nofl stores GC metadata in a side table (1 byte per 16 payload bytes, a 6.25% upper bound), preserving Guile’s 2-word (16-byte) pairs while supporting optimistic evacuation (pinning conservatively referenced objects in place while compacting evacuable blocks), lock-free ephemeron weak hash tables, sticky-mark generational barriers, and a 7.6x parallel tracing speedup on 8 threads (nboyer-4, vs. 5.4x for BDW-GC)12. On Wingo’s April 2026 Wastrel benchmark, generational MMC recorded a 0.256 ms median pause (0.272 ms p95, 7.168 ms max), totaling 84.214 ms across 4,445.267 ms (1.89% of runtime)—low enough that overall wall-clock runtime matched BDW-GC because execution was evaluator-bound rather than GC-bound12. Remaining Whippet maturity tasks include wiring GC-triggered weak-table resizing and fixing tight-heap pathologies (such as a 16-byte hole fragmentation livelock during bootstrap on 7,072-byte vectors and 6x higher overhead than BDW on earley at a tight 1.5x heap multiplier)15.
+Meanwhile, upstream GNU Emacs is replacing its single-threaded alloc.c mark-and-sweep collector40 with Ravenbrook’s incremental, generational Memory Pool System (MPS) (--with-mps), actively developed on feature/igc and feature/igc3 through late 2026 across Linux, macOS, and Windows (resolving SIGPROF/SIGSEGV handler races and migrating ambiguous C roots to igc_xalloc_lisp_objs_exact)10. Early adopters of feature/igc3 already report the disappearance of noticeable UI freezes89. Thus, Whippet eliminates BDW-GC as an argument against Guile, while MPS eliminates GC pauses as pressure for upstream Emacs to adopt Guile.
+Recent Feasibility Multipliers in Display Decoupling and Agentic Migration
+If straight-line JIT throughput and garbage collection no longer motivate an in-place Guile transplant, two structural multipliers explain why æmacs reached daily-package usability (org-mode, magit) in late 2026 with a fraction of the historical engineering headcount2.
+Decoupling Redisplay Over WebView, Hoot Wasm-GC, and GPU Protocols
+Rebuilding a cross-platform GUI display engine directly atop raw Lisp C-FFI bindings is a recurring failure mode. GNU Emacs’s xdisp.c (~38,000 lines of C) is tightly entangled with buffer internals, bidirectional text reordering (bidi.c), variable-pitch font metrics, and platform toolkits across X11, Wayland PGTK, macOS, Win32, Android, and TTYs16. When Gypsum attempted to render via GTK using Guile-GI, minor type errors triggered C-level crashes with no Scheme stack traces22.
+Independently, the Common Lisp Emacs-like IDE Lem reached the exact same conclusion: maintainer cxxxr deprecated lem-sdl2 in favor of a WebView frontend because Common Lisp bindings for SDL2, GTK4, Qt5, and Wayland were unmaintained or lacked Windows/macOS portability; modern UI chrome (inline HTML/Markdown, shadows, rounded borders) required brittle pixel manipulation in SDL2; and non-ASCII Input Method Editor (IME) support (critical for CJK languages) was practically unfixable in SDL2, whereas an OS WebView provides native font shaping, CJK IME, and rich media rendering with no perceived difference in input latency or responsiveness14.
+æmacs adopts this WebView separation while keeping the frontend entirely in Scheme by compiling Guile to WebAssembly (Wasm-GC) via Hoot and linking frontend and backend over an asynchronous s-expression WebSocket protocol2. This client-server split—mirroring Neovim’s msgpack-rpc UI architecture and Neomacs’s separation of its Lisp mutator thread from a dedicated 120 FPS wgpu compositor thread5—eliminates ~100,000+ lines of C toolkit and display code, isolates smooth inertial scrolling and PDF/web rendering from Lisp evaluation pauses, supports remote GUI rendering across machines natively, and opens a path to compiling the entire backend into the browser via Hoot2.
+Closed-Loop Agentic Refactoring Gated by Differential Test Oracles
+Projects launched or accelerated in 2025–2026—including æmacs (gptel-agent), xpusostomos/schemacs, Rust’s Neomacs, and Romacs—rely heavily on LLM coding agents to compress multi-year porting workloads2. However, empirical repository-translation research establishes strict engineering conditions separating verifiable ports from fragile "AI slop"34.
+  
+
+Peer-reviewed repository-level benchmarks—including RepoTransBench (1,897 samples averaging 2,394 LoC across 7 languages), TRANSREPO-BENCH (EMNLP 2025), and RepoTransAgent—show that unverified one-shot LLM translation collapses on multi-file repositories, achieving 0.0% functional pass rates on RepoTransBench (26.2% compile rate) and 26.65% even on TRANSREPO-BENCH, while Augment Code’s migration synthesis notes an 8.1% full-project one-shot ceiling for GPT-4 and a 20.8% pass rate (5/24 tests) for deterministic transpilers like C2Rust95. Adding repository-aware compilation and test feedback (RepoTransAgent) lifts functional pass rates to 32.8% overall on RepoTransBench and 45.84% on C#-to-Java suites (note also RepoTransBench’s strong directional asymmetry: translating static C to dynamic Scheme aligns with the 45%–63% static-to-dynamic tier rather than the <10% dynamic-to-static tier)95. In Augment Code’s vendor analysis of multi-turn agentic loops (Claude Code), 10 iterative compile-test-repair cycles lift a 79.3% baseline to 92.1%, and the AlphaTrans academic study found developers resolved remaining repository-level defects in an average of 20.1 hours (5.5 to 34 hours) to reach 100% passing tests96.
+Crucially, RustRepoTrans attributes 77.9% of translation errors to misunderstood language semantics—silent semantic drift (such as #nil vs. #f truthiness, interval-tree stickiness, or dynamic scope leaks) that compiles cleanly, alongside 62% API misuse and 19.6% package hallucination rates summarized in Augment Code’s review, with test-suite overfitting posing the chief hazard of closed agentic loops16. Modern Emacs rewrites overcome overfitting by using stock GNU Emacs itself as an automated differential test oracle, bolstered by GNU Emacs’s 7,000+ built-in ERT tests (make check)96. In self-reported repository metrics, NeLisp runs 27,853 differential parity checks (make emacs-parity, 0 discrepancies) plus 2,409 passing ERT tests across its minimal standalone runtime41, and Neomacs pairs massive agentic refactoring (scrutinized by reviewers noting ~2 million diff lines in a week) with oracle parity suites covering 495 of the top 500 MELPA packages13. Applying an identical differential oracle to æmacs’s pure-Guile Elisp layer—rather than translating ~6,300 MELPA packages into Scheme as xpusostomos/schemacs attempts—keeps the verification surface bounded to ~1,400 core primitives4.
+Socio-Technical Blockers, Cross-Platform Risks, and Strategic Playbook
+Even with a clean pure-Scheme backend, two external constraints—non-POSIX platform portability and upstream community governance—dictate how a Scheme-based Emacs must be positioned.
+The Cross-Platform Portability Gap Across Windows, macOS, and Mobile
+Upstream Emacs co-maintainer Eli Zaretskii requires "rock solid" cross-platform stability before any runtime change can be considered for canonical GNU Emacs3. GNU Emacs 31.1 runs natively on Linux (X11/Wayland PGTK), macOS, Windows (native Win32/MinGW), *BSDs, and native Android (via an in-tree Java/JNI EmacsActivity, EmacsService, document providers, and touch-screen translation layer)8.
+GNU Guile, by contrast, is heavily POSIX/GNU-Linux-oriented3. On Windows/MinGW, stock Guile 2.2 and 3.0 suffered from an unmerged type-collision build bug dating back to 2016 (lepton-eda issue #1075), blocking native Windows builds for downstream applications until guilemacs contributors patched a custom fork (lyrra/guile#2) in March 2025104. Likewise, guile-fibers relies on epoll (Linux) and kqueue (macOS/*BSD) primitives rather than native Windows IOCP6. Consequently, compiling Guile to WebAssembly via Hoot (æmacs) offers a much more realistic path to cross-platform parity across Windows, macOS, mobile devices, and browsers than maintaining native Win32 C builds of libguile2.
+Upstream Governance, Release Coupling, and Ecosystem Fragmentation
+Merging a Guile dependency into upstream GNU Emacs faces formidable governance and ecosystem headwinds. Embedding libguile ties Emacs’s release cycle, bootstrap chain, and OS support matrix to Guile’s maintainers—a coupling skeptics like Schneidermann and upstream maintainers resist3. Furthermore, Emacs’s cultural superpower is linguistic homogeneity: every user init.el, built-in mode, and MELPA package shares a single inspectable Lisp-2 language105. Introducing Scheme splits documentation, stack traces, and macro tooling across Lisp-1 and Lisp-2 conventions, while extension authors still write in Elisp so their packages work for standard GNU Emacs users46. Combined with upstream Emacs 29–31’s strong momentum—bundling treesit, eglot, use-package, which-key, completion-preview-mode, libgccjit, and feature/igc3 MPS—upstream replacement is effectively off the table9.
+Comparative Feasibility Matrix
+
+
+Evaluation Dimension
+	Paradigm A: In-Place C Hybrid (guile-emacs)
+	Paradigm B: C-Free Guile Elisp VM + RPC/Wasm UI (æmacs)
+	Paradigm C: Pure-Scheme Clone + AI Porting (schemacs)
+	Technical Feasibility
+	Medium (Boots on Emacs 30/31, but high C/GC friction)1
+	High (Demonstrated in æmacs running org-mode & magit without C src/)2
+	High (Demonstrated as a standalone editor in xpusostomos/schemacs)4
+	MELPA / init.el Compatibility
+	High (~100% Target) (Preserves C & raw-byte semantics)1
+	Broad (~Most lisp/ Unmodified) (Unicode-only cut drops #x3FFFFF raw bytes & C modules)2
+	0% Native (Requires AI/manual line-by-line translation into Scheme)4
+	Execution Performance Ceiling
+	Low–Medium (Conformance tax masks Guile 3 JIT gains; lags libgccjit)1
+	Medium–High (Native Guile 3 / Whippet + hardware-composited WebView UI)2
+	High (No Elisp emulation tax; highest if hosted on Chez Scheme)4
+	Concurrency & Async Gain
+	Low (C stack frames erect continuation barriers blocking Fibers)1
+	High for I/O (Pure Scheme stack enables Fibers actors & remote WebSocket UI)2
+	High (Clean green-field actor or thread-local buffer design)1
+	Cross-Platform Reach
+	Weak on Windows (libguile MinGW debt; drops legacy OSes)3
+	High via Wasm/WebView (Browser, Linux, macOS, remote client-server; Hoot portable)2
+	Medium (Guile-GI/GTK3 fragile on macOS/Windows; TTY portable)4
+	Upstream GNU Merge Odds
+	Very Low (libgccjit + MPS removed need; platform & governance resistance)3
+	Not Targeted (Intentional hard fork / web-native distribution)2
+	Not Targeted (Independent Scheme editor ecosystem)4
+	Recommended Engineering Playbook
+For engineers or teams building a Scheme-based Emacs today, the combined lessons of Guix, guile-emacs, æmacs, schemacs, Racket CS, and Neomacs yield a concrete six-step execution blueprint centered on Paradigm B:
+1. Evict the C src/ Core Behind a Minimal rktio-Style OS Shim: Follow æmacs and Racket CS by implementing Emacs’s ~1,400 primitives in pure Guile Scheme compiled via Tree-IL, eliminating the ~500 dual C/Lisp functions so no C stack frames sit between the command loop, macro expansion, hooks, and Lisp evaluation2. Isolate OS interaction to non-blocking suspendable ports and external subprocess IPC (git, rg, LSP servers) so Fibers never hits an accidental continuation barrier6.
+2. Adopt an Explicit Unicode-Only Text Contract With Dedicated Binary Buffers: Follow æmacs in dropping Emacs’s 22-bit #x3FFFFF un-unified charsets and raw-byte string encodings in favor of native Unicode strings and pure-Scheme tree structures (chunked buffers or ropes storing text-property intervals, markers, and line caches in-tree, as in Rune and Zed)2. Support raw binary editing via explicit bytevector buffer modes rather than penalizing every string operation across the VM1.
+3. Standardize a Decoupled S-Expression Display Protocol Over Hoot/WebView and TTY: Do not port xdisp.c or bind GTK directly via Guile-GI16. Use æmacs’s s-expression WebSocket protocol to drive a Hoot Wasm-GC WebView frontend for variable-pitch typography, CJK IME, smooth inertial scrolling, inline PDFs, and web views, paired with a lightweight terminal client (-nw) connecting to the same headless Guile server2.
+4. Build on Guile’s Whippet GC and Eliminate .go Stat Storms via Bundling or Wastrel: Target Guile’s wip-whippet generational mostly-marking collector rather than BDW-GC to obtain sub-millisecond median GC pauses (0.256 ms), 6.25% side-table overhead, and lock-free ephemeron weak tables12. Avoid Guix-style 3,325-syscall startup stat storms by linking core preloaded modules into bundled multi-module ELF .go images or compiling the core binary natively via Hoot + Wastrel (~17 ms cold boot)12.
+5. Gate All Agentic Refactoring With a Stock GNU Emacs 31.1 Differential Oracle: Never rely on unverified one-shot LLM translation or per-package Scheme rewrites (xpusostomos/schemacs)4. Build an automated CI differential harness (modeled on NeLisp’s 27,853-check make emacs-parity and Neomacs’s top-500 MELPA matrix) that executes GNU Emacs’s 7,000+ ERT tests against both stock Emacs 31.1 and the pure-Guile Elisp VM to catch #nil/#f leaks, dynamic-scope regressions, and interval-tree drift on every commit13.
+6. Differentiate on Capabilities Upstream C-Bound Emacs Cannot Replicate: Once unmodified org-mode, magit, eglot, and standard user configs pass parity suites, focus product differentiation not on raw microbenchmark speed—where libgccjit already excels—but on features uniquely enabled by a pure-Guile/Hoot stack: actor-isolated Fibers concurrency (the Shepherd 1.0 pattern), zero-install browser/remote Wasm execution, and object-capability secure IPC linking Emacs directly with GNU Guix and GNU Shepherd into a cohesive single-language Lisp environment1.
+Works cited
+1. 2024 - talks - Beguiling Emacs: Guile-Emacs relaunched! - EmacsConf, https://emacsconf.org/2024/talks/guile/
+2. https://git.emacsconf.org/emacsconf-wiki/tree/2026/talks/guile.md?id=f09e6da59da3b8a579557e7f2d0ec1fd4e73e7f0
+3. Using Guile for Emacs - LWN.net, https://lwn.net/Articles/1001645/
+4. https://github.com/xpusostomos/schemacs
+5. GitHub - eval-exec/neomacs: NEO Emacs (WIP): GPU powered, https://github.com/eval-exec/neomacs
+6. fibers/fibers.texi at master - wingo - GitHub, https://github.com/wingo/fibers/blob/master/fibers.texi
+7. How to *totally* and *completely* remove the "no lexical binding, https://emacs.stackexchange.com/questions/85745/how-to-totally-and-completely-remove-the-no-lexical-binding-warning
+8. GNU Emacs - Wikipedia, https://en.wikipedia.org/wiki/GNU_Emacs
+9. Bringing GNU Emacs to Native Code - arXiv, https://arxiv.org/pdf/2004.02504
+10. Use a more responsive Emacs by testing the IGC development branch, https://onlisp.co.uk/Use-a-more-responsive-Emacs-by-testing-the-IGC-development-branch.html
+11. Has the IGC branch been merged into Emacs master? - Reddit, https://www.reddit.com/r/emacs/comments/1rtw1sk/has_the_igc_branch_been_merged_into_emacs_master/
+12. https://wingolog.org/archives/2026/04/09/wastrel-milestone-full-hoot-support-with-generational-gc-as-a-treat
+13. NEO Emacs | Emacs from the Future, https://neomacs.com/
+14. Webview frontend and deprecation of lem-sdl2 · Issue #1867 - GitHub, https://github.com/lem-project/lem/issues/1867
+15. guile on whippet waypoint: goodbye, bdw-gc? - wingolog, https://wingolog.org/archives/2025/05/15/guile-on-whippet-waypoint-goodbye-bdw-gc
+16. https://kyo.iroiro.party/en/posts/why-rewriting-emacs-is-hard/
+17. https://www.mit.edu/~raeburn/guilemacs/
+18. emacsconf-wiki - Sources for the EmacsConf wiki (emacsconf.org), https://git.emacsconf.org/emacsconf-wiki/diff/2026/talks?id=bce44a1ff46f6ef57457fcb514ee68cf3f34f7db&id2=eb63f9d719b738618803b9e2675ebc6d703030e1
+19. https://emacsconf.org/2026/talks/guile
+20. guenchi/Schemacs: Emacs implementation on Chez Scheme - GitHub, https://github.com/guenchi/Schemacs
+21. MELPA Packages Dataset Scraper — Emacs Archive - Apify, https://apify.com/confidential_marina/melpa-packages-scraper
+22. talks - Gypsum: my clone of Emacs and ELisp written in Scheme, https://emacsconf.org/2024/talks/gypsum/
+23. Bringing GNU Emacs to Native Code - European Lisp Symposium, https://www.european-lisp-symposium.org/static/2020/corallo-nassi-manca-slides.pdf
+24. Why Is Emacs' Codebase So Huge, and Should I Be Concerned?, https://www.reddit.com/r/emacs/comments/1qb5zb5/why_is_emacs_codebase_so_huge_and_should_i_be/
+25. https://emacsninja.com/posts/state-of-emacs-lisp-on-guile.html
+26. Guile Emacs: What's Old Is New Again - Irreal.org, https://irreal.org/blog/?p=12635
+27. Guile Emacs: Is anyone still working on it? - Reddit, https://www.reddit.com/r/emacs/comments/6zavn8/guile_emacs_is_anyone_still_working_on_it/
+28. Maxi Wolff smile13241324 - GitHub, https://github.com/smile13241324
+29. Alex Wakefield aewakefield - GitHub, https://github.com/aewakefield
+30. guenchi - GitHub, https://github.com/guenchi
+31. A fully customizable self-aware Emacs-like editor written in Chez, https://www.reddit.com/r/emacs/comments/1w14b5g/a_fully_customizable_selfaware_emacslike_editor/
+32. https://blog.racket-lang.org/2021/01/racket-status.html
+33. Racket-on-Chez Status: January 2018, https://blog.racket-lang.org/2018/01/racket-on-chez-status.html
+34. NEO Emacs: Experimenting with a Modern Rust + Multi-threads +, https://github.com/remacs/remacs/issues/1597
+35. Switch project to Rust, is that possible at all? · Issue #8669 · neovim, https://github.com/neovim/neovim/issues/8669
+36. Advanced features - Emacs NG - A new approach to Emacs, https://emacs-ng.github.io/emacs-ng/js/adv-features/
+37. Getting started - Emacs NG - A new approach to Emacs, https://emacs-ng.github.io/emacs-ng/handbook/getting-started/
+38. Emacs-ng: Emacs with Deno runtime and TypeScript | Hacker News, https://news.ycombinator.com/item?id=26453174
+39. https://github.com/remacs/remacs
+40. The GNU Emacs Architecture: Unlocking the Core - Gwern.net, https://gwern.net/doc/cs/lisp/emacs/2026-karlsson.pdf
+41. NeLisp v1.0 — Emacs Lisp implemented in Elisp, plus a small Rust, https://www.reddit.com/r/lisp/comments/1sx3omn/nelisp_v10_emacs_lisp_implemented_in_elisp_plus_a/
+42. jave/xwidget-emacs - GitHub, https://github.com/jave/xwidget-emacs
+43. Re: Emacs crashes, http://emacs-w3m.namazu.org/ml/msg08028.html
+44. File: xgselect.c | Debian Sources, https://sources.debian.org/src/emacs/1%3A30.1%2B1-6/src/xgselect.c
+45. Guile Reference Manual - GNU.org, https://www.gnu.org/software/guile/manual/guile.html
+46. I would help fund the development of Guile Emacs, given the chance., https://www.reddit.com/r/emacs/comments/equuct/i_would_help_fund_the_development_of_guile_emacs/
+47. Guile-Emacs Relaunched - Hacker News, https://news.ycombinator.com/item?id=42303054
+48. The future of Emacs, Guile, and Emacs Lisp - LWN.net, https://lwn.net/Articles/615220/
+49. Buffer Internals (GNU Emacs Lisp Reference Manual), https://www.gnu.org/software/emacs/manual/html_node/elisp/Buffer-Internals.html
+50. XEmacs 21.5.37 "lettuce" is released, https://www.xemacs.org/Releases/21.5.37.html
+51. https://wingolog.org/archives/2023/10/19/requiem-for-a-stringref
+52. Hoot Scheme-to-Wasm compiler update 11 Oct 2023 - wingolog, https://wingolog.org/pub/wasm-cg-2023-10-scheme-slides.pdf
+53. Nil (Guile Reference Manual) - GNU Guix, https://doc.guix.gnu.org/guile/2.2.7/en/html_node/Nil.html
+54. lilypond v2.26.0 - Passed - Package Tests Results - GitHub Gist, https://gist.github.com/choco-bot/4a73b9149f417efcb5f5912280634419
+55. Emacs 31 started throwing 'lexical-binding' warnings at each boot, https://github.com/syl20bnr/spacemacs/issues/16959
+56. emacs-mode files fail to build with "file has no lexical-binding, https://github.com/agda/agda/issues/7730
+57. emacs extensions in guile? - Reddit, https://www.reddit.com/r/emacs/comments/ew0csv/emacs_extensions_in_guile/
+58. Pattern Matching: pcase : r/emacs - Reddit, https://www.reddit.com/r/emacs/comments/jhg4xn/pattern_matching_pcase/
+59. emacs/lisp/emacs-lisp/cl-macs.el at master · emacs-mirror/emacs, https://github.com/emacs-mirror/emacs/blob/master/lisp/emacs-lisp/cl-macs.el
+60. Romacs: Emacs in Rust, 180x Faster and Finally Multi-threaded, https://www.reddit.com/r/emacs/comments/1ygr71i/romacs_emacs_in_rust_180x_faster_and_finally/
+61. The Shepherd 1.0.0 released! — 2024 — Blog - Guix, https://guix.gnu.org/en/blog/2024/the-shepherd-1.0.0-released/
+62. GNU Guix 1.5.0 released — 2026 — Blog, https://guix.gnu.org/blog/2026/gnu-guix-1.5.0-released/
+63. GNU Guix transactional package manager and distribution — GNU, https://guix.gnu.org/
+64. Lisp Dialect Benchmark | Sema Internals, https://sema-lang.com/docs/internals/lisp-comparison
+65. Is Guile fast?, https://www.draketo.de/software/guile-fast
+66. lessons learned from guile, the ancient & spry - wingolog, https://wingolog.org/archives/2020/02/07/lessons-learned-from-guile-the-ancient-spry
+67. lightening run-time code generation - wingolog, https://wingolog.org/archives/2019/05/24/lightening-run-time-code-generation
+68. Juicemacs: Exploring Speculative JIT Compilation for ELisp in Java, https://emacsconf.org/2025/talks/juicemacs/
+69. Exploring Speculative JIT Compilation for Emacs Lisp with Java | Kyou, https://kyo.iroiro.party/en/posts/juicemacs-exploring-jit-for-elisp/
+70. News — GNU Guile, https://www.gnu.org/software/guile/news/
+71. Segmentation fault while building on Linux and macOS #49 - GitHub, https://github.com/emacs-ng/emacs-ng/issues/49
+72. Modern Emacs 31 init.el in 2026: Built-ins, leaf, 4 Packages, https://s.conao3.com/blog/2026/5aa352
+73. https://wingolog.org/archives/2014/01/19/elf-in-guile
+74. https://guix.gnu.org/en/blog/2021/taming-the-stat-storm-with-a-loader-cache/
+75. guile compiler tasks - wingolog, https://wingolog.org/archives/2016/02/04/guile-compiler-tasks
+76. [PATCH 0/6] Start breaking up import cycles - Guix issue tracker, https://issues.guix.gnu.org/54539
+77. Use Guile modules · Issue #727 · lepton-eda/lepton-eda - GitHub, https://github.com/lepton-eda/lepton-eda/issues/727
+78. Supplementary Material forRebuilding Racket on Chez Scheme, https://www-old.cs.utah.edu/plt/rkt-on-chez/appendix.pdf
+79. guile 2.0.2: building the guildhall - wingolog, https://wingolog.org/archives/2011/07/04/guile-2-0-2-building-the-guildhall
+80. whippet: towards a new local maximum - wingolog, https://wingolog.org/archives/2023/02/07/whippet-towards-a-new-local-maximum
+81. GNU Guile - Wikipedia, https://en.wikipedia.org/wiki/GNU_Guile
+82. https://arxiv.org/html/2503.16971
+83. FOSDEM '25 Andy Wingo Igalia, S.L. - Whippet - wingolog, https://wingolog.org/pub/fosdem-whippet-2025-slides.pdf
+84. Parallel garbage collection for SBCL [pdf] - Hacker News, https://news.ycombinator.com/item?id=37296153
+85. whippet lab notebook: guile, heuristics, and heap growth - wingolog, https://wingolog.org/archives/2025/05/22/whippet-lab-notebook-guile-heuristics-and-heap-growth
+86. feature/igc: [PATCH] Make lface_id_to_name an exact root, https://issues.guix.gnu.org/78812
+87. Overlay for Emacs builds from the "feature/igc" branch · GitHub, https://github.com/naveen-seth/emacs-igc-overlay
+88. Activity · emacsmirror/emacs - GitHub, https://github.com/emacsmirror/emacs/activity
+89. Anyone tried the new IGC/MPS garbage collector branch? : r/emacs, https://www.reddit.com/r/emacs/comments/1j05761/anyone_tried_the_new_igcmps_garbage_collector/
+90. emacs/ChangeLog.android at master - GitHub, https://github.com/emacs-mirror/emacs/blob/master/ChangeLog.android
+91. New options for building Emacs 32 from source - Reddit, https://www.reddit.com/r/emacs/comments/1wwinev/what_new_options_are_worth_considering_in_the/
+92. emacs/admin/MAINTAINERS at master - GitHub, https://github.com/emacs-mirror/emacs/blob/master/admin/MAINTAINERS
+93. Nvim API - Neovim docs, https://neovim.io/doc/user/api/
+94. Human slop vs AI slop. Comparing Emacs codebase with Romacs, https://www.reddit.com/r/emacs/comments/1yn91mw/human_slop_vs_ai_slop_comparing_emacs_codebase/
+95. DeepSoftwareAnalytics/RepoTransBench - GitHub, https://github.com/DeepSoftwareAnalytics/RepoTransBench
+96. AI Code Migration: How Agent Loops Port Codebases Fast, https://www.augmentcode.com/guides/ai-code-migration
+97. Skeleton-Guided-Translation: A Benchmarking Framework for Code, https://aclanthology.org/2025.findings-emnlp.986.pdf
+98. RepoTransBench: A Real-World Multilingual Benchmark for ... - arXiv, https://arxiv.org/html/2412.17744v2
+99. Multi-Agent LLM Framework for Repository-Aware Code Translation, https://arxiv.org/html/2508.17720v1
+100. Ali Reza Ibrahimzada: Home, https://alirezai.cs.illinois.edu/
+101. emacs/CONTRIBUTE at master - GitHub, https://github.com/emacs-mirror/emacs/blob/master/CONTRIBUTE
+102. 2024 - talks - An Experimental Emacs Core in Rust - EmacsConf, https://emacsconf.org/2024/talks/rust/
+103. GitHub - zawatton/nelisp: Self-hosting Emacs Lisp runtime written, https://github.com/zawatton/nelisp
+104. Windows Binary · Issue #1075 - lepton-eda - GitHub, https://github.com/lepton-eda/lepton-eda/issues/1075
+105. Guile needs a community, Elisp/Emacs needs a technology - Reddit, https://www.reddit.com/r/emacs/comments/701v90/guile_needs_a_community_elispemacs_needs_a/
