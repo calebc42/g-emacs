@@ -4216,7 +4216,7 @@ What Changed
 	• Live INV-B5 probe (zero eager (fibers) / (system repl repl)): OK
 *** Adversarial Review
 **** Critical Findings
-  1. Cancellation grace-window race: "interrupted" eval still executes side effects & flips result to (ok ...)
+1. Cancellation grace-window race: "interrupted" eval still executes side effects & flips result to (ok ...)
   • Where: scm/guixmacs/image.scm:703-729, scm/guixmacs/image.scm:790-836
   • Live probe (PROBE-D): Evaluating (sleep 0.005) (define side-effect 'BOOM) 999, calling eval-handle-interrupt! at 1 ms, and awaiting twice produced:
   first=interrupted second=(999) side-effect=BOOM.
@@ -4231,7 +4231,7 @@ What Changed
       • Instead of an unconditional 25 ms grace window for all evals, only grant the grace window if user code actually read (current-eval-cancel-operation) (e.g., flip a coop-flag atomic box inside a
       wrapper/getter or track cooperative registration); otherwise abort immediately on first in-thunk resume after cancel-box is set.
 
-  2. Cancelled blocking evals leak permanently in image-active-evals and never mark eval-handle-done?
+2. Cancelled blocking evals leak permanently in image-active-evals and never mark eval-handle-done?
 
   • Where: scm/guixmacs/image.scm:703-707, scm/guixmacs/image.scm:786-795
   • Live probe (PROBE-E): Cancelling (sleep 60) and awaiting eval-handle-await returned 'interrupted, then 50 ms later:
@@ -4242,14 +4242,14 @@ What Changed
   while keeping finish! idempotent).
   ──────
   High Findings
-  3. Path traversal in image-reload-module! escapes %load-path
+3. Path traversal in image-reload-module! escapes %load-path
   • Where: scm/guixmacs/image.scm:978-986, scm/guixmacs/image.scm:1014-1028
   • Live probe (PROBE-J): With %load-path containing only /tmp/gm-adv-trav/sub, calling (image-reload-module! img (list (string->symbol "..") 'escape)) resolved /tmp/gm-adv-trav/sub/../escape.scm and executed
   arbitrary Scheme code outside %load-path (traversal-result=#t). A symbol containing #\nul also bypasses validation and throws an unexpected error in string->os-path.
   • Impact: (guixmacs repl) exposes module/reload directly over RPC, turning this into arbitrary file loading outside %load-path.
   • Fix: Validate every symbol in mod-name inside module-name->rel-path: reject empty names, ".", "..", any segment containing / or \x00.
 
-  4. Unbounded exception messages & stdout/stderr capture cause OOM and break the 4 MiB RPC wire limit
+4. Unbounded exception messages & stdout/stderr capture cause OOM and break the 4 MiB RPC wire limit
   • Where: scm/guixmacs/image.scm:428-444, scm/guixmacs/image.scm:574-576
   • Live probe (PROBE-A2): Evaluating (+ (make-string 1000000 #\Z) 1) produced a 1,000,053-byte eval-error-message.
   • Root cause:
@@ -4259,7 +4259,7 @@ What Changed
   • Fix:
       • Pre-sanitize/truncate irritants (or bound the formatted message to e.g. 4 KiB using a bounded output port / truncated safe-value-repr).
       • Back out-port / err-port / warn-port with a soft bounded capture port (e.g., 1 MiB default cap, configurable via #:max-output-bytes, appending "\n...[output truncated]" once full).
-  5. image-reload-module! never removes dropped exports (removed-exports is always '()) and accepts mismatched files
+5. image-reload-module! never removes dropped exports (removed-exports is always '()) and accepts mismatched files
 
   • Where: scm/guixmacs/image.scm:988-1048
   • Live probes (PROBE-F, PROBE-M):
@@ -4273,7 +4273,7 @@ What Changed
       while preserving eq? identity of the module and its public interface — noting module-remove! on the public interface removes stale exports cleanly without breaking existing importers' module object
       references).
       • Also serialize concurrent reloads of the same mod-name (per-module lock or reload-in-progress guard) so two fibers don't interleave form evaluation inside the same module.
-  6. Closing captured string ports crashes background fibers spawned during eval
+6. Closing captured string ports crashes background fibers spawned during eval
 
   • Where: scm/guixmacs/image.scm:587-591, scm/guixmacs/image.scm:664
   • Live probe (PROBE-I): Evaluating (spawn-fiber (lambda () (sleep 0.02) (display "late"))) caused the spawned fiber to crash 20 ms later with Wrong type argument in position ~A: ~S because it inherited out-
@@ -4283,7 +4283,7 @@ What Changed
   • Fix: Use a soft output port (which also solves the byte-cap issue in #4!) with an atomic active? flag: while the eval is active, writes go to the capture buffer; once the eval finishes, flip active? to #f
   and forward subsequent writes from escaped background fibers to the outer orig-out-port/orig-err-port (never closing the soft port!).
 
-  7. Stack-frame leakage & object-table eviction storm on errors
+7. Stack-frame leakage & object-table eviction storm on errors
 
   • Where: scm/guixmacs/image.scm:471-515
   • Live probes (PROBE-A, PROBE-L):
@@ -4300,7 +4300,7 @@ What Changed
   ──────
   Medium Findings
 
-  8. image-eval-region leaks target-mod into (current-module) on prompt abort (including preemptive cancel)
+8. image-eval-region leaks target-mod into (current-module) on prompt abort (including preemptive cancel)
 
   • Where: scm/guixmacs/image.scm:648-665
   • Live probe (PROBE-C2): User code calling (abort-to-prompt outer-tag 'escaped) bypassed with-exception-handler and left (current-module) permanently mutated to m-target (module-leaked-in-same-fiber?=#t).
@@ -4308,7 +4308,7 @@ What Changed
   • Fix: Bind the module via Guile's module fluid / save-module-excursion or an inner dynamic-wind / call-with-prompt cleanup (note: in Guile, dynamic-wind does not create a C continuation barrier in Fibers —
   image-eval-async already uses dynamic-wind with Fibers — or bind the %current-module fluid via with-fluid*, which unwinds cleanly on abort-to-prompt with zero thunk overhead on fiber yields).
 
-  9. resolve-target-module creates broken empty modules without (guile) imports
+9. resolve-target-module creates broken empty modules without (guile) imports
 
   • Where: scm/guixmacs/image.scm:519-523
   • Live probe (PROBE-H): (image-eval-string img "(+ 1 2)" #:module '(gm-adv-fresh-empty)) created a bare module with empty module-uses and failed with "Unbound variable: +", while permanently leaving that
@@ -4316,14 +4316,14 @@ What Changed
   • Fix: Match the fix we applied in repl.scm: if mod is a symbol list that doesn't yet exist (resolve-module mod #f #:ensure #f returns #f), either populate (module-use! m (resolve-interface '(guile))) when
   creating it, or require #:create-module? / return GM_ENOENT if nonexistent.
 
-  10. debugger-hook runs with captured ports still active
+10. debugger-hook runs with captured ports still active
 
   • Where: scm/guixmacs/image.scm:604-607
   • Issue: (hook img ex frames) executes inside (parameterize ((current-output-port out-port) ...)), so anything a debugger hook prints to stdout/stderr gets swallowed into eval-error-stdout/eval-error-stderr
   instead of reaching the real terminal/logger.
   • Fix: Restore (current-output-port orig-out) / (current-error-port orig-err) around invoking hook.
 
-  11. Unbounded line/col bignums & unbounded synchronous file reads
+11. Unbounded line/col bignums & unbounded synchronous file reads
 
   • Where: scm/guixmacs/image.scm:557-564, scm/guixmacs/image.scm:867-880
   • Issues:
@@ -4339,11 +4339,11 @@ What Changed
   record printer (len=1), without infinite recursion or stack overflow.
   • Cyclic irritants (PROBE-A), non-exception throws (PROBE-H (raise-exception 42)), and 0-value returns (PROBE-H (values)): All handled cleanly without crashing.
   • Bounded FIFO object table math (image-register-object! / image-recent-objects): Two-list queue eviction and newest-first ordering are exact.
-  
+
 ** 2. (guixmacs inspect) — scm/guixmacs/inspect.scm (~380 LOC)
-  First-class, data-first, extensible introspection & describe-* engine. Returns pure Scheme records (which the CLI formats cleanly now, and M2's Compose UI will render directly as clickable interactive
-  presentations later).
-  Core Introspection Records
+  First-class, data-first, extensible introspection & describe-* engine. Returns pure Scheme records (which the CLI formats cleanly now, and M2's Compose UI will render directly as clickable interactive presentations later).
+
+*** Core Introspection Records
 
   • <source-loc>: filename, line (1-based for display), col, resolved-path (resolved on %load-path when available).
   • <description>:
@@ -4357,14 +4357,11 @@ What Changed
 	• slots (ordered alist of (label . <object-ref>) — every child value is registered in <live-image> so you can recursively drill into any slot of any object!)
 	• meta (extra structured metadata alist)
 
-  Public describe-* & Introspection API
+*** Public describe-* & Introspection API
 
-  • (describe img val) — Dispatches through an extensible describer table (register-describer! pred handler) so every type gives rich structured output, falling back to generic SRFI-9 record / procedure /
-  macro / module / collection / primitive describers.
-  • (describe-symbol img sym #:key (module '(guile-user))) — Resolves sym in module, tells you whether it's exported/imported/local, its defining module, and describes its bound value (procedure, macro,
-  contract, record, variable).
-  • (describe-procedure img proc) — Extracts name, docstring (procedure-documentation), structured arguments (program-arguments-alist + find-program-arities), free variables, and exact <source-loc> (program-
-  source).
+  • (describe img val) — Dispatches through an extensible describer table (register-describer! pred handler) so every type gives rich structured output, falling back to generic SRFI-9 record / procedure / macro / module / collection / primitive describers.
+  • (describe-symbol img sym #:key (module '(guile-user))) — Resolves sym in module, tells you whether it's exported/imported/local, its defining module, and describes its bound value (procedure, macro, contract, record, variable).
+  • (describe-procedure img proc) — Extracts name, docstring (procedure-documentation), structured arguments (program-arguments-alist + find-program-arities), free variables, and exact <source-loc> (program-source).
   • (describe-macro img mac) — Extracts macro-name, macro-type, and transformer source location (program-source on macro-transformer).
   • (describe-module img mod-or-name) — Lists module name, source file, used/imported modules, exported bindings vs. internal bindings (categorized by procedures/macros/contracts/values), and live reload
   status.
@@ -4380,16 +4377,13 @@ What Changed
       • M0.5 types: <live-image>, <eval-handle>, <eval-outcome>, <eval-error>, <stack-frame>.
   • Extensible protocol for M1 & M2: (register-describer! name pred handler) so M1's SumTree/Tree-sitter CST nodes and M2's Compose SlotTables/Snapshots plug in with 10 lines of code.
   • Renderer: (format-description desc) and (description->wire desc) (converts <description> to pure S-exp alist for RPC transport over the Unix socket!).
-  
+
   ──────
 *** Planning
 Here is the implementation plan for (guixmacs inspect) — the data-first, extensible introspection, describe-*, apropos, and find-source spine sitting directly on top of (guixmacs image).
 
-  (Live-verified on both Guile 3.0.11 and Guile 4.0 Whippet against compiled build/core.go: program-source, program-arguments-alist, procedure-documentation, find-program-arities, program-free-variable-ref,
-  macro-transformer source lookup, and module-local-variable/module-submodules/module-uses all work identically across both cells—even returning exact guixmacs/kernel/reactor.scm:112 and
-  guixmacs/contracts.scm:332 locations straight out of bundled core.go!)
   ──────
-  1. Scope & Hard Invariants
+1. Scope & Hard Invariants
 
   Files to create / modify:
 
@@ -4407,7 +4401,7 @@ Here is the implementation plan for (guixmacs inspect) — the data-first, exten
   • INV-E1 / INV-E2: Expected lookup misses (unbound symbol, unknown $id, missing source file, unloaded module) return (err <kernel-error>) (GM_ENOENT / GM_EINVAL); invalid caller arguments raise compound
   &assertion via raise-assertion-error.
   ──────
-  2. Core Data Model (scm/guixmacs/inspect.scm)
+2. Core Data Model (scm/guixmacs/inspect.scm)
   1. <source-loc>
       • Fields: filename (string), line (1-based exact positive integer or #f), col (0-based exact non-negative integer or #f), resolved-path (resolved on-disk path string via %load-path or direct path, or
       #f).
@@ -4430,7 +4424,7 @@ Here is the implementation plan for (guixmacs inspect) — the data-first, exten
       • Fields: module (module-name list), symbol, kind ('procedure | 'macro | 'contract | 'value), exported? (boolean), summary (string), doc-line (first line of docstring or #f).
 	• API: apropos-hit?, accessors, format-apropos-hits, apropos-hit->wire.
   ──────
-  3. Public APIs & Internal Behavior
+3. Public APIs & Internal Behavior
   A. Extensible Describer Registry (Designed for M0/M0.5 Now, M1/M2 Later)
 
   • (register-describer! name pred handler #:key (priority 0)) — Guarded by an ice-9 threads mutex; replaces any existing entry with the same name (idempotent on hot-reload!) and maintains descending priority
@@ -4512,7 +4506,7 @@ Here is the implementation plan for (guixmacs inspect) — the data-first, exten
   • (description->wire desc), (apropos-hit->wire hit), (source-loc->wire loc) — Convert records to pure canonical S-expression alists containing only symbols, strings, numbers, booleans, lists, and object-ref
   alists	(guaranteed write/read round-trippable over the upcoming (guixmacs repl) Unix socket!).
   ──────
-  4. Verification Plan (tests/test-inspect.scm)
+4. Verification Plan (tests/test-inspect.scm)
 
   Run on both Cell 1 (Guile 3.0.11 / BDW-GC) and Cell 2 (Guile 4.0 / Whippet), booted from build/core.go:
 
@@ -4546,9 +4540,7 @@ What Changed
   <record-type> descriptors.
   • **scm/manifest.scm** — Added "guixmacs/inspect.scm" after "guixmacs/image.scm" and before "guixmacs/boot.scm".
   • **Makefile** — Added check-inspect target and wired it into check.
-  • **tests/test-inspect.scm** — Added 10 SRFI-64 test groups (144 assertions) covering compiled core.go + live-eval + primitive + closure procedures, macros, local/exported/imported/unbound symbols, modules,
-  generic records & M0/M0.5 custom describers, inspect-slot/inspect-path drill-down into captured crash locals, describer extensibility/priority, find-source & source-loc-excerpt, apropos, hostile
-  cyclic/large inputs, wire round-trips, and &assertion checks.
+  • **tests/test-inspect.scm** — Added 10 SRFI-64 test groups (144 assertions) covering compiled core.go + live-eval + primitive + closure procedures, macros, local/exported/imported/unbound symbols, modules, generic records & M0/M0.5 custom describers, inspect-slot/inspect-path drill-down into captured crash locals, describer extensibility/priority, find-source & source-loc-excerpt, apropos, hostile cyclic/large inputs, wire round-trips, and &assertion checks.
 
   Verification Results
 
@@ -4569,6 +4561,274 @@ What Changed
       • make bench-boot: min=16.96ms median=24.45ms p95=44.52ms (budget <= 150.0ms)
       • Live INV-B5 probe: OK
 *** Adversarial review
+High Findings
+
+  1. Path traversal & arbitrary .scm file exfiltration via find-source + source-loc-excerpt (plus unbounded file read / FIFO hang)
+
+  • Where: scm/guixmacs/inspect.scm:212-228, scm/guixmacs/inspect.scm:301-360, scm/guixmacs/inspect.scm:1588-1595
+  • Live probe (PROBE-6): With %load-path containing only /tmp/gm-insp-trav/sub, calling (find-source img (list (string->symbol "..") 'secret)) + source-loc-excerpt escaped %load-path and returned:
+  traversal-find-ok=#t excerpt=((1 . ";; TOP SECRET TOKEN 9999")).
+  • Root cause:
+      1. inspect-mod-name->rel-path blindly joins arbitrary symbol strings with "/" without rejecting ".", "..", "/", or #\nul.
+      2. inspect-resolve-source-path checks (file-exists? filename) before search-path, so relative traversal paths resolve against CWD even outside %load-path.
+      3. inspect-read-file-utf8 opens any path with no stat:type regular-file check and no byte-size cap (get-bytevector-all on a FIFO, /dev/zero, or huge file hangs/OOMs), and source-loc-excerpt places no
+      cap on #:before / #:after (directly exposed over RPC via inspect/source).
+  • Fix: Validate module segments (reject empty, ., .., /, \x00); resolve module paths strictly via search-path %load-path (never raw CWD file-exists? for module names); stat-check 'regular and cap read size
+  (e.g. 2 MiB) & excerpt span (e.g. 200 lines) in source-loc-excerpt.
+
+***** Fix Plan
+1. Cooperative cancellation result flip (PROBE-COOP-LATE-AWAIT): eval-handle-interrupt! skips eval-handle-seal-
+  interrupted! when coop-used-box is #t, while eval-handle-operation seals 'interrupted immediately on cancel-cond.
+  Result: an interrupted cooperative eval returns (err 'interrupted) if a waiter is already blocked in eval-handle-
+  await (as in scm/guixmacs/repl.scm:695), but flips to (ok '(coop-ok)) while eval-handle-interrupted? is #t if
+  awaited after the cleanup handler finishes.
+  2. Abandoned cooperative eval stays done? = #f (PROBE-COOP-ABANDONED): If an eval calls (current-eval-cancel-
+  operation) and later blocks on (sleep 60) without selecting on it, interrupting without calling eval-handle-await
+  leaves (eval-handle-done? h) as #f indefinitely.
+  3. False eval-handle-interrupted? on completed handles (PROBE-DONE-THEN-INT): Calling eval-handle-interrupt! on
+  an already-completed (ok ...) handle still sets cancel-box (scm/guixmacs/image.scm:838), causing eval-handle-
+  interrupted? to report #t even though the committed result is (ok ...).
+  4. Form-boundary side effects & object-table leaks after interrupt (PROBE-FORM-BOUNDARY): Cancellation is only
+  checked inside dynamic-wind's in-thunk on fiber resume (scm/guixmacs/image.scm:967-974). If a non-cooperative
+  multi-form eval is interrupted without yielding between forms (or on a parallel scheduler thread before the next
+  preemption tick), image-eval-region still reads, compiles, and executes subsequent forms and calls register-
+  outcome-values! into <live-image>'s object table after done-box is already sealed 'interrupted.
+  5. Secondary — single-slot %image-eval-cleanup-box clobber: image-eval-region overwrites a single thunk in
+  cleanup-box, so a nested synchronous image-eval-region inside image-eval-async drops the outer eval's cleanup-
+  ports! handler on abort.
+  6. Secondary — <eval-handle> summary label: scm/guixmacs/inspect.scm:1062-1065 checks eval-handle-done? before
+  eval-handle-interrupted?, so an immediately-sealed interrupted handle renders as "(done)" instead of
+  "(interrupted)".
+  ──────
+  Fix Plan
+
+  1. Unify write-once sealing and truthful state predicates in scm/guixmacs/image.scm:811-867
+  • Add helper (eval-result-interrupted? res) checking (and (err? res) (eval-error? (err-error res)) (eq? (eval-
+  error-kind (err-error res)) 'interrupted)).
+  • Update eval-handle-interrupted?:
+      • Read done-box first. If non-#f, return (eval-result-interrupted? done). Only fall back to (and (atomic-box-
+      ref cancel-box) #t) while done-box is still #f.
+      • Guarantee: an already-completed (ok ...) or (err 'runtime-error) handle never flips to interrupted? = #t if
+      interrupted afterwards.
+  • Update eval-handle-seal-interrupted!:
+      • Fast-path read of done-box before allocating make-interrupted-error; if empty, CAS #f -> ie; always
+      (signal-condition! done-cond) after done-box is non-#f; return (or prev ie).
+  • Update eval-handle-interrupt!:
+      • Fast path: if done-box already holds a non-interrupted result, return #t without touching cancel-box or
+      cancel-cond.
+      • Otherwise:
+          1. CAS cancel-box #f -> (monotonic-ns) first (so any resuming/checkpointing worker immediately observes
+	  cancellation).
+	  2. Unconditionally call (eval-handle-seal-interrupted! handle) (regardless of coop-used-box) so done-box
+	  is strictly write-once and eval-handle-done? becomes #t immediately for both cooperative and non-
+	  cooperative evals.
+	  3. If (eval-result-interrupted? final) (i.e., interrupt won the race or was already committed): remove id
+	  from live-image-active-evals-table under live-image-lock (idempotent with finish!), and call (signal-
+	  condition! cancel-cond) to wake any cooperative current-eval-cancel-operation handler.
+  • Simplify eval-handle-operation (scm/guixmacs/image.scm:848-859):
+      • Since every terminal transition (finish! and eval-handle-interrupt!) writes done-box via CAS before
+      signalling done-cond, eval-handle-operation becomes a single (wrap-operation (wait-operation done-cond)
+      (lambda () (atomic-box-ref done-box))) — eliminating the choice-operation race between done-cond and cancel-
+      cond (and drop the now-unused choice-operation from #:autoload (fibers operations) at
+      scm/guixmacs/image.scm:25-27).
+
+  2. Enforce conditional grace window + form-boundary/EOF checkpoints in scm/guixmacs/image.scm:137-145 and
+  scm/guixmacs/image.scm:700-789 / scm/guixmacs/image.scm:932-990
+  • Keep current-eval-cancel-operation reading %image-cancel-cell ((cons (wait-operation cancel-cond) coop-used-
+  box)) and flipping coop-used-box to #t only when user code actually requests the cancel operation.
+  • Add private parameters %image-eval-abort-check (default #f) and %image-eval-eof-cancel-check (default #f) — or
+  a single cell/pair bound inside image-eval-async:
+      • check-cancel-abort!: if cancel-box is non-#f and either (not (atomic-box-ref coop-used-box)) or (>= (-
+      (monotonic-ns) cns) %cancel-preempt-grace-ns), call (abort-to-prompt cancel-tag 'interrupted).
+      • check-eof-cancel!: if (atomic-box-ref cancel-box) is non-#f, call (abort-to-prompt cancel-tag 'interrupted)
+      (at EOF, all forms and any cooperative cleanup handlers have already finished, so aborting skips register-
+      outcome-values! and avoids registering discarded values in <live-image>).
+  • In image-eval-async:
+      • Call (check-cancel-abort!) in dynamic-wind's in-thunk.
+	• Parameterize %image-eval-abort-check and %image-eval-eof-cancel-check around image-eval-region.
+      • Remove the duplicate (finish! err-res) inside the outer with-exception-handler (scm/guixmacs/image.scm:956),
+      relying on the single (finish! res) at scm/guixmacs/image.scm:989.
+  • In image-eval-region's form loop (scm/guixmacs/image.scm:743-768):
+      • Call (when abort-check (abort-check)) at the top of each form iteration (before read-syntax) and right
+      before (call-with-values thunk ...) (so a non-cooperative eval interrupted during read/compile never executes
+      the compiled thunk).
+      • On EOF, call (when eof-check (eof-check)) before register-outcome-values!.
+      • Note: prompt abort to cancel-tag cleanly unwinds save-module-excursion and parameterize without triggering
+      with-exception-handler or debugger-hook.
+  • Make %image-eval-cleanup-box hold a list of cleanup thunks (initialized to '() in image-eval-async):
+      • Push cleanup-ports! via CAS on entry to image-eval-region; remove via CAS (delq cleanup-ports! cur) inside
+      cleanup-ports! (O(1) at depth 1, no leak in loops); run-cleanup! swaps to '() and invokes every registered
+      cleanup thunk on abort or finish!.
+
+  3. Fix <eval-handle> summary ordering in scm/guixmacs/inspect.scm:1062-1065
+
+  • Swap the cond order to check (eval-handle-interrupted? val) before (eval-handle-done? val) so interrupted
+  handles report "interrupted" while completed handles report "done".
+  4. Expand regression tests in tests/test-image.scm and tests/test-inspect.scm
+  • In tests/test-image.scm:574-618 (Group 10):
+      • Run PROBE-D ((sleep 0.005) (define side-effect 'BOOM) 999) under both #:parallelism 1 and #:parallelism 2,
+      asserting both awaits return 'interrupted, side-effect is unbound, and image-recent-objects is empty.
+      • Add CPU-spin cessation test (atomic counter stops incrementing after eval-handle-interrupt! rather than
+      merely checking eval-handle-done?).
+      • Add form-boundary test (PROBE-FORM-BOUNDARY): form 1 interrupts handle -> form 2 (define side-effect 'BOOM)
+      does not run and image-recent-objects stays empty.
+      • Add cooperative cancellation tests:
+	  • Cooperative handler runs cleanup ('coop-canceled received on channel), and awaiting after cleanup
+	  completes still returns (err 'interrupted) (no flip to (ok 'canceled)), with 0 leaked objects.
+	  • Cooperative eval that reads (current-eval-cancel-operation) then ignores it in (sleep 60) still marks
+	  eval-handle-done? = #t and clears image-active-evals immediately upon eval-handle-interrupt! without
+	  calling eval-handle-await.
+	  • Cooperative eval that exceeds the 25 ms grace window in a CPU loop is force-preempted (counter stops
+	  incrementing).
+      • Add completed-handle truthfulness check: interrupting an already-completed (ok 123) handle preserves (ok
+      123) and keeps (eval-handle-interrupted? h) as #f.
+      • Add nested image-eval-region inside interrupted image-eval-async check (outer capture ports deactivated
+      cleanly).
+  • In tests/test-inspect.scm:
+      • Assert describe on an interrupted <eval-handle> reports "interrupted" in summary and (done? . #t) /
+      (interrupted? . #t) in meta, while a completed handle reports "done" and (interrupted? . #f).
+
+
+  5. Verification
+
+  Run full rebuild + test suite in both Guile cells (ensuring zero -Warity-mismatch, -Wunbound-variable, -Wunused-
+  variable, -Wshadowed-toplevel warnings and fresh build/core.go):
+
+  • guix shell -L guix -D guixmacs -- sh -c 'make clean && make all && make check-invariants check-unit check-image
+  check-inspect check-repl'
+  • guix shell -L guix -D guixmacs-whippet -- sh -c 'make clean && make all && make check-invariants check-unit
+  check-image check-inspect check-repl'
+***** Changes Made
+  • **scm/guixmacs/image.scm**
+      • Write-once sealing & truthful status (L811-L885):
+          • Added eval-result-interrupted? and eval-handle-remove-active!.
+	  • Updated eval-handle-interrupted? to inspect done-box first so interrupting an already-completed handle
+	  preserves (ok ...) and keeps eval-handle-interrupted? #f.
+	  • Updated eval-handle-seal-interrupted! with a fast-path check on done-box before allocating make-
+	  interrupted-error, CAS-sealing done-box and signalling done-cond.
+	  • Updated eval-handle-interrupt! to skip mutating already-completed non-interrupted handles; otherwise
+	  CAS cancel-box, unconditionally seal done-box (regardless of coop-used-box), remove the handle from
+	  active-evals, and signal cancel-cond.
+	  • Simplified eval-handle-operation to wait solely on done-cond (removing the choice-operation race and
+	  unused choice-operation autoload).
+      • Conditional grace window, form-boundary/EOF checkpoints & stacked cleanup (L137-L148, L700-L795,
+      L945-L1025):
+          • Added %image-eval-abort-check and %image-eval-eof-cancel-check parameters wired from image-eval-async
+	  into image-eval-region's form loop (before read-syntax, before invoking each compiled thunk, and before
+	  register-outcome-values! at EOF).
+	  • Non-cooperative evals abort immediately on resume or form boundary; cooperative evals (that read
+	  current-eval-cancel-operation) retain the 25 ms grace window before forced preemption while still
+	  skipping orphaned object-table registration at EOF.
+	  • Converted %image-eval-cleanup-box to a CAS-managed list of cleanup thunks (push on entry, remove on
+	  exit, drain on abort/finish!) so nested image-eval-region calls do not clobber outer port cleanup.
+	  • Removed the duplicate (finish! err-res) inside image-eval-async's outer exception handler.
+
+  • **scm/guixmacs/inspect.scm:1062-1065**: Checked eval-handle-interrupted? before eval-handle-done? in the <eval-
+  handle> describer so interrupted handles report "(interrupted)" rather than "(done)".
+  • **tests/test-image.scm:473-735**: Added regression coverage for PROBE-D under both #:parallelism 1 and
+  #:parallelism 2 (including 0 leaked objects), non-cooperative CPU spin cessation, PROBE-FORM-BOUNDARY,
+  cooperative late-await consistency, abandoned cooperative sleep 60, cooperative grace-window-exceeded preemption,
+  completed-handle interrupted? = #f, and nested image-eval-region abort cleanup.
+  • **tests/test-inspect.scm:6-10**, **tests/test-inspect.scm:707-728**: Added missing (srfi srfi-9 gnu) import for
+  set-record-type-printer! and added tests verifying describe on interrupted vs completed <eval-handle>.
+
+**** 2. Entire exception branch of describe is dead unreachable code
+
+  • Where: scm/guixmacs/inspect.scm:1315-1336
+  • Live probe (PROBE-1): Describing both a compound exception and a simple &message exception returned:
+  compound-ex-kind=record simple-ex-kind=record (expected exception!).
+  • Root cause: In Guile 3.0 & 4.0, exceptions are records ((record? ex) is #t), and describe checks ((record? val) (describe-record img val)) on line 1315 before ((false-if-exception (exception? val)) ...)
+  on line 1327. Lines 1327–1336 can never execute, so exceptions lose their 'exception kind, formatted message, error?, assertion-failure?, and origin metadata.
+  • Fix: Move the exception? branch above (record? val) (and after (record-type? val) so Guile 3.0.11's (exception? <record-type>) bug is still avoided).
+  3. Read-only describe-symbol & find-source pollute the global module tree and eagerly load (fibers)
+
+  • Where: scm/guixmacs/inspect.scm:1354-1360
+  • Live probe (PROBE-4):
+  polluted-before=#f polluted-after=#t fibers-before=#f fibers-after=#t.
+  • Root cause: Unlike describe-module (line 723) and apropos (line 1659) which pass #:ensure #f, inspect-resolve-module-arg calls (resolve-module mod) with default #:ensure #t.
+      • Querying a misspelled/unloaded module name permanently creates an empty module in Guile's global module tree.
+      • Querying an unloaded module on %load-path (like (fibers)) loads and executes arbitrary module top-level code during a supposedly read-only inspection (violating INV-B5 if invoked before Fibers is
+      wanted).
+  • Fix: Use (resolve-module mod #f #:ensure #f) in inspect-resolve-module-arg and return (err (make-kernel-error who GM_ENOENT ...)) when the module is not loaded.
+
+  4. Hostile hash-table keys & description->wire crash or blow past the 4 MiB wire cap
+  • Where: scm/guixmacs/inspect.scm:401-453, scm/guixmacs/inspect.scm:851-867
+  • Live probes (PROBE-7, PROBE-8):
+      • PROBE-7: A 200 KB string hash-table key produced a 200,002-byte slot label, and a record key with a throwing custom printer crashed describe (bomb-key=CRASHED).
+      • PROBE-8: description->wire turned a 100 KB bytevector in meta into a 300,005-byte string (#vu8(65 65 ...)), passed a 200,000-byte doc verbatim, and crashed on a record with a throwing custom printer
+      in meta (wire-bomb=CRASHED).
+  • Root cause:
+      1. inspect-describe-hash-table uses raw (format #f "~s" k) instead of a bounded, exception-safe printer (like truncated-print / safe-value-repr).
+      2. inspect-wire-sanitize has no string-length cap, no bytevector case (falls through to raw unprotected (format #f "~s" val) on line 436), and no total-node budget (a depth-6 shared DAG of 10-element
+      lists expands to 10⁶ nodes).
+  • Fix:
+      • Format hash-table keys and inspect-wire-sanitize fallback values using bounded exception-safe truncated-print.
+      • Truncate huge strings in description->wire (or bound doc/summary/meta strings), handle bytevector? explicitly, and enforce a total sanitized node budget (e.g. 2048 nodes).
+
+
+  5. inspect-slot / inspect-path self-evicts its own target slot on small object-limit
+  • Where: scm/guixmacs/inspect.scm:1475-1527
+  • Live probe (PROBE-3): On a <live-image> with #:object-limit 16 holding (iota 32), calling (inspect-slot img list-id 0) failed with:
+  image-object-ref failed (errno 2): object $3 not found or evicted.
+  • Root cause: inspect-slot calls describe-object on list-id, which eagerly registers all 32 slots ($3..$34) into the 16-entry FIFO table — evicting slot 0 ($3) before line 1493 tries to describe $3!
+  • Fix: Resolve the live slot value directly (or look up the slot value without registering all sibling slots for intermediate inspect-path hops), registering only the final returned <description>'s target
+  and slots (and capping slot registration to min %inspect-max-collection-slots (- (live-image-object-limit img) 2)).
+  ──────
+  Medium Findings
+
+  6. Double object registration & ID waste in describe
+
+  • Where: scm/guixmacs/inspect.scm:578, scm/guixmacs/inspect.scm:608, scm/guixmacs/inspect.scm:654, scm/guixmacs/inspect.scm:739, scm/guixmacs/inspect.scm:888, scm/guixmacs/inspect.scm:1116-1128,
+  scm/guixmacs/inspect.scm:1297-1326
+  • Live probe (PROBE-2): Calling describe on just 2 values (close-fd! and (ok 42)) allocated 5 object IDs (ids=(5 4 3 2 1)):
+      • describe registers val as $1, then delegates to describe-procedure which registers val again as $2 (same for describe-macro, describe-module, describe-record, describe-image).
+      • guixmacs:ok, guixmacs:err, and atomic-box register their inner value once just to read object-ref-repr for the summary string, then register it a second time for #:slots.
+      • describe-image fetches image-recent-objects after registering img itself on line 888, polluting its own recent-objects slot with img.
+      • describe-object img obj-id allocates a brand-new ID instead of reusing obj-id for the already-registered object.
+  • Fix: Thread an optional existing ref into internal inspect-describe-* helpers; reuse slot-ref for summary reprs in ok/err/atomic-box; fetch recent-objects before registering img in describe-image.
+
+  7. apropos with #:exported-only? #f misses #:re-exported symbols
+
+  • Where: scm/guixmacs/inspect.scm:1662-1691
+  • Live probe (PROBE-5): Searching (guixmacs utf8) for "raise-assertion-error" (which it #:re-exports):
+  exported-only=#t count=1; exported-only=#f count=0.
+  • Root cause: exported-only? #f only scans (module-obarray mod) (local definitions), skipping (module-obarray iface) where re-exported bindings live, so exported-only? #f can return fewer hits than
+  exported-only? #t.
+  • Additional apropos notes:
+      • Ignores macro transformer docstrings (only checks (procedure? val) on line 1675, even though describe-macro extracts macro docstrings).
+      • Allocates (format #f "~s" ...) twice per comparison inside the O(N log N) sort comparator (lines 1703–1704).
+  • Fix: When exported-only? is #f, iterate both (module-obarray mod) and any additional entries in (module-obarray iface) (deduplicated by symbol); also check macro transformer docstrings and precompute sort
+  keys.
+
+  8. Unisolated custom describer exceptions & unvalidated make-description #:slots
+
+  • Where: scm/guixmacs/inspect.scm:386-388, scm/guixmacs/inspect.scm:1299-1300
+  • Live probe (PROBE-9):
+  buggy-describer=CRASHED bad-slot-format=CRASHED.
+  • Root cause:
+      1. inspect-lookup-describer guards pred with false-if-exception, but describe calls (custom img val ref) unguarded and never checks that it returned a <description>. One broken user-registered describer
+      breaks describe / ,d / ,i.
+      2. make-description checks (list? slots) without verifying every entry is (label . <object-ref>), causing downstream format-description, description->wire, and inspect-slot to crash with wrong-type-arg.
+  • Fix: Guard custom describer invocation in describe (falling back to built-in inspection if it throws or returns a non-<description>); validate every slot entry in make-description.
+
+  9. describe-symbol misreports exported? #f for #:prefix / renamed imports
+
+  • Where: scm/guixmacs/inspect.scm:1366-1393
+  • Live probe (PROBE-10): Importing (guixmacs kernel reactor) with #:prefix r: and calling (describe-symbol img 'r:close-fd! #:module m) returned:
+  prefix-import def-mod=(guixmacs kernel reactor) exported?=#f.
+  • Root cause: inspect-find-defining-module stopped at the synthetic custom-interface module created by #:prefix, whose (module-kind def-mod) is 'custom-interface (not 'interface) and whose (module-public-
+  interface def-mod) is #f, causing inspect-symbol-exported? to return #f.
+  • Fix: Treat custom-interface (or any non-local module found via module-uses) as exported when (memq (module-kind def-mod) '(interface custom-interface)), or walk through custom interfaces to the underlying
+  module.
+  ──────
+  Low / Performance Notes
+
+  • inspect-describe-hash-table (scm/guixmacs/inspect.scm:851-860): Performs two full O(N) scans (hash-count + hash-for-each) even though only 32 slots are collected; also duplicate ~s keys (e.g., symbol 'foo
+  vs. string "foo" or two records with identical repr) collide as slot labels.
+  • Integer hash-table keys in inspect-slot (scm/guixmacs/inspect.scm:1453-1459): Non-negative integer keys are always treated as positional slot indices, so looking up integer hash-table key 42 requires
+	passing the string "42".
+  • What held up well: R6RS inherited records (PROBE-11), cyclic/improper/huge lists and vectors, record-type? ordering on Guile 3.0.11, and lock-free atomic describer registry reads all behaved cleanly.
+
 ** 3. (guixmacs repl) — scm/guixmacs/repl.scm (~450 LOC)
   Versioned S-exp RPC wire protocol, Fibers Unix-socket server, upgraded concurrent default --repl, --daemon, and --connect.
   Wire Schema (%repl-wire-schema v1 via (guixmacs contracts) define-wire-schema)
@@ -4923,6 +5183,53 @@ What Was Built
 	make bench-boot (budget <=150.0ms)                                 │ min 18.61 ms / median 31.88 ms / p95 49.51 ms                      │ min 16.86 ms / median 23.22 ms / p95 33.42 ms
    INV-B5 live probe (0 eager Fibers/REPL)                            │ OK                                                                 │ OK
 *** Adversarial Review
+Critical / High Findings
+
+  1. Slow/non-reading client deadlocks the session reader fiber (repl.scm)
+      • Where: scm/guixmacs/repl.scm:610-619, scm/guixmacs/repl.scm:968-1072, scm/guixmacs/repl.scm:1127-1131
+	• Live probe (PROBE-R1b): Filling a client socket's send buffer without reading deadlocked the server session reader on put-operation to the unbuffered write-chan; a subsequent rpc/cancel was never read
+      (active=1 interrupted?=(#f)).
+      • Root cause: write-chan is an unbuffered Fibers channel and the reader fiber calls repl-session-send-response! inline. Once the writer blocks on a full socket send buffer, the next inline reply blocks
+      the reader indefinitely (blocking rpc/cancel and EOF teardown).
+  2. Any transient accept error kills the entire daemon (repl.scm) & missing overload caps
+      • Where: scm/guixmacs/repl.scm:1168-1191
+	• Root cause: repl-server-run-accept-loop! exits its loop on any non-ok? result (else #t) and tears down the entire server, even on transient ECONNABORTED / EMFILE / ENFILE / EPROTO. Meanwhile
+      RPC_ERR_OVERLOADED (1401) is exported in scm/guixmacs/wire.scm:80 but never enforced (#:max-clients / #:max-active-evals are not bounded).
+  3. Multiple sexp-exceeds-depth? bypasses & reader-directive injection (wire.scm)
+      • Where: scm/guixmacs/wire.scm:481-553, scm/guixmacs/wire.scm:556-596
+	• Live probes (PROBE-W1b–PROBE-W1g):
+          • ,@ repeated 5000× resets qrun on @ (exceeds-depth?=#f, decode-ok?=#t).
+	  • #!curly-infix + 500 nested {...} ignores braces (exceeds-depth?=#f, decode-ok?=#t).
+	  • Alternating '( × 128 produces AST depth 256 while passing max-depth=128 (exceeds-depth?=#f).
+	  • #; repeated 500× bypasses depth completely (datum-comment-500-bypass?=#t).
+	  • #!fold-case is accepted and mutates symbol casing (fold-case accepted?=#t).
+	  • Valid vertical-bar symbols containing parens (|(((((|) trigger false positives (false-positive?=#t), as do #! ... !# comments.
+
+  4. Duplicate in-flight RPC request IDs orphan active evaluations (repl.scm)
+      • Where: scm/guixmacs/repl.scm:691-698
+	• Live probe (PROBE-R1): Sending two eval/region requests with the same id overwrote the hash-table entry; cancelling id (or even disconnecting the client) left the first eval running uncancelled
+      (active-evals-after-dup-id-cancel=1 interrupted?=(#f)).
+  5. <repl-client> hangs forever on corrupt server S-exp frames & drops log/error (repl.scm)
+      • Where: scm/guixmacs/repl.scm:1382-1399
+	• Live probe (PROBE-R5): A framed corrupt body (((() from the server was silently ignored by the client reader (client-on-corrupt-server-frame=hung-waiting open?=#t), stalling all pending requests
+      forever; log/error notifications and response-err with id = #f are also discarded.
+
+
+  Medium / Low Findings
+
+  6. eval/file-region, file/load, and module/reload are non-cancellable (repl.scm)
+      • Where: scm/guixmacs/repl.scm:704-806, scm/guixmacs/repl.scm:1045-1067
+	• Live probe (PROBE-R3): Cancelling an eval/file-region running (sleep 0.3) had no effect (ok?=#t elapsed-ms=307). Also module/set (scm/guixmacs/repl.scm:1006-1028) calls resolve-module synchronously on
+      the reader fiber.
+  7. Content-Length parser misclassifies trailing garbage & <frame-decoder> lacks a failure latch (wire.scm)
+      • Where: scm/guixmacs/wire.scm:157-166, scm/guixmacs/wire.scm:312-341, scm/guixmacs/wire.scm:634-638
+	• Live probe (PROBE-W2a): Content-Length: 99999999abc returned frame-too-large (1400) instead of frame-close (-32700) because > max-body is checked mid-loop before validating all bytes are digits.
+      <frame-decoder> has no terminal failed? latch after a fatal framing error, and string RPC IDs have no max length cap.
+  8. Lifecycle & interactive REPL edge cases (repl.scm, boot.scm)
+      • Post-bind unwind in start-repl-server (scm/guixmacs/repl.scm:1214-1224) closes the socket without unlinking path.
+	• run-repl-daemon (scm/guixmacs/repl.scm:2489-2498) creates make-signal-watcher after start-repl-server; run-interactive-repl (scm/guixmacs/repl.scm:2440-2476) doesn't call repl-ignore-sigpipe!.
+	• Regular-file stdin reader (scm/guixmacs/repl.scm:2299-2315) ignores stop-cond after ,q; repl-sexp-incomplete? (scm/guixmacs/repl.scm:1659-1710) doesn't track |...| symbols; ,region
+      (scm/guixmacs/repl.scm:2166-2177) breaks on paths with spaces; scm/guixmacs/boot.scm:60-76 doesn't accept --socket=PATH.
 
 ** 4. Verification Plan (Dual-Guile Cell 1: 3.0.11 + Cell 2: 4.0 Whippet)
 

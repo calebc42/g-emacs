@@ -10,7 +10,7 @@
   #:use-module (ice-9 exceptions)
   #:use-module (ice-9 ports)
   #:use-module (ice-9 threads)
-  #:use-module ((guixmacs kernel raw) #:select (GM_ENOENT GM_EINVAL))
+  #:use-module ((guixmacs kernel raw) #:select (GM_ENOENT GM_EINVAL GM_EFBIG))
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
   #:use-module (guixmacs env)
@@ -19,6 +19,7 @@
   #:use-module (guixmacs kernel pool)
   #:use-module (guixmacs kernel pty)
   #:use-module (guixmacs image)
+  #:autoload (ice-9 pretty-print) (truncated-print)
   #:autoload (system vm program) (program?
                                   program-code
                                   program-source
@@ -91,6 +92,12 @@
 (define %inspect-max-module-slots 64)
 (define %inspect-max-free-var-slots 32)
 (define %inspect-max-list-scan 4096)
+(define %inspect-max-source-bytes (* 2 1024 1024))
+(define %inspect-max-excerpt-context 200)
+(define %inspect-max-wire-nodes 2048)
+(define %inspect-max-wire-string 16384)
+(define %inspect-max-summary-string 1024)
+(define %inspect-max-doc-string 16384)
 
 ;;; --- Record definitions ---
 
@@ -209,23 +216,65 @@
   (sort syms (lambda (a b)
                (string<? (symbol->string a) (symbol->string b)))))
 
+(define (inspect-truncate-string s max-len)
+  (if (and (string? s) (> (string-length s) max-len))
+      (string-append (substring s 0 max-len) "...")
+      s))
+
+(define (inspect-safe-repr val max-width)
+  (with-exception-handler
+    (lambda (_ex) "#<unprintable>")
+    (lambda ()
+      (let ((p (open-output-string)))
+        (with-exception-handler
+          (lambda (ex)
+            (false-if-exception (close-port p))
+            (raise-exception ex))
+          (lambda ()
+            (truncated-print val p #:width max-width)
+            (let ((s (get-output-string p)))
+              (close-port p)
+              (inspect-truncate-string s max-width)))
+          #:unwind? #t)))
+    #:unwind? #t))
+
+(define (inspect-slot-cap img default-cap)
+  (min default-cap (max 1 (- (live-image-object-limit img) 2))))
+
+(define (inspect-valid-mod-segment? seg)
+  (and (string? seg)
+       (not (string-null? seg))
+       (not (string=? seg "."))
+       (not (string=? seg ".."))
+       (not (string-index seg #\/))
+       (not (string-index seg #\nul))))
+
 (define (inspect-mod-name->rel-path mod-name)
   (let loop ((rest mod-name) (acc ""))
     (if (null? rest)
         (string-append acc ".scm")
         (let ((seg (symbol->string (car rest))))
-          (loop (cdr rest)
-                (if (string-null? acc)
-                    seg
-                    (string-append acc "/" seg)))))))
+          (if (not (inspect-valid-mod-segment? seg))
+              #f
+              (loop (cdr rest)
+                    (if (string-null? acc)
+                        seg
+                        (string-append acc "/" seg))))))))
+
+(define (inspect-resolve-module-source-path rel)
+  (and (string? rel)
+       (not (string-null? rel))
+       (not (string-index rel #\nul))
+       (search-path %load-path rel)))
 
 (define (inspect-resolve-source-path filename)
   (and (string? filename)
        (not (string-null? filename))
        (not (string-index filename #\nul))
-       (cond
-        ((file-exists? filename) filename)
-        (else (search-path %load-path filename)))))
+       (if (char=? (string-ref filename 0) #\/)
+           (and (file-exists? filename) filename)
+           (or (search-path %load-path filename)
+               (and (file-exists? filename) filename)))))
 
 (define (inspect-register-maybe img val)
   (if (unspecified? val)
@@ -301,34 +350,53 @@
 (define (inspect-read-file-utf8 who path)
   (catch 'system-error
     (lambda ()
-      (let ((p (open-file path "rb")))
-        (let ((bv
-               (with-exception-handler
-                 (lambda (ex)
-                   (false-if-exception (close-port p))
-                   (raise-exception ex))
-                 (lambda ()
-                   (let ((raw (get-bytevector-all p)))
-                     (if (eof-object? raw)
-                         (make-bytevector 0)
-                         raw)))
-                 #:unwind? #t)))
-          (false-if-exception (close-port p))
-          (utf8->string-strict bv))))
+      (let ((st (stat path)))
+        (cond
+         ((not (eq? (stat:type st) 'regular))
+          (err (make-kernel-error who
+                                  GM_EINVAL
+                                  (format #f "source path is not a regular file: ~a" path))))
+         ((> (stat:size st) %inspect-max-source-bytes)
+          (err (make-kernel-error who
+                                  GM_EFBIG
+                                  (format #f "source file exceeds ~a byte limit: ~a"
+                                          %inspect-max-source-bytes path))))
+         (else
+          (let ((p (open-file path "rb")))
+            (let ((bv
+                   (with-exception-handler
+                     (lambda (ex)
+                       (false-if-exception (close-port p))
+                       (raise-exception ex))
+                     (lambda ()
+                       (let ((raw (get-bytevector-n p (+ %inspect-max-source-bytes 1))))
+                         (if (eof-object? raw)
+                             (make-bytevector 0)
+                             raw)))
+                     #:unwind? #t)))
+              (false-if-exception (close-port p))
+              (if (> (bytevector-length bv) %inspect-max-source-bytes)
+                  (err (make-kernel-error who
+                                          GM_EFBIG
+                                          (format #f "source file exceeds ~a byte limit: ~a"
+                                                  %inspect-max-source-bytes path)))
+                  (utf8->string-strict bv))))))))
     (lambda args
       (err (errno->kernel-error who (system-error-errno args))))))
 
-(define (inspect-split-lines text)
+(define (inspect-slice-lines text lo hi)
   (let ((len (string-length text)))
     (let loop ((pos 0) (line-no 1) (acc '()))
-      (if (>= pos len)
+      (if (or (>= pos len) (> line-no hi))
           (reverse acc)
           (let* ((nl (string-index text #\newline pos))
                  (line-end (or nl len))
                  (next-pos (if nl (+ nl 1) len)))
             (loop next-pos
                   (+ line-no 1)
-                  (cons (cons line-no (substring text pos line-end)) acc)))))))
+                  (if (>= line-no lo)
+                      (cons (cons line-no (substring text pos line-end)) acc)
+                      acc)))))))
 
 (define* (source-loc-excerpt loc #:key (before 2) (after 8))
   (inspect-assert-source-loc 'source-loc-excerpt loc)
@@ -351,13 +419,11 @@
          (inspect-read-file-utf8 'source-loc-excerpt path)
          (lambda (text)
            (let* ((center (or (source-loc-line loc) 1))
-                  (lo (max 1 (- center before)))
-                  (hi (+ center after))
-                  (all-lines (inspect-split-lines text))
-                  (slice (filter (lambda (pair)
-                                   (and (>= (car pair) lo) (<= (car pair) hi)))
-                                 all-lines)))
-             (ok slice)))))))
+                  (capped-before (min before %inspect-max-excerpt-context))
+                  (capped-after (min after %inspect-max-excerpt-context))
+                  (lo (max 1 (- center capped-before)))
+                  (hi (+ center capped-after)))
+             (ok (inspect-slice-lines text lo hi))))))))
 
 ;;; --- <description> constructor & wire sanitization ---
 
@@ -383,9 +449,17 @@
   (when (and object-ref (not (object-ref? object-ref)))
     (raise-assertion-error 'make-description
                            (format #f "object-ref must be #f or an object-ref, got ~s" object-ref)))
-  (unless (list? slots)
-    (raise-assertion-error 'make-description
-                           (format #f "slots must be a list, got ~s" slots)))
+  (unless (and (list? slots)
+               (every (lambda (s)
+                        (and (pair? s)
+                             (or (symbol? (car s))
+                                 (string? (car s))
+                                 (inspect-exact-nonneg? (car s)))
+                             (object-ref? (cdr s))))
+                      slots))
+    (raise-assertion-error
+     'make-description
+     (format #f "slots must be a list of (label . <object-ref>) pairs, got ~s" slots)))
   (unless (list? meta)
     (raise-assertion-error 'make-description
                            (format #f "meta must be a list, got ~s" meta)))
@@ -396,61 +470,75 @@
   (and ref
        `((id . ,(object-ref-id ref))
          (type . ,(object-ref-type ref))
-         (repr . ,(object-ref-repr ref)))))
+         (repr . ,(inspect-truncate-string (object-ref-repr ref) 512)))))
 
-(define (inspect-wire-sanitize val depth)
+(define (inspect-wire-sanitize val depth budget)
   (cond
-   ((>= depth 8) "#<...>")
-   ((or (boolean? val) (null? val) (symbol? val) (string? val) (char? val))
-    val)
-   ((number? val)
-    (if (and (real? val) (finite? val))
-        val
-        (format #f "~s" val)))
-   ((source-loc? val) (source-loc->wire val))
-   ((object-ref? val) (inspect-object-ref->wire val))
-   ((os-path? val) (os-path->display-string val))
-   ((pair? val)
-    (let loop ((cur val) (n 0) (acc '()))
-      (cond
-       ((null? cur) (reverse acc))
-       ((>= n 128) (reverse (cons '... acc)))
-       ((pair? cur)
-        (loop (cdr cur)
-              (+ n 1)
-              (cons (inspect-wire-sanitize (car cur) (+ depth 1)) acc)))
-       (else
-        (let ((tail (inspect-wire-sanitize cur (+ depth 1))))
-          (let build ((rev acc) (res tail))
-            (if (null? rev)
-                res
-                (build (cdr rev) (cons (car rev) res)))))))))
-   ((vector? val)
-    (let* ((len (min (vector-length val) 64)))
-      (let loop ((i 0) (acc '()))
-        (if (>= i len)
-            (reverse acc)
-            (loop (+ i 1)
-                  (cons (inspect-wire-sanitize (vector-ref val i) (+ depth 1)) acc))))))
+   ((<= (car budget) 0) "#<truncated>")
    (else
-    (format #f "~s" val))))
+    (set-car! budget (- (car budget) 1))
+    (cond
+     ((>= depth 8) "#<...>")
+     ((string? val)
+      (inspect-truncate-string val %inspect-max-wire-string))
+     ((or (boolean? val) (null? val) (symbol? val) (char? val))
+      val)
+     ((number? val)
+      (if (and (real? val) (finite? val))
+          val
+          (inspect-safe-repr val 120)))
+     ((bytevector? val)
+      (format #f "#vu8(~a bytes)" (bytevector-length val)))
+     ((source-loc? val) (source-loc->wire val))
+     ((object-ref? val) (inspect-object-ref->wire val))
+     ((os-path? val)
+      (inspect-truncate-string (os-path->display-string val) %inspect-max-wire-string))
+     ((pair? val)
+      (let loop ((cur val) (n 0) (acc '()))
+        (cond
+         ((null? cur) (reverse acc))
+         ((<= (car budget) 0) (reverse (cons '... acc)))
+         ((>= n 128) (reverse (cons '... acc)))
+         ((pair? cur)
+          (loop (cdr cur)
+                (+ n 1)
+                (cons (inspect-wire-sanitize (car cur) (+ depth 1) budget) acc)))
+         (else
+          (let ((tail (inspect-wire-sanitize cur (+ depth 1) budget)))
+            (let build ((rev acc) (res tail))
+              (if (null? rev)
+                  res
+                  (build (cdr rev) (cons (car rev) res)))))))))
+     ((vector? val)
+      (let ((len (min (vector-length val) 64)))
+        (let loop ((i 0) (acc '()))
+          (cond
+           ((>= i len) (reverse acc))
+           ((<= (car budget) 0) (reverse (cons '... acc)))
+           (else
+            (loop (+ i 1)
+                  (cons (inspect-wire-sanitize (vector-ref val i) (+ depth 1) budget) acc)))))))
+     (else
+      (inspect-safe-repr val 120))))))
 
 (define (description->wire desc)
   (inspect-assert-description 'description->wire desc)
-  `((kind . ,(description-kind desc))
-    (name . ,(inspect-wire-sanitize (description-name desc) 0))
-    (summary . ,(description-summary desc))
-    (doc . ,(description-doc desc))
-    (signature . ,(inspect-wire-sanitize (description-signature desc) 0))
-    (source . ,(and (description-source desc)
-                    (source-loc->wire (description-source desc))))
-    (module-name . ,(inspect-wire-sanitize (description-module-name desc) 0))
-    (object-ref . ,(inspect-object-ref->wire (description-object-ref desc)))
-    (slots . ,(map (lambda (pair)
-                     (cons (inspect-wire-sanitize (car pair) 0)
-                           (inspect-object-ref->wire (cdr pair))))
-                   (description-slots desc)))
-    (meta . ,(inspect-wire-sanitize (description-meta desc) 0))))
+  (let ((budget (list %inspect-max-wire-nodes)))
+    `((kind . ,(description-kind desc))
+      (name . ,(inspect-wire-sanitize (description-name desc) 0 budget))
+      (summary . ,(inspect-truncate-string (description-summary desc) %inspect-max-summary-string))
+      (doc . ,(and (description-doc desc)
+                   (inspect-truncate-string (description-doc desc) %inspect-max-doc-string)))
+      (signature . ,(inspect-wire-sanitize (description-signature desc) 0 budget))
+      (source . ,(and (description-source desc)
+                      (source-loc->wire (description-source desc))))
+      (module-name . ,(inspect-wire-sanitize (description-module-name desc) 0 budget))
+      (object-ref . ,(inspect-object-ref->wire (description-object-ref desc)))
+      (slots . ,(map (lambda (pair)
+                       (cons (inspect-wire-sanitize (car pair) 0 budget)
+                             (inspect-object-ref->wire (cdr pair))))
+                     (description-slots desc)))
+      (meta . ,(inspect-wire-sanitize (description-meta desc) 0 budget)))))
 
 (define (apropos-hit->wire hit)
   (unless (apropos-hit? hit)
@@ -524,13 +612,28 @@
 (define (registered-describers)
   (map describer-entry-name (atomic-box-ref %describer-entries-box)))
 
-(define (inspect-lookup-describer val)
+(define (inspect-lookup-describer-entry val)
   (let loop ((rest (atomic-box-ref %describer-entries-box)))
     (if (null? rest)
         #f
         (let ((e (car rest)))
           (if (false-if-exception ((describer-entry-pred e) val))
-              (describer-entry-handler e)
+              e
+              (loop (cdr rest)))))))
+
+(define (inspect-try-custom-describers img val ref)
+  (let loop ((rest (atomic-box-ref %describer-entries-box)))
+    (if (null? rest)
+        #f
+        (let ((e (car rest)))
+          (if (false-if-exception ((describer-entry-pred e) val))
+              (let ((res (with-exception-handler
+                           (lambda (_ex) #f)
+                           (lambda ()
+                             (let ((d ((describer-entry-handler e) img val ref)))
+                               (and (description? d) d)))
+                           #:unwind? #t)))
+                (or res (loop (cdr rest))))
               (loop (cdr rest)))))))
 
 ;;; --- Procedure, Macro, Module & Record describers ---
@@ -558,7 +661,7 @@
   (if (not (program? proc))
       '()
       (let ((n (or (false-if-exception (program-num-free-variables proc)) 0)))
-        (let ((cap (min n %inspect-max-free-var-slots)))
+        (let ((cap (min n (inspect-slot-cap img %inspect-max-free-var-slots))))
           (let loop ((i 0) (acc '()))
             (if (>= i cap)
                 (reverse acc)
@@ -570,13 +673,8 @@
                   (loop (+ i 1)
                         (cons (inspect-make-slot img label val) acc)))))))))
 
-(define (describe-procedure img proc)
-  (inspect-assert-image 'describe-procedure img)
-  (unless (procedure? proc)
-    (raise-assertion-error 'describe-procedure
-                           (format #f "expected procedure, got ~s" proc)))
-  (let* ((ref (image-register-object! img proc))
-         (pname (false-if-exception (procedure-name proc)))
+(define (inspect-describe-procedure/ref img proc ref)
+  (let* ((pname (false-if-exception (procedure-name proc)))
          (doc (false-if-exception (procedure-documentation proc)))
          (sig (inspect-procedure-signature proc))
          (raw-src (and (program? proc)
@@ -600,13 +698,15 @@
      #:meta `((program? . ,(program? proc))
               (free-variables . ,nfree)))))
 
-(define (describe-macro img mac)
-  (inspect-assert-image 'describe-macro img)
-  (unless (macro? mac)
-    (raise-assertion-error 'describe-macro
-                           (format #f "expected macro, got ~s" mac)))
-  (let* ((ref (image-register-object! img mac))
-         (mname (false-if-exception (macro-name mac)))
+(define (describe-procedure img proc)
+  (inspect-assert-image 'describe-procedure img)
+  (unless (procedure? proc)
+    (raise-assertion-error 'describe-procedure
+                           (format #f "expected procedure, got ~s" proc)))
+  (inspect-describe-procedure/ref img proc (image-register-object! img proc)))
+
+(define (inspect-describe-macro/ref img mac ref)
+  (let* ((mname (false-if-exception (macro-name mac)))
          (mtype (false-if-exception (macro-type mac)))
          (tf (false-if-exception (macro-transformer mac)))
          (raw-src (and (procedure? tf)
@@ -630,6 +730,13 @@
      #:slots slots
      #:meta `((macro-type . ,mtype)))))
 
+(define (describe-macro img mac)
+  (inspect-assert-image 'describe-macro img)
+  (unless (macro? mac)
+    (raise-assertion-error 'describe-macro
+                           (format #f "expected macro, got ~s" mac)))
+  (inspect-describe-macro/ref img mac (image-register-object! img mac)))
+
 (define (inspect-binding-kind val)
   (cond
    ((macro? val) 'macro)
@@ -650,12 +757,11 @@
         (inspect-module-binding-names iface)
         '())))
 
-(define (inspect-describe-module-obj img mod)
-  (let* ((ref (image-register-object! img mod))
-         (mname (module-name mod))
+(define (inspect-describe-module/ref img mod ref)
+  (let* ((mname (module-name mod))
          (rel (and (inspect-mod-name-list? mname)
                    (inspect-mod-name->rel-path mname)))
-         (resolved (and rel (inspect-resolve-source-path rel)))
+         (resolved (and rel (inspect-resolve-module-source-path rel)))
          (loc (and rel (make-source-loc rel #:resolved-path resolved)))
          (uses (filter (lambda (n) (and n (not (equal? n mname))))
                        (map module-name (module-uses mod))))
@@ -665,6 +771,7 @@
                        (for-each (lambda (s) (hashq-set! ht s #t)) exports)
                        ht))
          (internal-only (filter (lambda (s) (not (hashq-ref export-set s))) locals))
+         (slot-cap (inspect-slot-cap img %inspect-max-module-slots))
          (cat-procs '())
          (cat-macros '())
          (cat-contracts '())
@@ -682,7 +789,7 @@
                ((macro) (set! cat-macros (cons sym cat-macros)))
                ((contract) (set! cat-contracts (cons sym cat-contracts)))
                (else (set! cat-vals (cons sym cat-vals))))
-             (when (< slot-count %inspect-max-module-slots)
+             (when (< slot-count slot-cap)
                (set! slots (cons (inspect-make-slot img sym val) slots))
                (set! slot-count (+ slot-count 1)))))))
      exports)
@@ -711,18 +818,18 @@
                 (macros . ,(reverse cat-macros))
                 (contracts . ,(reverse cat-contracts))
                 (values . ,(reverse cat-vals))
-                (truncated-slots? . ,(> (length exports) %inspect-max-module-slots))
+                (truncated-slots? . ,(> (length exports) slot-cap))
                 (reloaded? . ,(and reload-rep #t)))))))
 
 (define (describe-module img mod-or-name)
   (inspect-assert-image 'describe-module img)
   (cond
    ((module? mod-or-name)
-    (ok (inspect-describe-module-obj img mod-or-name)))
+    (ok (inspect-describe-module/ref img mod-or-name (image-register-object! img mod-or-name))))
    ((inspect-mod-name-list? mod-or-name)
     (let ((mod (resolve-module mod-or-name #f #:ensure #f)))
       (if mod
-          (ok (inspect-describe-module-obj img mod))
+          (ok (inspect-describe-module/ref img mod (image-register-object! img mod)))
           (err (make-kernel-error 'describe-module
                                   GM_ENOENT
                                   (format #f "module ~s is not loaded" mod-or-name))))))
@@ -731,23 +838,22 @@
      'describe-module
      (format #f "expected module or non-empty symbol list, got ~s" mod-or-name)))))
 
-(define (describe-record img rec)
-  (inspect-assert-image 'describe-record img)
-  (unless (and (record? rec) (not (record-type? rec)))
-    (raise-assertion-error 'describe-record
-                           (format #f "expected record instance, got ~s" rec)))
-  (let* ((ref (image-register-object! img rec))
-         (rtd (record-type-descriptor rec))
+(define (inspect-describe-record/ref img rec ref)
+  (let* ((rtd (record-type-descriptor rec))
          (rname (or (false-if-exception (record-type-name rtd)) 'record))
          (fields (or (false-if-exception (record-type-fields rtd)) '()))
-         (slots (map (lambda (fname)
-                       (let* ((acc (record-accessor rtd fname))
-                              (val (with-exception-handler
-                                     (lambda (_ex) "#<unreadable>")
-                                     (lambda () (acc rec))
-                                     #:unwind? #t)))
-                         (inspect-make-slot img fname val)))
-                     fields)))
+         (cap (inspect-slot-cap img (length fields)))
+         (slots (let loop ((rest fields) (i 0) (acc '()))
+                  (if (or (null? rest) (>= i cap))
+                      (reverse acc)
+                      (let* ((fname (car rest))
+                             (acc-fn (record-accessor rtd fname))
+                             (val (with-exception-handler
+                                    (lambda (_ex) "#<unreadable>")
+                                    (lambda () (acc-fn rec))
+                                    #:unwind? #t)))
+                        (loop (cdr rest) (+ i 1)
+                              (cons (inspect-make-slot img fname val) acc)))))))
     (make-description
      'record
      (format #f "record ~a (~a fields)" rname (length fields))
@@ -758,66 +864,74 @@
      #:meta `((record-type . ,rname)
               (field-count . ,(length fields))))))
 
+(define (describe-record img rec)
+  (inspect-assert-image 'describe-record img)
+  (unless (and (record? rec) (not (record-type? rec)))
+    (raise-assertion-error 'describe-record
+                           (format #f "expected record instance, got ~s" rec)))
+  (inspect-describe-record/ref img rec (image-register-object! img rec)))
+
 ;;; --- Cycle-safe collection & generic value describers ---
 
 (define (inspect-describe-pair img val ref)
   ;; Tortoise/hare + bounded slot capture: terminates in O(1) on cyclic or huge lists.
-  (let loop ((cur val) (slow val) (step 0) (slots '()))
-    (cond
-     ((null? cur)
-      (make-description
-       'pair
-       (format #f "list (length ~a)" step)
-       #:object-ref ref
-       #:slots (reverse slots)
-       #:meta `((proper-list? . #t)
-                (cyclic? . #f)
-                (total-length . ,step)
-                (truncated? . ,(> step %inspect-max-collection-slots)))))
-     ((not (pair? cur))
-      (let ((final-slots (if (< step %inspect-max-collection-slots)
-                             (reverse (cons (inspect-make-slot img 'tail cur) slots))
-                             (reverse slots))))
+  (let ((slot-cap (inspect-slot-cap img %inspect-max-collection-slots)))
+    (let loop ((cur val) (slow val) (step 0) (slots '()))
+      (cond
+       ((null? cur)
         (make-description
          'pair
-         (format #f "improper list (~a pairs + tail)" step)
+         (format #f "list (length ~a)" step)
          #:object-ref ref
-         #:slots final-slots
-         #:meta `((proper-list? . #f)
+         #:slots (reverse slots)
+         #:meta `((proper-list? . #t)
                   (cyclic? . #f)
                   (total-length . ,step)
-                  (truncated? . ,(> step %inspect-max-collection-slots))))))
-     ((and (> step 0) (eq? cur slow))
-      (make-description
-       'pair
-       (format #f "cyclic list (detected within ~a steps)" step)
-       #:object-ref ref
-       #:slots (reverse slots)
-       #:meta `((proper-list? . #f)
-                (cyclic? . #t)
-                (truncated? . #t))))
-     ((>= step %inspect-max-list-scan)
-      (make-description
-       'pair
-       (format #f "list (length >= ~a)" step)
-       #:object-ref ref
-       #:slots (reverse slots)
-       #:meta `((proper-list? . unknown)
-                (cyclic? . unknown)
-                (scanned-length . ,step)
-                (truncated? . #t))))
-     (else
-      (let ((next-slots (if (< step %inspect-max-collection-slots)
-                            (cons (inspect-make-slot img step (car cur)) slots)
-                            slots))
-            (next-slow (if (and (odd? step) (pair? slow))
-                           (cdr slow)
-                           slow)))
-        (loop (cdr cur) next-slow (+ step 1) next-slots))))))
+                  (truncated? . ,(> step slot-cap)))))
+       ((not (pair? cur))
+        (let ((final-slots (if (< step slot-cap)
+                               (reverse (cons (inspect-make-slot img 'tail cur) slots))
+                               (reverse slots))))
+          (make-description
+           'pair
+           (format #f "improper list (~a pairs + tail)" step)
+           #:object-ref ref
+           #:slots final-slots
+           #:meta `((proper-list? . #f)
+                    (cyclic? . #f)
+                    (total-length . ,step)
+                    (truncated? . ,(> step slot-cap))))))
+       ((and (> step 0) (eq? cur slow))
+        (make-description
+         'pair
+         (format #f "cyclic list (detected within ~a steps)" step)
+         #:object-ref ref
+         #:slots (reverse slots)
+         #:meta `((proper-list? . #f)
+                  (cyclic? . #t)
+                  (truncated? . #t))))
+       ((>= step %inspect-max-list-scan)
+        (make-description
+         'pair
+         (format #f "list (length >= ~a)" step)
+         #:object-ref ref
+         #:slots (reverse slots)
+         #:meta `((proper-list? . unknown)
+                  (cyclic? . unknown)
+                  (scanned-length . ,step)
+                  (truncated? . #t))))
+       (else
+        (let ((next-slots (if (< step slot-cap)
+                              (cons (inspect-make-slot img step (car cur)) slots)
+                              slots))
+              (next-slow (if (and (odd? step) (pair? slow))
+                             (cdr slow)
+                             slow)))
+          (loop (cdr cur) next-slow (+ step 1) next-slots)))))))
 
 (define (inspect-describe-vector img vec ref)
   (let* ((len (vector-length vec))
-         (cap (min len %inspect-max-collection-slots))
+         (cap (min len (inspect-slot-cap img %inspect-max-collection-slots)))
          (slots (let loop ((i 0) (acc '()))
                   (if (>= i cap)
                       (reverse acc)
@@ -833,7 +947,7 @@
 
 (define (inspect-describe-bytevector img bv ref)
   (let* ((len (bytevector-length bv))
-         (cap (min len %inspect-max-collection-slots))
+         (cap (min len (inspect-slot-cap img %inspect-max-collection-slots)))
          (slots (let loop ((i 0) (acc '()))
                   (if (>= i cap)
                       (reverse acc)
@@ -850,12 +964,13 @@
 
 (define (inspect-describe-hash-table img ht ref)
   (let* ((total (hash-count (const #t) ht))
+         (cap (inspect-slot-cap img %inspect-max-collection-slots))
          (pairs '())
          (n 0))
     (hash-for-each
      (lambda (k v)
-       (when (< n %inspect-max-collection-slots)
-         (set! pairs (cons (cons (format #f "~s" k) (image-register-object! img v)) pairs))
+       (when (< n cap)
+         (set! pairs (cons (cons (inspect-safe-repr k 80) (image-register-object! img v)) pairs))
          (set! n (+ n 1))))
      ht)
     (make-description
@@ -864,7 +979,7 @@
      #:object-ref ref
      #:slots (reverse pairs)
      #:meta `((total-length . ,total)
-              (truncated? . ,(> total %inspect-max-collection-slots))))))
+              (truncated? . ,(> total cap))))))
 
 ;;; --- Built-in M0 & M0.5 custom describers ---
 
@@ -883,16 +998,13 @@
     (sort acc (lambda (a b)
                 (string<? (format #f "~s" a) (format #f "~s" b))))))
 
-(define (describe-image img)
-  (inspect-assert-image 'describe-image img)
-  (let* ((ref (image-register-object! img img))
-         (env (detect-runtime-env))
-         (uptime-ms (/ (live-image-uptime-ns img) 1000000.0))
-         (active (image-active-evals img))
-         (reloads (live-image-reloads img))
-         (recent (image-recent-objects img 10))
+(define (inspect-describe-image/ref img target-img ref recent)
+  (let* ((env (detect-runtime-env))
+         (uptime-ms (/ (live-image-uptime-ns target-img) 1000000.0))
+         (active (image-active-evals target-img))
+         (reloads (live-image-reloads target-img))
          (gm-mods (inspect-loaded-guixmacs-modules))
-         (hook (live-image-debugger-hook img)))
+         (hook (live-image-debugger-hook target-img)))
     (make-description
      'image
      (format #f "guixmacs ~a live image (Guile ~a, ~a, ~a active evals)"
@@ -912,15 +1024,31 @@
               (gc-backend . ,(runtime-env-gc-backend env))
               (kernel-abi . ,(runtime-env-kernel-abi env))
               (uptime-ms . ,uptime-ms)
-              (object-limit . ,(live-image-object-limit img))
+              (object-limit . ,(live-image-object-limit target-img))
               (active-eval-count . ,(length active))
               (reloaded-module-count . ,(length reloads))
               (guixmacs-modules . ,gm-mods)))))
 
+(define (describe-image img)
+  (inspect-assert-image 'describe-image img)
+  ;; Snapshot recent objects BEFORE registering img itself.
+  (let* ((recent (image-recent-objects img 10))
+         (ref (image-register-object! img img)))
+    (inspect-describe-image/ref img img ref recent)))
+
 (define (inspect-register-builtin-describers!)
   (register-describer!
    'guixmacs:live-image live-image?
-   (lambda (img val _ref) (describe-image val))
+   (lambda (img val ref)
+     (let* ((rid (and ref (object-ref-id ref)))
+            (raw-recent (image-recent-objects val 11))
+            (recent (if (and rid (eq? img val))
+                        (inspect-take-up-to
+                         10
+                         (filter (lambda (r) (not (equal? (object-ref-id r) rid)))
+                                 raw-recent))
+                        (inspect-take-up-to 10 raw-recent))))
+       (inspect-describe-image/ref img val ref recent)))
    #:priority 100)
 
   (register-describer!
@@ -932,8 +1060,8 @@
               (eval-handle-id val)
               (eval-handle-module-name val)
               (cond
-               ((eval-handle-done? val) "done")
                ((eval-handle-interrupted? val) "interrupted")
+               ((eval-handle-done? val) "done")
                (else "running")))
       #:name (eval-handle-id val)
       #:source (make-source-loc (eval-handle-filename val)
@@ -1111,21 +1239,23 @@
   (register-describer!
    'guixmacs:ok ok?
    (lambda (img val ref)
-     (make-description
-      'ok
-      (format #f "(ok ~a)" (object-ref-repr (image-register-object! img (ok-value val))))
-      #:object-ref ref
-      #:slots (list (inspect-make-slot img 'value (ok-value val)))))
+     (let ((vref (image-register-object! img (ok-value val))))
+       (make-description
+        'ok
+        (format #f "(ok ~a)" (object-ref-repr vref))
+        #:object-ref ref
+        #:slots (list (cons 'value vref)))))
    #:priority 100)
 
   (register-describer!
    'guixmacs:err err?
    (lambda (img val ref)
-     (make-description
-      'err
-      (format #f "(err ~a)" (object-ref-repr (image-register-object! img (err-error val))))
-      #:object-ref ref
-      #:slots (list (inspect-make-slot img 'error (err-error val)))))
+     (let ((eref (image-register-object! img (err-error val))))
+       (make-description
+        'err
+        (format #f "(err ~a)" (object-ref-repr eref))
+        #:object-ref ref
+        #:slots (list (cons 'error eref)))))
    #:priority 100)
 
   (register-describer!
@@ -1295,12 +1425,12 @@
 (define (describe img val)
   (inspect-assert-image 'describe img)
   (let* ((ref (inspect-register-maybe img val))
-         (custom (inspect-lookup-describer val)))
+         (custom-desc (inspect-try-custom-describers img val ref)))
     (cond
-     (custom (custom img val ref))
-     ((procedure? val) (describe-procedure img val))
-     ((macro? val) (describe-macro img val))
-     ((module? val) (inspect-describe-module-obj img val))
+     (custom-desc custom-desc)
+     ((procedure? val) (inspect-describe-procedure/ref img val ref))
+     ((macro? val) (inspect-describe-macro/ref img val ref))
+     ((module? val) (inspect-describe-module/ref img val ref))
      ((record-type? val)
       (let ((rname (or (false-if-exception (record-type-name val)) 'record-type))
             (fields (or (false-if-exception (record-type-fields val)) '())))
@@ -1312,28 +1442,35 @@
          #:object-ref ref
          #:meta `((fields . ,fields)
                   (field-count . ,(length fields))))))
-     ((record? val) (describe-record img val))
+     ((false-if-exception (exception? val))
+      (let ((msg (and (exception-with-message? val)
+                      (false-if-exception (exception-message val)))))
+        (make-description
+         'exception
+         (if msg
+             (format #f "exception: ~a"
+                     (if (string? msg)
+                         (inspect-truncate-string msg 512)
+                         (inspect-safe-repr msg 256)))
+             (object-ref-repr ref))
+         #:object-ref ref
+         #:meta `((error? . ,(error? val))
+                  (assertion-failure? . ,(assertion-failure? val))
+                  (origin . ,(and (exception-with-origin? val)
+                                  (false-if-exception (exception-origin val))))))))
+     ((record? val) (inspect-describe-record/ref img val ref))
      ((pair? val) (inspect-describe-pair img val ref))
      ((vector? val) (inspect-describe-vector img val ref))
      ((bytevector? val) (inspect-describe-bytevector img val ref))
      ((hash-table? val) (inspect-describe-hash-table img val ref))
      ((atomic-box? val)
-      (let ((cur (atomic-box-ref val)))
+      (let* ((cur (atomic-box-ref val))
+             (vref (image-register-object! img cur)))
         (make-description
          'atomic-box
-         (format #f "<atomic-box ~a>" (object-ref-repr (image-register-object! img cur)))
+         (format #f "<atomic-box ~a>" (object-ref-repr vref))
          #:object-ref ref
-         #:slots (list (inspect-make-slot img 'value cur)))))
-     ((false-if-exception (exception? val))
-      (make-description
-       'exception
-       (if (exception-with-message? val)
-           (format #f "exception: ~a" (exception-message val))
-           (object-ref-repr ref))
-       #:object-ref ref
-       #:meta `((error? . ,(error? val))
-                (assertion-failure? . ,(assertion-failure? val))
-                (origin . ,(and (exception-with-origin? val) (exception-origin val))))))
+         #:slots (list (cons 'value vref)))))
      ((port? val)
       (make-description
        'port
@@ -1354,9 +1491,19 @@
 (define (inspect-resolve-module-arg who mod)
   (inspect-assert-module-spec who mod)
   (cond
-   ((not mod) (resolve-module '(guile-user)))
-   ((module? mod) mod)
-   (else (resolve-module mod))))
+   ((not mod)
+    (let ((m (resolve-module '(guile-user) #f #:ensure #f)))
+      (if m
+          (ok m)
+          (err (make-kernel-error who GM_ENOENT "module (guile-user) is not loaded")))))
+   ((module? mod) (ok mod))
+   (else
+    (let ((m (resolve-module mod #f #:ensure #f)))
+      (if m
+          (ok m)
+          (err (make-kernel-error who
+                                  GM_ENOENT
+                                  (format #f "module ~s is not loaded" mod))))))))
 
 (define (inspect-obarray-contains-var? mod var)
   (hash-fold (lambda (_k v found) (or found (eq? v var)))
@@ -1384,7 +1531,7 @@
 
 (define (inspect-symbol-exported? def-mod sym var)
   (cond
-   ((eq? (module-kind def-mod) 'interface) #t)
+   ((memq (module-kind def-mod) '(interface custom-interface)) #t)
    (else
     (let ((pub (module-public-interface def-mod)))
       (and pub
@@ -1396,36 +1543,38 @@
   (unless (symbol? sym)
     (raise-assertion-error 'describe-symbol
                            (format #f "expected symbol, got ~s" sym)))
-  (let* ((mod (inspect-resolve-module-arg 'describe-symbol module))
-         (local-var (module-local-variable mod sym))
-         (var (or local-var (module-variable mod sym))))
-    (if (not (and var (variable-bound? var)))
-        (err (make-kernel-error 'describe-symbol
-                                GM_ENOENT
-                                (format #f "unbound symbol ~a in ~s"
-                                        sym (module-name mod))))
-        (let* ((val (variable-ref var))
-               (scope (if local-var 'local 'imported))
-               (def-mod (if local-var
-                            mod
-                            (inspect-find-defining-module mod sym var)))
-               (def-name (module-name def-mod))
-               (exported? (inspect-symbol-exported? def-mod sym var))
-               (base (describe img val)))
-          (ok (%make-description
-               (description-kind base)
-               sym
-               (description-summary base)
-               (description-doc base)
-               (description-signature base)
-               (description-source base)
-               (or def-name (description-module-name base))
-               (description-object-ref base)
-               (description-slots base)
-               (append `((binding-scope . ,scope)
-                         (exported? . ,exported?)
-                         (queried-module . ,(module-name mod)))
-                       (description-meta base))))))))
+  (result-and-then
+   (inspect-resolve-module-arg 'describe-symbol module)
+   (lambda (mod)
+     (let* ((local-var (module-local-variable mod sym))
+            (var (or local-var (module-variable mod sym))))
+       (if (not (and var (variable-bound? var)))
+           (err (make-kernel-error 'describe-symbol
+                                   GM_ENOENT
+                                   (format #f "unbound symbol ~a in ~s"
+                                           sym (module-name mod))))
+           (let* ((val (variable-ref var))
+                  (scope (if local-var 'local 'imported))
+                  (def-mod (if local-var
+                               mod
+                               (inspect-find-defining-module mod sym var)))
+                  (def-name (module-name def-mod))
+                  (exported? (inspect-symbol-exported? def-mod sym var))
+                  (base (describe img val)))
+             (ok (%make-description
+                  (description-kind base)
+                  sym
+                  (description-summary base)
+                  (description-doc base)
+                  (description-signature base)
+                  (description-source base)
+                  (or def-name (description-module-name base))
+                  (description-object-ref base)
+                  (description-slots base)
+                  (append `((binding-scope . ,scope)
+                            (exported? . ,exported?)
+                            (queried-module . ,(module-name mod)))
+                          (description-meta base))))))))))
 
 (define (describe-object img obj-id)
   (inspect-assert-image 'describe-object img)
@@ -1472,6 +1621,113 @@
        who
        (format #f "slot key must be a symbol, string, or non-negative integer, got ~s" key))))))
 
+(define (inspect-direct-slot-value who val key)
+  ;; Direct O(1)/streaming slot resolution for built-in containers so drill-down
+  ;; never self-evicts slots when live-image object-limit is small.
+  ;; Returns #f to fall back to (describe img val) when a custom describer applies.
+  (let ((entry (inspect-lookup-describer-entry val)))
+    (cond
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:ok))
+      (if (or (equal? key 0) (inspect-slot-label-matches? 'value key))
+          (ok (ok-value val))
+          (err (make-kernel-error who
+                                  (if (inspect-exact-nonneg? key) GM_EINVAL GM_ENOENT)
+                                  (format #f "slot ~s not found" key)))))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:err))
+      (if (or (equal? key 0) (inspect-slot-label-matches? 'error key))
+          (ok (err-error val))
+          (err (make-kernel-error who
+                                  (if (inspect-exact-nonneg? key) GM_EINVAL GM_ENOENT)
+                                  (format #f "slot ~s not found" key)))))
+     (entry #f)
+     ((pair? val)
+      (cond
+       ((inspect-exact-nonneg? key)
+        (let loop ((cur val) (i 0))
+          (cond
+           ((not (pair? cur))
+            (err (make-kernel-error who GM_EINVAL
+                                    (format #f "slot index ~a out of range" key))))
+           ((= i key) (ok (car cur)))
+           ((>= i %inspect-max-list-scan)
+            (err (make-kernel-error who GM_EINVAL
+                                    (format #f "slot index ~a exceeds scan limit" key))))
+           (else (loop (cdr cur) (+ i 1))))))
+       ((inspect-slot-label-matches? 'tail key)
+        (let loop ((cur val) (slow val) (step 0))
+          (cond
+           ((null? cur)
+            (err (make-kernel-error who GM_ENOENT "slot tail not found")))
+           ((not (pair? cur)) (ok cur))
+           ((or (and (> step 0) (eq? cur slow)) (>= step %inspect-max-list-scan))
+            (err (make-kernel-error who GM_ENOENT "slot tail not found")))
+           (else
+            (loop (cdr cur)
+                  (if (and (odd? step) (pair? slow)) (cdr slow) slow)
+                  (+ step 1))))))
+       (else
+        (err (make-kernel-error who GM_ENOENT (format #f "slot ~s not found" key))))))
+     ((vector? val)
+      (if (inspect-exact-nonneg? key)
+          (if (< key (vector-length val))
+              (ok (vector-ref val key))
+              (err (make-kernel-error who GM_EINVAL
+                                      (format #f "slot index ~a out of range [0, ~a)"
+                                              key (vector-length val)))))
+          (err (make-kernel-error who GM_ENOENT (format #f "slot ~s not found" key)))))
+     ((bytevector? val)
+      (if (inspect-exact-nonneg? key)
+          (if (< key (bytevector-length val))
+              (ok (bytevector-u8-ref val key))
+              (err (make-kernel-error who GM_EINVAL
+                                      (format #f "slot index ~a out of range [0, ~a)"
+                                              key (bytevector-length val)))))
+          (err (make-kernel-error who GM_ENOENT (format #f "slot ~s not found" key)))))
+     ((atomic-box? val)
+      (if (or (equal? key 0) (inspect-slot-label-matches? 'value key))
+          (ok (atomic-box-ref val))
+          (err (make-kernel-error who
+                                  (if (inspect-exact-nonneg? key) GM_EINVAL GM_ENOENT)
+                                  (format #f "slot ~s not found" key)))))
+     ((and (record? val)
+           (not (record-type? val))
+           (not (false-if-exception (exception? val))))
+      (let* ((rtd (record-type-descriptor val))
+             (fields (or (false-if-exception (record-type-fields rtd)) '()))
+             (fname (cond
+                     ((inspect-exact-nonneg? key)
+                      (and (< key (length fields)) (list-ref fields key)))
+                     (else
+                      (let lp ((fs fields))
+                        (cond
+                         ((null? fs) #f)
+                         ((inspect-slot-label-matches? (car fs) key) (car fs))
+                         (else (lp (cdr fs)))))))))
+        (if fname
+            (ok (with-exception-handler
+                  (lambda (_ex) "#<unreadable>")
+                  (lambda () ((record-accessor rtd fname) val))
+                  #:unwind? #t))
+            (err (make-kernel-error who
+                                    (if (inspect-exact-nonneg? key) GM_EINVAL GM_ENOENT)
+                                    (format #f "slot ~s not found" key))))))
+     (else #f))))
+
+(define (inspect-step-value who img val key)
+  (let ((direct (inspect-direct-slot-value who val key)))
+    (if direct
+        direct
+        (let ((desc (describe img val)))
+          (result-and-then
+           (inspect-find-slot-in-desc who desc key)
+           (lambda (slot-ref)
+             (let ((next-id (object-ref-id slot-ref)))
+               (if next-id
+                   (image-object-ref img next-id)
+                   (err (make-kernel-error who
+                                           GM_EINVAL
+                                           "slot value has no inspectable object id"))))))))))
+
 (define (inspect-slot img obj-id key)
   (inspect-assert-image 'inspect-slot img)
   (unless (inspect-exact-pos? obj-id)
@@ -1483,17 +1739,11 @@
      'inspect-slot
      (format #f "slot key must be a symbol, string, or non-negative integer, got ~s" key)))
   (result-and-then
-   (describe-object img obj-id)
-   (lambda (desc)
-     (result-and-then
-      (inspect-find-slot-in-desc 'inspect-slot desc key)
-      (lambda (slot-ref)
-        (let ((next-id (object-ref-id slot-ref)))
-          (if next-id
-              (describe-object img next-id)
-              (err (make-kernel-error 'inspect-slot
-                                      GM_EINVAL
-                                      "slot value has no inspectable object id")))))))))
+   (image-object-ref img obj-id)
+   (lambda (val)
+     (result-map
+      (lambda (next-val) (describe img next-val))
+      (inspect-step-value 'inspect-slot img val key)))))
 
 (define (inspect-path img obj-id keys)
   (inspect-assert-image 'inspect-path img)
@@ -1512,19 +1762,16 @@
         'inspect-path
         (format #f "path key must be a symbol, string, or non-negative integer, got ~s" k))))
    keys)
-  (let loop ((cur-res (describe-object img obj-id)) (rest keys))
-    (if (or (err? cur-res) (null? rest))
-        cur-res
-        (let ((desc (ok-value cur-res)))
-          (result-and-then
-           (inspect-find-slot-in-desc 'inspect-path desc (car rest))
-           (lambda (slot-ref)
-             (let ((next-id (object-ref-id slot-ref)))
-               (if next-id
-                   (loop (describe-object img next-id) (cdr rest))
-                   (err (make-kernel-error 'inspect-path
-                                           GM_EINVAL
-                                           "slot value has no inspectable object id"))))))))))
+  (result-and-then
+   (image-object-ref img obj-id)
+   (lambda (start-val)
+     (let loop ((cur-val start-val) (rest keys))
+       (if (null? rest)
+           (ok (describe img cur-val))
+           (result-and-then
+            (inspect-step-value 'inspect-path img cur-val (car rest))
+            (lambda (next-val)
+              (loop next-val (cdr rest)))))))))
 
 ;;; --- find-source ---
 
@@ -1545,7 +1792,7 @@
     (let ((mname (module-name val)))
       (and (inspect-mod-name-list? mname)
            (let* ((rel (inspect-mod-name->rel-path mname))
-                  (resolved (inspect-resolve-source-path rel)))
+                  (resolved (and rel (inspect-resolve-module-source-path rel))))
              (and resolved (make-source-loc rel #:resolved-path resolved))))))
    ((stack-frame? val)
     (and (stack-frame-filename val)
@@ -1572,27 +1819,33 @@
                                      GM_ENOENT
                                      (format #f "no source location for object $~a" target))))))))
    ((symbol? target)
-    (let* ((mod (inspect-resolve-module-arg 'find-source module))
-           (var (module-variable mod target)))
-      (if (not (and var (variable-bound? var)))
+    (result-and-then
+     (inspect-resolve-module-arg 'find-source module)
+     (lambda (mod)
+       (let ((var (module-variable mod target)))
+         (if (not (and var (variable-bound? var)))
+             (err (make-kernel-error 'find-source
+                                     GM_ENOENT
+                                     (format #f "unbound symbol ~a in ~s"
+                                             target (module-name mod))))
+             (let ((loc (inspect-value->source-loc (variable-ref var))))
+               (if loc
+                   (ok loc)
+                   (err (make-kernel-error 'find-source
+                                           GM_ENOENT
+                                           (format #f "no source location for ~a" target))))))))))
+   ((inspect-mod-name-list? target)
+    (let ((rel (inspect-mod-name->rel-path target)))
+      (if (not rel)
           (err (make-kernel-error 'find-source
-                                  GM_ENOENT
-                                  (format #f "unbound symbol ~a in ~s"
-                                          target (module-name mod))))
-          (let ((loc (inspect-value->source-loc (variable-ref var))))
-            (if loc
-                (ok loc)
+                                  GM_EINVAL
+                                  (format #f "invalid module name: ~s" target)))
+          (let ((resolved (inspect-resolve-module-source-path rel)))
+            (if resolved
+                (ok (make-source-loc rel #:resolved-path resolved))
                 (err (make-kernel-error 'find-source
                                         GM_ENOENT
-                                        (format #f "no source location for ~a" target))))))))
-   ((inspect-mod-name-list? target)
-    (let* ((rel (inspect-mod-name->rel-path target))
-           (resolved (inspect-resolve-source-path rel)))
-      (if resolved
-          (ok (make-source-loc rel #:resolved-path resolved))
-          (err (make-kernel-error 'find-source
-                                  GM_ENOENT
-                                  (format #f "module source not found: ~a" rel))))))
+                                        (format #f "module source not found: ~a" rel))))))))
    (else
     (let ((loc (inspect-value->source-loc target)))
       (if loc
@@ -1630,6 +1883,16 @@
         (reverse acc)
         (loop (cdr rest) (+ k 1) (cons (car rest) acc)))))
 
+(define (inspect-value-doc val)
+  (cond
+   ((procedure? val)
+    (false-if-exception (procedure-documentation val)))
+   ((macro? val)
+    (let ((tf (false-if-exception (macro-transformer val))))
+      (and (procedure? tf)
+           (false-if-exception (procedure-documentation tf)))))
+   (else #f)))
+
 (define* (apropos img pattern
                   #:key
                   (module #f)
@@ -1662,47 +1925,55 @@
         (for-each
          (lambda (mod)
            (let* ((mname (module-name mod))
+                  (mname-str (format #f "~s" mname))
                   (iface (module-public-interface mod))
-                  (table (if exported-only?
-                             (and iface (module-obarray iface))
-                             (module-obarray mod))))
-             (when table
-               (hash-for-each
-                (lambda (sym var)
-                  (when (and (symbol? sym) (variable-bound? var))
-                    (let* ((val (variable-ref var))
-                           (sym-str (symbol->string sym))
-                           (doc (and (procedure? val)
-                                     (false-if-exception (procedure-documentation val))))
-                           (rk (inspect-apropos-rank pattern sym-str doc include-docs?)))
-                      (when rk
-                        (let* ((exp? (and iface
-                                          (eq? (module-local-variable iface sym) var)))
-                               (kind (inspect-binding-kind val))
-                               (dline (inspect-first-line doc))
-                               (summary (format #f "~a" kind)))
-                          (set! ranked
-                                (cons (cons rk
-                                            (%make-apropos-hit mname sym kind
-                                                               (and exp? #t)
-                                                               summary dline))
-                                      ranked)))))))
-                table))))
+                  (seen (make-hash-table 32)))
+             (define (scan-table tbl forced-exported?)
+               (when tbl
+                 (hash-for-each
+                  (lambda (sym var)
+                    (when (and (symbol? sym)
+                               (not (hashq-ref seen sym))
+                               (variable-bound? var))
+                      (hashq-set! seen sym #t)
+                      (let* ((val (variable-ref var))
+                             (sym-str (symbol->string sym))
+                             (doc (inspect-value-doc val))
+                             (rk (inspect-apropos-rank pattern sym-str doc include-docs?)))
+                        (when rk
+                          (let* ((exp? (or forced-exported?
+                                           (and iface
+                                                (eq? (module-local-variable iface sym) var))))
+                                 (kind (inspect-binding-kind val))
+                                 (dline (inspect-first-line doc))
+                                 (summary (format #f "~a" kind)))
+                            (set! ranked
+                                  (cons (vector rk
+                                                sym-str
+                                                mname-str
+                                                (%make-apropos-hit mname sym kind
+                                                                   (and exp? #t)
+                                                                   summary dline))
+                                        ranked)))))))
+                  tbl)))
+             (if exported-only?
+                 (scan-table (and iface (module-obarray iface)) #t)
+                 (begin
+                   (scan-table (module-obarray mod) #f)
+                   (scan-table (and iface (module-obarray iface)) #t)))))
          mods)
         (let ((sorted
                (sort ranked
                      (lambda (a b)
-                       (let ((ra (car a)) (rb (car b)))
+                       (let ((ra (vector-ref a 0)) (rb (vector-ref b 0)))
                          (if (not (= ra rb))
                              (< ra rb)
-                             (let* ((ha (cdr a)) (hb (cdr b))
-                                    (sa (symbol->string (apropos-hit-symbol ha)))
-                                    (sb (symbol->string (apropos-hit-symbol hb))))
+                             (let ((sa (vector-ref a 1)) (sb (vector-ref b 1)))
                                (if (not (string=? sa sb))
                                    (string<? sa sb)
-                                   (string<? (format #f "~s" (apropos-hit-module ha))
-                                             (format #f "~s" (apropos-hit-module hb)))))))))))
-          (map cdr (inspect-take-up-to limit sorted))))))
+                                   (string<? (vector-ref a 2) (vector-ref b 2))))))))))
+          (map (lambda (v) (vector-ref v 3))
+               (inspect-take-up-to limit sorted))))))
 
 ;;; --- Human-readable text formatters ---
 

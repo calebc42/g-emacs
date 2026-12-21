@@ -4,6 +4,7 @@
 (use-modules (srfi srfi-64)
              (srfi srfi-1)
              (srfi srfi-9)
+             (srfi srfi-9 gnu)
              (rnrs bytevectors)
              (ice-9 atomic)
              (ice-9 exceptions)
@@ -561,6 +562,174 @@
     (test-assert "bad pattern on apropos" (raises-assertion? (lambda () (apropos img 'not-str))))
     (test-assert "bad limit on apropos" (raises-assertion? (lambda () (apropos img "a" #:limit -1))))
     (test-assert "bad name on register-describer!" (raises-assertion? (lambda () (register-describer! "s" number? identity))))))
+
+;;; --- Group 11: Adversarial hardening regressions ---
+
+(define-record-type <throwing-print-rec>
+  (make-throwing-print-rec x)
+  throwing-print-rec?
+  (x throwing-print-rec-x))
+
+(set-record-type-printer!
+ <throwing-print-rec>
+ (lambda (_r _p)
+   (error "boom-printer")))
+
+(test-group "adversarial-hardening"
+  (let ((img (make-live-image)))
+    ;; 1. Exception values classify as 'exception (not 'record)
+    (let* ((ex (make-exception (make-error) (make-exception-with-message "boom-msg")))
+           (d (describe img ex)))
+      (test-equal "exception classified as exception" 'exception (description-kind d))
+      (test-assert "exception summary contains message"
+                   (string-contains (description-summary d) "boom-msg"))
+      (test-equal "exception meta error?" #t (assq-ref (description-meta d) 'error?)))
+
+    ;; 2. Path traversal in find-source rejected & non-regular / oversized files rejected
+    (let ((r-trav (find-source img '(.. .. etc passwd))))
+      (test-assert "traversal module rejected" (err? r-trav))
+      (test-equal "traversal errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-trav))))
+    (let ((r-dir (source-loc-excerpt (make-source-loc "/tmp" #:resolved-path "/tmp"))))
+      (test-assert "directory excerpt rejected" (err? r-dir))
+      (test-equal "directory excerpt errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-dir))))
+    ;; Oversized file (> 2 MiB) returns GM_EFBIG
+    (let* ((tmp-dir (make-temp-dir "gm-inspect-big"))
+           (big-path (string-append tmp-dir "/big.scm")))
+      (with-exception-handler
+        (lambda (ex) (rm-rf-temp! tmp-dir) (raise-exception ex))
+        (lambda ()
+          (call-with-output-file big-path
+            (lambda (p)
+              (let ((chunk (make-string 65536 #\a)))
+                (do ((i 0 (+ i 1))) ((>= i 34))
+                  (display chunk p)))))
+          (let ((r-big (source-loc-excerpt (make-source-loc big-path #:resolved-path big-path))))
+            (test-assert "oversized source rejected" (err? r-big))
+            (test-equal "oversized errno EFBIG" GM_EFBIG (kernel-error-errno (err-error r-big)))))
+        #:unwind? #t)
+      (rm-rf-temp! tmp-dir))
+
+    ;; 3. Read-only describe-symbol & find-source do not create missing modules
+    (let ((missing '(gm-adv-never-existed-999)))
+      (let ((rs (describe-symbol img 'foo #:module missing))
+            (rf (find-source img 'foo #:module missing)))
+        (test-assert "describe-symbol missing mod err" (err? rs))
+        (test-equal "describe-symbol missing mod ENOENT" GM_ENOENT (kernel-error-errno (err-error rs)))
+        (test-assert "find-source missing mod err" (err? rf))
+        (test-equal "find-source missing mod ENOENT" GM_ENOENT (kernel-error-errno (err-error rf)))
+        (test-equal "missing module was NOT created" #f (resolve-module missing #f #:ensure #f))))
+
+    ;; 4. Hostile hash-table keys & description->wire DAG/bytevector/printer hardening
+    (let ((ht (make-hash-table 8)))
+      (hash-set! ht (make-string 50000 #\k) 1)
+      (hash-set! ht (make-throwing-print-rec 9) 2)
+      (let* ((d (describe img ht))
+             (w (description->wire d)))
+        (test-equal "hostile ht described" 'hash-table (description-kind d))
+        (test-assert "hostile ht slot labels bounded"
+                     (every (lambda (s) (<= (string-length (car s)) 90))
+                            (description-slots d)))
+        (test-equal "hostile ht wire roundtrips" w (wire-roundtrip w))))
+
+    ;; DAG blowup + huge bytevector + huge string in meta bounded in description->wire
+    (let* ((dag (let loop ((i 0) (node '(leaf)))
+                  (if (>= i 22) node (loop (+ i 1) (cons node node)))))
+           (d (make-description 'custom (make-string 4000 #\s)
+                                #:doc (make-string 40000 #\d)
+                                #:meta `((dag . ,dag)
+                                         (bv . ,(make-bytevector 300000 1))
+                                         (bigstr . ,(make-string 50000 #\z))
+                                         (badrec . ,(make-throwing-print-rec 1)))))
+           (w (description->wire d))
+           (ws (call-with-output-string (lambda (p) (write w p)))))
+      (test-assert "wire output bounded despite DAG + 300KB bv"
+                   (< (string-length ws) 100000))
+      (test-equal "hostile wire roundtrips" w (wire-roundtrip w)))
+
+    ;; 5. Small object-limit: inspect-slot & inspect-path never self-evict
+    (let* ((small-img (make-live-image #:object-limit 16))
+           (ref (image-register-object! small-img (iota 32)))
+           (id (object-ref-id ref))
+           (s0 (inspect-slot small-img id 0))
+           (s20 (inspect-slot small-img id 20)))
+      (test-assert "small-limit inspect-slot 0 ok" (ok? s0))
+      (test-equal "small-limit inspect-slot 0 value" "number: 0" (description-summary (ok-value s0)))
+      (test-assert "small-limit inspect-slot 20 ok" (ok? s20))
+      (test-equal "small-limit inspect-slot 20 value" "number: 20" (description-summary (ok-value s20))))
+
+    ;; 6. Single object registration & describe-image recent-objects excludes self
+    (let* ((fresh-img (make-live-image))
+           (_ (image-register-object! fresh-img 'sentinel-obj))
+           (d-img (describe-image fresh-img))
+           (recent-slot (cdr (assq 'recent-objects (description-slots d-img))))
+           (recent-list (ok-value (image-object-ref fresh-img (object-ref-id recent-slot)))))
+      (test-equal "describe-image recent-objects has only sentinel"
+                  1 (length recent-list)))
+    (let* ((img2 (make-live-image))
+           (d1 (describe img2 (ok 'v1)))
+           (id1 (object-ref-id (description-object-ref d1)))
+           (sid1 (object-ref-id (cdr (assq 'value (description-slots d1))))))
+      (test-equal "ok inner registered exactly once (id+1)" (+ id1 1) sid1))
+
+    ;; 7. apropos finds #:re-export symbols when exported-only? #f
+    (let ((reexp-mod (make-fresh-user-module)))
+      (image-eval-region
+       img
+       "(define-module (gm-adv-reexp-test) #:use-module ((guixmacs result) #:select (ok)) #:re-export (ok))"
+       #:module reexp-mod)
+      (let ((hits (apropos img "ok" #:module '(gm-adv-reexp-test) #:exported-only? #f)))
+        (test-assert "apropos finds re-exported ok when exported-only? #f"
+                     (any (lambda (h) (eq? (apropos-hit-symbol h) 'ok)) hits))))
+
+    ;; 8. Throwing custom describer falls back cleanly & make-description validates slots
+    (test-assert "make-description rejects malformed slots"
+                 (raises-assertion?
+                  (lambda () (make-description 'bad "bad" #:slots '((x . not-an-object-ref))))))
+    (register-describer!
+     'test:throwing-describer sample-box?
+     (lambda (_img _val _ref) (error "custom describer exploded"))
+     #:priority 999)
+    (let ((d (describe img (make-sample-box "safe" 3))))
+      (unregister-describer! 'test:throwing-describer)
+      (test-equal "throwing describer falls back to record" 'record (description-kind d)))
+
+    ;; 9. describe-symbol reports exported? #t on #:prefix imports
+    (let ((pmod (make-fresh-user-module)))
+      (image-eval-region
+       img
+       "(use-modules ((guixmacs result) #:prefix res:))"
+       #:module pmod)
+      (let ((r (describe-symbol img 'res:ok #:module pmod)))
+        (test-assert "prefixed import describe-symbol ok" (ok? r))
+        (test-equal "prefixed import exported? #t"
+                    #t (assq-ref (description-meta (ok-value r)) 'exported?))))
+
+    ;; 10. describe on interrupted vs completed <eval-handle>
+    (run-fibers
+     (lambda ()
+       (let ((h-int (image-eval-async img "(use-modules (fibers timers)) (sleep 60)"
+                                      #:module (make-fresh-user-module))))
+         (sleep 0.01)
+         (eval-handle-interrupt! h-int)
+         (eval-handle-await h-int)
+         (let* ((d-int (describe img h-int))
+                (h-ok (image-eval-async img "(+ 20 22)"
+                                        #:module (make-fresh-user-module))))
+           (eval-handle-await h-ok)
+           (let ((d-ok (describe img h-ok)))
+             (test-assert "interrupted eval-handle summary says (interrupted)"
+                          (and (string-contains (description-summary d-int) "(interrupted)") #t))
+             (test-equal "interrupted eval-handle meta done? #t"
+                         #t (assq-ref (description-meta d-int) 'done?))
+             (test-equal "interrupted eval-handle meta interrupted? #t"
+                         #t (assq-ref (description-meta d-int) 'interrupted?))
+             (test-assert "completed eval-handle summary says (done)"
+                          (and (string-contains (description-summary d-ok) "(done)") #t))
+             (test-equal "completed eval-handle meta done? #t"
+                         #t (assq-ref (description-meta d-ok) 'done?))
+             (test-equal "completed eval-handle meta interrupted? #f"
+                         #f (assq-ref (description-meta d-ok) 'interrupted?))))))
+     #:parallelism 1 #:hz 100 #:drain? #f)))
 
 ;;; ============================================================================
 ;;; Exit with explicit status

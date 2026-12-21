@@ -4,6 +4,8 @@
 (use-modules (srfi srfi-64)
              (srfi srfi-1)
              (rnrs bytevectors)
+             (ice-9 atomic)
+             (ice-9 control)
              (ice-9 exceptions)
              (ice-9 ports)
              (system vm program)
@@ -476,7 +478,9 @@
          (eval-handle-interrupt! h)
          (let ((r2 (eval-handle-await h)))
            (test-assert "re-await after interrupt still ok" (ok? r2))
-           (test-equal "re-await value intact" '(123) (eval-outcome-values (ok-value r2)))))
+           (test-equal "re-await value intact" '(123) (eval-outcome-values (ok-value r2)))
+           (test-assert "completed handle interrupted? stays #f"
+                        (not (eval-handle-interrupted? h)))))
 
        ;; 5. Fresh image has empty active-evals once fast evals finish
        (let* ((img2 (make-live-image))
@@ -567,6 +571,311 @@
     (image-eval-region img "(define b 1)\n(define (boom2 x) (+ x \"bad2\"))\n(boom2 b)\n"
                        #:module (make-fresh-user-module))
     (test-equal "cleared hook not called" #f seen)))
+
+;;; --- Group 10: Adversarial hardening regressions ---
+
+(test-group "adversarial-hardening"
+  ;; 1. Grace-window race & active-evals cleanup on cancellation
+  (run-fibers
+   (lambda ()
+     (let* ((img (make-live-image))
+            (m (make-fresh-user-module))
+            (h (image-eval-async
+                img
+                "(use-modules (fibers timers)) (sleep 0.005) (define side-effect 'BOOM) 999"
+                #:module m)))
+       (sleep 0.001)
+       (eval-handle-interrupt! h)
+       (let ((r1 (eval-handle-await h)))
+         (sleep 0.04)
+         (let ((r2 (eval-handle-await h)))
+           (test-assert "first await is err" (err? r1))
+           (test-equal "first await kind interrupted" 'interrupted (eval-error-kind (err-error r1)))
+           (test-assert "second await stays err" (err? r2))
+           (test-equal "second await stays interrupted" 'interrupted (eval-error-kind (err-error r2)))
+           (test-assert "cancelled eval did NOT execute side-effect"
+                        (not (module-bound? m 'side-effect)))
+           (test-equal "cancelled PROBE-D leaked 0 objects"
+                       '() (image-recent-objects img)))))
+
+     ;; 1b. Form-boundary cancellation prevents subsequent form execution & object leaks
+     (let* ((img-fb (make-live-image))
+            (m (make-fresh-user-module))
+            (hbox (list #f)))
+       (module-define! m 'hbox hbox)
+       (let ((h (image-eval-async
+                 img-fb
+                 "(use-modules (guixmacs image))\n(eval-handle-interrupt! (car hbox))\n(define side-effect 'BOOM)\n999"
+                 #:module m)))
+         (set-car! hbox h)
+         (let ((r1 (eval-handle-await h)))
+           (sleep 0.04)
+           (let ((r2 (eval-handle-await h)))
+             (test-assert "form-boundary r1 interrupted"
+                          (and (err? r1) (eq? (eval-error-kind (err-error r1)) 'interrupted)))
+             (test-assert "form-boundary r2 stays interrupted"
+                          (and (err? r2) (eq? (eval-error-kind (err-error r2)) 'interrupted)))
+             (test-assert "form-boundary did not execute form 2 side-effect"
+                          (not (module-bound? m 'side-effect)))
+             (test-equal "form-boundary leaked 0 objects"
+                         '() (image-recent-objects img-fb))))))
+
+     ;; 1c. Cooperative cancellation: cleanup runs, late await stays 'interrupted, 0 leaked objects
+     (let* ((img-c1 (make-live-image))
+            (m (make-fresh-user-module))
+            (woke-ch (make-channel)))
+       (module-define! m 'woke-ch woke-ch)
+       (let ((h (image-eval-async
+                 img-c1
+                 "(use-modules (fibers operations) (fibers channels) (fibers timers) (guixmacs image))\n(let ((cancel-op (current-eval-cancel-operation)))\n  (perform-operation\n   (choice-operation\n    (wrap-operation cancel-op (lambda () (put-message woke-ch 'coop-canceled) 'canceled))\n    (wrap-operation (sleep-operation 60) (lambda () 'timeout)))))\n"
+                 #:module m)))
+         (sleep 0.01)
+         (eval-handle-interrupt! h)
+         (let ((msg (perform-operation
+                     (choice-operation
+                      (get-operation woke-ch)
+                      (wrap-operation (sleep-operation 1.0) (lambda () 'timed-out))))))
+           (test-equal "coop late-await cleanup fired" 'coop-canceled msg))
+         (sleep 0.02)
+         (let ((r (eval-handle-await h)))
+           (test-assert "coop late-await stays err" (err? r))
+           (test-equal "coop late-await kind is interrupted"
+                       'interrupted (eval-error-kind (err-error r)))
+           (test-assert "coop late-await interrupted? #t" (eval-handle-interrupted? h))
+           (test-equal "coop late-await leaked 0 objects"
+                       '() (image-recent-objects img-c1)))))
+
+     ;; 1d. Abandoned cooperative eval (read cancel-op then slept 60s) seals immediately without await
+     (let* ((img-c2 (make-live-image))
+            (h (image-eval-async
+                img-c2
+                "(use-modules (fibers timers) (guixmacs image))\n(define _ (current-eval-cancel-operation))\n(sleep 60)"
+                #:module (make-fresh-user-module))))
+       (sleep 0.01)
+       (eval-handle-interrupt! h)
+       (test-assert "abandoned coop eval done? #t immediately" (eval-handle-done? h))
+       (test-assert "abandoned coop eval interrupted? #t" (eval-handle-interrupted? h))
+       (test-equal "abandoned coop eval removed from active-evals"
+                   '() (image-active-evals img-c2)))
+
+     ;; 1e. Nested synchronous image-eval-region inside interrupted async eval cleans up outer ports
+     (let* ((img-nest (make-live-image))
+            (m (make-fresh-user-module))
+            (res-box (list #f)))
+       (module-define! m 'img-nest img-nest)
+       (module-define! m 'res-box res-box)
+       (let ((h (image-eval-async
+                 img-nest
+                 "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions) (guixmacs image))\n(spawn-fiber (lambda () (sleep 0.04) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"nested-bg-out\") 'ok) #:unwind? #t))))\n(image-eval-region img-nest \"(use-modules (fibers timers)) (sleep 60)\" #:module (make-fresh-user-module))"
+                 #:module m)))
+         (sleep 0.01)
+         (eval-handle-interrupt! h)
+         (let ((r (eval-handle-await h)))
+           (test-assert "nested eval interrupted"
+                        (and (err? r) (eq? (eval-error-kind (err-error r)) 'interrupted))))
+         (sleep 0.06)
+         (test-equal "nested interrupted outer capture port deactivated cleanly"
+                     'ok (car res-box))))
+
+     ;; 2. Cancelled blocking (sleep 60) clears active-evals and marks done?
+     (let* ((img-s (make-live-image))
+            (h (image-eval-async img-s "(use-modules (fibers timers)) (sleep 60)"
+                                 #:module (make-fresh-user-module))))
+       (sleep 0.01)
+       (eval-handle-interrupt! h)
+       (eval-handle-await h)
+       (test-assert "cancelled sleep60 marked done?" (eval-handle-done? h))
+       (test-equal "cancelled sleep60 removed from active-evals" '() (image-active-evals img-s)))
+
+     ;; 3. Spawned background fiber writing to stdout after eval finishes does not crash
+     (let* ((img-bg (make-live-image))
+            (m (make-fresh-user-module))
+            (res-box (list #f)))
+       (module-define! m 'res-box res-box)
+       (let ((r (image-eval-region
+                 img-bg
+                 "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions))\n(spawn-fiber (lambda () (sleep 0.02) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"late-bg-output\") 'ok) #:unwind? #t))))\n'spawned"
+                 #:module m)))
+         (test-assert "spawning eval ok" (ok? r)))
+       (sleep 0.06)
+       (test-equal "background fiber display succeeded after eval returned" 'ok (car res-box))))
+   #:parallelism 1 #:hz 100 #:drain? #f)
+
+  ;; 3b. Parallelism=2 cancellation probes (PROBE-D, non-coop CPU cessation, coop grace-exceeded preemption)
+  (run-fibers
+   (lambda ()
+     ;; PROBE-D under #:parallelism 2
+     (let* ((img (make-live-image))
+            (m (make-fresh-user-module))
+            (h (image-eval-async
+                img
+                "(use-modules (fibers timers)) (sleep 0.005) (define side-effect 'BOOM) 999"
+                #:module m)))
+       (sleep 0.001)
+       (eval-handle-interrupt! h)
+       (let ((r1 (eval-handle-await h)))
+         (sleep 0.04)
+         (let ((r2 (eval-handle-await h)))
+           (test-assert "p2 PROBE-D first await is err" (err? r1))
+           (test-equal "p2 PROBE-D first await kind interrupted"
+                       'interrupted (eval-error-kind (err-error r1)))
+           (test-assert "p2 PROBE-D second await stays err" (err? r2))
+           (test-equal "p2 PROBE-D second await stays interrupted"
+                       'interrupted (eval-error-kind (err-error r2)))
+           (test-assert "p2 PROBE-D did NOT execute side-effect"
+                        (not (module-bound? m 'side-effect)))
+           (test-equal "p2 PROBE-D leaked 0 objects"
+                       '() (image-recent-objects img)))))
+
+     ;; Non-cooperative CPU spin actually stops incrementing counter after interrupt
+     (let* ((img-cpu (make-live-image))
+            (m (make-fresh-user-module))
+            (cnt (make-atomic-box 0)))
+       (module-define! m 'cnt cnt)
+       (let ((h (image-eval-async
+                 img-cpu
+                 "(use-modules (ice-9 atomic))\n(let lp () (atomic-box-set! cnt (+ 1 (atomic-box-ref cnt))) (lp))"
+                 #:module m)))
+         (sleep 0.02)
+         (eval-handle-interrupt! h)
+         (let ((r (eval-handle-await h)))
+           (test-assert "non-coop cpu spin interrupted"
+                        (and (err? r) (eq? (eval-error-kind (err-error r)) 'interrupted))))
+         (sleep 0.04)
+         (let ((c1 (atomic-box-ref cnt)))
+           (sleep 0.04)
+           (let ((c2 (atomic-box-ref cnt)))
+             (test-assert "non-coop cpu counter ran before interrupt" (> c1 0))
+             (test-equal "non-coop cpu counter stopped incrementing" c1 c2)))))
+
+     ;; Cooperative eval exceeding 25ms grace window in CPU spin is force-preempted
+     (let* ((img-ccpu (make-live-image))
+            (m (make-fresh-user-module))
+            (cnt (make-atomic-box 0)))
+       (module-define! m 'cnt cnt)
+       (let ((h (image-eval-async
+                 img-ccpu
+                 "(use-modules (ice-9 atomic) (guixmacs image))\n(define _ (current-eval-cancel-operation))\n(let lp () (atomic-box-set! cnt (+ 1 (atomic-box-ref cnt))) (lp))"
+                 #:module m)))
+         (sleep 0.02)
+         (eval-handle-interrupt! h)
+         (let ((r (eval-handle-await h)))
+           (test-assert "coop cpu spin interrupted"
+                        (and (err? r) (eq? (eval-error-kind (err-error r)) 'interrupted))))
+         (sleep 0.08)
+         (let ((c1 (atomic-box-ref cnt)))
+           (sleep 0.04)
+           (let ((c2 (atomic-box-ref cnt)))
+             (test-assert "coop cpu counter ran before interrupt" (> c1 0))
+             (test-equal "coop cpu counter stopped after grace window" c1 c2))))))
+   #:parallelism 2 #:hz 100 #:drain? #f)
+
+  ;; 4. Bounded error messages & bounded output capture
+  (let ((img (make-live-image)))
+    (let ((r (image-eval-string img "(+ (make-string 1000000 #\\Z) 1)"
+                                #:module (make-fresh-user-module))))
+      (test-assert "huge irritant error is err" (err? r))
+      (test-assert "error message bounded <= 4200 chars"
+                   (<= (string-length (eval-error-message (err-error r))) 4200)))
+    (let ((r (image-eval-region img "(display (make-string 10000 #\\A)) 'done"
+                                #:module (make-fresh-user-module)
+                                #:max-output-bytes 256)))
+      (test-assert "capped stdout eval ok" (ok? r))
+      (test-assert "stdout truncated with notice"
+                   (string-contains (eval-outcome-stdout (ok-value r)) "[output truncated]"))
+      (test-assert "stdout length bounded"
+                   (< (string-length (eval-outcome-stdout (ok-value r))) 400)))
+
+    ;; 5. Stack frames strip internal guixmacs/image.scm & boot-9.scm frames
+    (let ((r (image-eval-region img "(define (u-boom x) (+ x \"bad\"))\n(u-boom 1)\n"
+                                #:module (make-fresh-user-module)
+                                #:filename "user-only.scm")))
+      (test-assert "u-boom is err" (err? r))
+      (let ((frames (eval-error-frames (err-error r))))
+        (test-assert "no leaked guixmacs/image.scm frames"
+                     (not (any (lambda (fr)
+                                 (and (string? (stack-frame-filename fr))
+                                      (string-suffix? "guixmacs/image.scm" (stack-frame-filename fr))))
+                               frames)))))
+
+    ;; 6. abort-to-prompt across image-eval-region restores current-module
+    (let* ((tag (make-prompt-tag 'gm-test-outer))
+           (m-target (make-fresh-user-module))
+           (orig (current-module)))
+      (module-define! m-target 'tag tag)
+      (call-with-prompt tag
+        (lambda ()
+          (image-eval-region img "(use-modules (ice-9 control)) (abort-to-prompt tag 'out)"
+                             #:module m-target))
+        (lambda (_k _v) #f))
+      (test-assert "current-module restored on prompt abort" (eq? (current-module) orig)))
+
+    ;; 7. Fresh named module imports (guile), bignum line raises assertion, 0-value (values) ok
+    (let ((rf (image-eval-string img "(+ 1 2)" #:module '(gm-adv-fresh-ok-test)))
+          (rz (image-eval-string img "(values)" #:module (make-fresh-user-module))))
+      (test-assert "fresh named module evals (+ 1 2) ok" (ok? rf))
+      (test-equal "fresh named module value" '(3) (eval-outcome-values (ok-value rf)))
+      (test-assert "0-value (values) ok" (ok? rz))
+      (test-equal "0-value list empty" '() (eval-outcome-values (ok-value rz))))
+    (test-assert "bignum line raises assertion"
+                 (raises-assertion? (lambda () (image-eval-region img "1" #:line (expt 10 20)))))
+
+    ;; 8. debugger-hook output does NOT contaminate eval-error-stdout
+    (let* ((hook-sink (open-output-string))
+           (img-hk (make-live-image
+                    #:debugger-hook (lambda (_i _e _f) (display "FROM-HOOK"))))
+           (res (parameterize ((current-output-port hook-sink))
+                  (image-eval-region img-hk "(display \"FROM-EVAL\") (+ 1 \"bad\")"
+                                     #:module (make-fresh-user-module)))))
+      (test-assert "hook error ok" (err? res))
+      (test-equal "eval-error-stdout excludes hook output" "FROM-EVAL"
+                  (eval-error-stdout (err-error res)))
+      (test-equal "hook output reached outer port" "FROM-HOOK" (get-output-string hook-sink))
+      (close-port hook-sink))
+
+    ;; 9. image-reload-module! traversal refusal, mismatch refusal & genuine removed-exports
+    (let* ((tmp-dir (make-temp-dir "gm-img-adv-rel"))
+           (sub (string-append tmp-dir "/sub"))
+           (escape-f (string-append tmp-dir "/escape.scm"))
+           (mismatch-f (string-append sub "/gm-adv-mis.scm"))
+           (drop-f (string-append sub "/gm-adv-drop.scm"))
+           (old-lp %load-path))
+      (mkdir sub #o700)
+      (with-exception-handler
+        (lambda (ex)
+          (set! %load-path old-lp)
+          (rm-rf-temp! tmp-dir)
+          (raise-exception ex))
+        (lambda ()
+          (set! %load-path (cons sub old-lp))
+          (write-text-file escape-f "(define pwned 1)\n")
+          (write-text-file mismatch-f "(define no-defmod 42)\n")
+          (write-text-file drop-f
+                           "(define-module (gm-adv-drop) #:export (keep drop))\n(define keep 1)\n(define drop 2)\n")
+          ;; Traversal refused with GM_EINVAL
+          (let ((r-trav (image-reload-module! img (list (string->symbol "..") 'escape))))
+            (test-assert "traversal reload refused" (err? r-trav))
+            (test-equal "traversal errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-trav))))
+          ;; Mismatched file refused with GM_EINVAL
+          (let ((r-mis (image-reload-module! img '(gm-adv-mis))))
+            (test-assert "mismatched module file refused" (err? r-mis))
+            (test-equal "mismatch errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-mis))))
+          ;; Genuine export removal
+          (test-assert "drop v1 reload ok" (ok? (image-reload-module! img '(gm-adv-drop))))
+          (write-text-file drop-f
+                           "(define-module (gm-adv-drop) #:export (keep))\n(define keep 99)\n")
+          (let ((r-v2 (image-reload-module! img '(gm-adv-drop))))
+            (test-assert "drop v2 reload ok" (ok? r-v2))
+            (test-equal "removed-exports reports drop" '(drop)
+                        (reload-report-removed-exports (ok-value r-v2)))
+            (test-equal "current-exports only keep" '(keep)
+                        (reload-report-current-exports (ok-value r-v2)))
+            (let ((iface (module-public-interface (resolve-module '(gm-adv-drop)))))
+              (test-assert "drop actually removed from public interface"
+                           (not (module-local-variable iface 'drop))))))
+        #:unwind? #t)
+      (set! %load-path old-lp)
+      (rm-rf-temp! tmp-dir))))
 
 ;;; ============================================================================
 ;;; Exit with explicit status
