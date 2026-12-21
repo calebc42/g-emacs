@@ -55,8 +55,9 @@ LAUNCHER_SRC := c/launcher/main.c
 LAUNCHER_OBJ := $(OBJ_DIR)/launcher/main.o
 LAUNCHER_BIN := $(BUILD_DIR)/guixmacs
 
-SCM_SRCS     := $(sort $(shell find $(SCM_DIR)/guixmacs -name '*.scm' 2>/dev/null))
+SCM_SRCS     := $(sort $(shell find $(SCM_DIR)/guixmacs -not -path '*/.*' -name '*.scm' 2>/dev/null))
 SCM_GOS      := $(patsubst $(SCM_DIR)/%.scm,$(CCACHE_DIR)/%.go,$(SCM_SRCS))
+SCM_DEPS_MK  := $(BUILD_DIR)/scm-deps.mk
 CORE_GO      := $(BUILD_DIR)/core.go
 
 TS_SMOKE_BIN := $(BUILD_DIR)/test-treesitter-smoke
@@ -100,38 +101,56 @@ check-toolchain:
 
 # C11 Kernel Shared Library
 $(OBJ_DIR)/kernel/%.o: c/kernel/%.c | $(OBJ_DIR)/kernel
+	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) $(CFLAGS) -c $< -o $@
 
 $(KERNEL_LIB): $(KERNEL_OBJS) | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
 	$(CC) -shared -Wl,-soname,libguixmacs-kernel.so $(LDFLAGS) \
 	      -o $@ $(KERNEL_OBJS) $(GUILE_LIBS) -lpthread
 
 # C11 ELF Launcher (triggers Guix make-dynamic-linker-cache)
 $(LAUNCHER_OBJ): $(LAUNCHER_SRC) | $(OBJ_DIR)/launcher
+	@mkdir -p $(dir $@)
 	$(CC) $(LAUNCHER_CFLAGS) $(CFLAGS) -c $< -o $@
 
 $(LAUNCHER_BIN): $(LAUNCHER_OBJ) $(KERNEL_LIB) | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) -o $@ $(LAUNCHER_OBJ) \
 	      -L$(BUILD_DIR) -Wl,-rpath,$(LIBDIR) \
 	      -lguixmacs-kernel $(GUILE_LIBS) \
 	      -Wl,--no-as-needed $(TS_LIBS) -Wl,--as-needed -lpthread
 
-# Per-module Scheme .go compilation (for REPL/dev)
-$(CCACHE_DIR)/guixmacs/utf8.go: $(CCACHE_DIR)/guixmacs/result.go $(CCACHE_DIR)/guixmacs/kernel/raw.go
-$(CCACHE_DIR)/guixmacs/kernel/reactor.go: $(CCACHE_DIR)/guixmacs/result.go $(CCACHE_DIR)/guixmacs/kernel/raw.go
-$(CCACHE_DIR)/guixmacs/kernel/pool.go $(CCACHE_DIR)/guixmacs/kernel/pty.go: $(CCACHE_DIR)/guixmacs/utf8.go $(CCACHE_DIR)/guixmacs/kernel/reactor.go
+# Auto-generated topological per-module .go DAG (parallel make -j safe)
+$(SCM_DEPS_MK): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/gen-scm-deps.scm
+	@mkdir -p $(dir $@)
+	GUILE_AUTO_COMPILE=0 \
+	$(GUILE) --no-auto-compile tools/gen-scm-deps.scm $(SCM_DIR)/manifest.scm $(SCM_DIR) $(CCACHE_DIR) $@
 
+NO_SCM_DEPS_GOALS := clean print-config
+EFFECTIVE_GOALS   := $(if $(MAKECMDGOALS),$(filter-out $(NO_SCM_DEPS_GOALS),$(MAKECMDGOALS)),all)
+ifneq ($(EFFECTIVE_GOALS),)
+ifneq ($(GUILE_PKG),MISSING)
+-include $(SCM_DEPS_MK)
+endif
+endif
+
+# Per-module Scheme .go compilation (atomic temp-file + rename)
 $(CCACHE_DIR)/%.go: $(SCM_DIR)/%.scm $(KERNEL_LIB)
 	@mkdir -p $(dir $@)
+	tmp="$@.tmp.$$$$"; \
+	trap 'rm -f "$$tmp"' EXIT INT TERM; \
 	GUILE_AUTO_COMPILE=0 \
 	GUILE_LOAD_PATH="$(CURDIR)/$(SCM_DIR)$${GUILE_LOAD_PATH:+:$$GUILE_LOAD_PATH}" \
 	GUILE_LOAD_COMPILED_PATH="$(CURDIR)/$(CCACHE_DIR)$${GUILE_LOAD_COMPILED_PATH:+:$$GUILE_LOAD_COMPILED_PATH}" \
 	GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}" \
 	LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
-	$(GUILD) compile $(GUILD_FLAGS) -o $@ $<
+	$(GUILD) compile $(GUILD_FLAGS) -o "$$tmp" $< && \
+	mv -f "$$tmp" $@
 
 # Consolidated single-file core.go ELF bytecode archive
 $(CORE_GO): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/bundle-go.scm $(KERNEL_LIB) | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
 	GUILE_AUTO_COMPILE=0 \
 	GUILE_LOAD_PATH="$(CURDIR)/$(SCM_DIR)$${GUILE_LOAD_PATH:+:$$GUILE_LOAD_PATH}" \
 	GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}" \

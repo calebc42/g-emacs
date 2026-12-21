@@ -2975,27 +2975,17 @@ Compared against current HEAD (commit 5fe0907 plus uncommitted Fix #8 changes):
   ──────
   2. Key Design Decisions (For Your Review)
   1. Process-Wide Blocking + Pure-C11 Default-Signal Watchdog (Solving the Batch Ctrl-C / SIGTERM Dilemma)
-      • Problem: Simply blocking SIGINT/SIGTERM/SIGHUP unconditionally in --eval and --run-script fixes signalfd, but makes any --eval or --run-script without a signal-watcher completely ignore Ctrl-C,
-      SIGTERM (including timeout(1) / CI cancellation), and SIGHUP forever. Conversely, leaving them unblocked breaks make-signal-watcher under multi-threaded GC / #:parallelism 4.
-      • Design:
-          • Narrow is_batch_cli_mode in c/launcher/main.c:160-195 to is_oneshot_cli_mode(argc, argv) matching only the 6 fast-exit diagnostic/help invocations (argc == 2 with --version, --info, --help, -h, --
-	  boot-probe, --boot-probe=verbose). These never run user code or Fibers and pay zero thread/FD overhead (protecting the <20 ms --boot-probe cold-boot gate).
-	  • For all runtime modes (default no-args, --eval, --run-script, --repl):
-              1. block_process_signals blocks all 7 signalfd-managed signals (SIGWINCH, SIGCHLD, SIGUSR1, SIGUSR2, SIGINT, SIGTERM, SIGHUP) via pthread_sigmask(SIG_BLOCK, ...) before scm_boot_guile(), so
-              every GC thread (BDW-GC markers, Whippet parallel workers), finalizer thread, Fibers worker thread, and pool worker thread inherits all 7 blocked.
-              2. gm_signal_watchdog_start() spawns one detached pure-C11 daemon thread (zero libguile/SCM usage, INV-C1/INV-C4 compliant, masking all async signals except synchronous faults during
-              pthread_create just like c/kernel/pool.c:739-762) polling (g_default_sfd, g_wake_evfd) (SFD_NONBLOCK | SFD_CLOEXEC, EFD_NONBLOCK | EFD_CLOEXEC), with g_default_sfd initially watching {SIGINT,
-              SIGTERM, SIGHUP}.
-	  • Refcounted atomic handoff:
-              • c/kernel/fds.c tracks per-signal watcher refcounts g_default_refcount[3] (for SIGINT, SIGTERM, SIGHUP) and active (fd, watched_default_bits) entries under a single leaf mutex g_sig_lock.
-              • When gm_signalfd_create creates a watcher for any of {SIGINT, SIGTERM, SIGHUP}, it increments g_default_refcount and updates g_default_sfd's kernel mask in-place via signalfd(g_default_sfd,
-              &new_mask, 0) while holding g_sig_lock, before returning sfd. Because the watchdog also holds g_sig_lock around its non-blocking read(g_default_sfd, ...), the watchdog can never steal a signal
-              from a newly created signal-watcher.
-              • When a <signal-watcher> closes (explicit close-signal-watcher!, call-with-signal-watcher unwind, or GC guardian sweep), its <managed-fd> #:before-close hook calls gm-signalfd-release-fd!
-              before close-fd!. When a signal's refcount returns to 0, g_default_sfd re-adds that signal and writes 1 to g_wake_evfd so poll() immediately re-evaluates readiness.
-              • Why close-signal-watcher! must NEVER call pthread_sigmask(SIG_UNBLOCK): Unblocking SIGINT on a persistent Fibers worker thread would permanently poison that thread's signal mask and break
-              every subsequent make-signal-watcher in the process. Keeping all 7 signals blocked on worker threads and delegating unwatched default delivery to the watchdog avoids thread-mask poisoning
-              completely.
+     - Problem: Simply blocking SIGINT/SIGTERM/SIGHUP unconditionally in --eval and --run-script fixes signalfd, but makes any --eval or --run-script without a signal-watcher completely ignore Ctrl-C, SIGTERM (including timeout(1) / CI cancellation), and SIGHUP forever. Conversely, leaving them unblocked breaks make-signal-watcher under multi-threaded GC / #:parallelism 4.
+     - Design:
+       - Narrow is_batch_cli_mode in c/launcher/main.c:160-195 to is_oneshot_cli_mode(argc, argv) matching only the 6 fast-exit diagnostic/help invocations (argc == 2 with --version, --info, --help, -h, --boot-probe, --boot-probe=verbose). These never run user code or Fibers and pay zero thread/FD overhead (protecting the <20 ms --boot-probe cold-boot gate).
+       - For all runtime modes (default no-args, --eval, --run-script, --repl):
+         1. block_process_signals blocks all 7 signalfd-managed signals (SIGWINCH, SIGCHLD, SIGUSR1, SIGUSR2, SIGINT, SIGTERM, SIGHUP) via pthread_sigmask(SIG_BLOCK, ...) before scm_boot_guile(), so every GC thread (BDW-GC markers, Whippet parallel workers), finalizer thread, Fibers worker thread, and pool worker thread inherits all 7 blocked.
+         2. gm_signal_watchdog_start() spawns one detached pure-C11 daemon thread (zero libguile/SCM usage, INV-C1/INV-C4 compliant, masking all async signals except synchronous faults during pthread_create just like c/kernel/pool.c:739-762) polling (g_default_sfd, g_wake_evfd) (SFD_NONBLOCK | SFD_CLOEXEC, EFD_NONBLOCK | EFD_CLOEXEC), with g_default_sfd initially watching {SIGINT,SIGTERM, SIGHUP}.
+	 - Refcounted atomic handoff:
+         - c/kernel/fds.c tracks per-signal watcher refcounts g_default_refcount[3] (for SIGINT, SIGTERM, SIGHUP) and active (fd, watched_default_bits) entries under a single leaf mutex g_sig_lock.
+         - When gm_signalfd_create creates a watcher for any of {SIGINT, SIGTERM, SIGHUP}, it increments g_default_refcount and updates g_default_sfd's kernel mask in-place via signalfd(g_default_sfd, &new_mask, 0) while holding g_sig_lock, before returning sfd. Because the watchdog also holds g_sig_lock around its non-blocking read(g_default_sfd, ...), the watchdog can never steal a signal from a newly created signal-watcher.
+         - When a <signal-watcher> closes (explicit close-signal-watcher!, call-with-signal-watcher unwind, or GC guardian sweep), its <managed-fd> #:before-close hook calls gm-signalfd-release-fd! before close-fd!. When a signal's refcount returns to 0, g_default_sfd re-adds that signal and writes 1 to g_wake_evfd so poll() immediately re-evaluates readiness.
+         - Why close-signal-watcher! must NEVER call pthread_sigmask(SIG_UNBLOCK): Unblocking SIGINT on a persistent Fibers worker thread would permanently poison that thread's signal mask and break every subsequent make-signal-watcher in the process. Keeping all 7 signals blocked on worker threads and delegating unwatched default delivery to the watchdog avoids thread-mask poisoning completely.
 	  • Default action, nohup (SIG_IGN), and Guile sigaction compatibility:
               • When the watchdog reads an unwatched signo from g_default_sfd (g_default_refcount == 0), it releases g_sig_lock, inspects sigaction(signo, NULL, &cur):
 		  • If SIG_IGN (e.g., nohup or non-interactive shell ignoring SIGHUP): does nothing (respects SIG_IGN).
@@ -3139,6 +3129,116 @@ Compared against current HEAD (commit 5fe0907 plus uncommitted Fix #8 changes):
   failures), and incremental builds fail to recompile dependents when a macro in result.scm or contracts.scm changes.
   • Fix: Either declare the topological module dependencies from scm/manifest.scm in Makefile, or compile SCM_GOS via a single ordered loop / temp-file-plus-rename wrapper.
 
+***** 1. Audit of Current State vs. Finding #10
+  Inspecting Makefile:58-140, scm/manifest.scm, and all #:use-module imports under scm/guixmacs/:
+
+  • Incomplete manual .go dependencies (Makefile:120-122): Commit 5fe0907 added 3 partial dependency lines (utf8.go, reactor.go, pool.go/pty.go), but 4 in-tree edges are still missing:
+      • result.go -> kernel/raw.go
+      • env.go -> kernel/raw.go
+      • contracts.go -> result.go
+      • boot.go -> kernel/raw.go, env.go
+      • Under make -j$(nproc) / guix build, raw.go, result.go, env.go, contracts.go, and boot.go still compile simultaneously while sharing GUILE_LOAD_COMPILED_PATH=$(CURDIR)/build/ccache, and changing a
+      macro in result.scm fails to incrementally recompile contracts.go.
+  • Non-atomic .go writes (Makefile:124-131): guild compile ... -o $@ $< writes directly to the final .go path instead of compiling to a temp file and atomically renaming (mv -f), risking half-
+  written/truncated .go artifacts on interruption or sibling access.
+  • Dotfile / Emacs lockfile hazard in SCM_SRCS (Makefile:58): find $(SCM_DIR)/guixmacs -name '*.scm' does not skip dotfiles (-not -path '*/.*'), so an Emacs lock symlink such as scm/guixmacs/.#result.scm
+  breaks make and make install (even though tools/bundle-go.scm:48-60 already filters dotfiles under INV-B4).
+  • Maintainability drift: Manually maintaining .go dependency lines in Makefile already drifted once and will drift again as Milestone 1–3 add dozens of modules.
+  ──────
+  2. Design Decisions (For Your Review)
+
+  1. Auto-Generated Exact Module DAG (tools/gen-scm-deps.scm -> build/scm-deps.mk)
+      • Mirror the C side's -MMD -MP (-include $(wildcard $(OBJ_DIR)/*/*.d)) discipline with a tiny pure-Guile dependency generator tools/gen-scm-deps.scm driven by scm/manifest.scm:
+          • Reads scm/manifest.scm and validates completeness against non-dotfile .scm files under scm/guixmacs/ (matching tools/bundle-go.scm:40-82).
+	  • Uses Scheme read (zero regex fragility) to parse each module's (define-module ...) form and extract all in-tree #:use-module, #:use-syntax, and #:autoload dependencies.
+	  • Verifies that every in-tree #:use-module/#:use-syntax dependency appears earlier in scm/manifest.scm (catching manifest ordering errors and cycles at build time).
+	  • Atomically writes <output>.tmp + rename-file -> build/scm-deps.mk with exact per-target .go prerequisites (preserving full DAG parallelism across independent branches while guaranteeing transitive
+	  recompilation when any upstream module or macro such as result-match or define-contract changes).
+      • Safe make clean / make clean all / outside-guix shell gating:
+	  • Guard -include $(SCM_DEPS_MK) with:
+              • ifneq ($(GUILE_PKG),MISSING) (so running make outside guix shell still reaches check-toolchain's friendly error message), and
+              • skipping only when all MAKECMDGOALS are in clean print-config (so make clean and make print-config work outside guix shell without creating build/, while make, make all, make -j$(nproc), make
+              clean all, and make install always generate and include build/scm-deps.mk).
+	  • Ensure @mkdir -p $(dir $@) runs in the $(SCM_DEPS_MK) and $(CORE_GO) recipes so make clean all is immune to GNU Make's directory stat cache after clean deletes build/.
+
+  2. Atomic Temp-File + Rename Wrapper for Per-Module .go Compilation
+      • In $(CCACHE_DIR)/%.go: $(SCM_DIR)/%.scm $(KERNEL_LIB), compile to a PID-scoped temp file (tmp="$@.tmp.$$$$") with a trap 'rm -f "$$tmp"' EXIT INT TERM cleanup handler and atomically mv -f "$$tmp" $@
+      on success. (Verified live: guild compile -o <file>.go.tmp works cleanly on Guile 3.0.11 and 4.0 Whippet.)
+      • Keep bundle-go.scm as the zero-compiler-warnings gate (current-warning-port), since guild compile has no -Werror flag and Guile 4.0 Whippet prints deprecation notices to stderr.
+  3. Dotfile-Safe SCM_SRCS Discovery
+      • Update SCM_SRCS in Makefile:58 to find $(SCM_DIR)/guixmacs -not -path '*/.*' -name '*.scm' so Emacs lockfiles (.#*.scm) and hidden paths never enter SCM_SRCS, SCM_GOS, or make install.
+
+  ──────
+  3. Proposed File-by-File Changes
+
+  1. [NEW] tools/gen-scm-deps.scm (~115 SLOC pure Guile, zero external deps):
+      • CLI: guile --no-auto-compile tools/gen-scm-deps.scm <manifest.scm> <scm-dir> <ccache-dir> <output.mk>.
+      • Validates manifest entries & completeness (ignoring dotfiles), parses (define-module ...) via read (UTF-8), validates topological ordering against manifest.scm, and atomically writes build/scm-deps.mk
+      (<ccache>/<target>.go: <ccache>/<dep1>.go ...).
+  2. **Makefile**:
+      • Update SCM_SRCS (-not -path '*/.*'), add SCM_DEPS_MK := $(BUILD_DIR)/scm-deps.mk.
+      • Replace the incomplete hardcoded lines 120–122 with the $(SCM_DEPS_MK) rule + gated -include $(SCM_DEPS_MK).
+      • Wrap $(CCACHE_DIR)/%.go recipe in atomic temp-file + trap cleanup + mv -f.
+      • Add @mkdir -p $(dir $@) to $(CORE_GO) and $(SCM_DEPS_MK) recipes for make clean all safety.
+  3. **SPEC.md**:
+      • Update §7 to mark Finding #10 resolved (leaving High #11 open).
+
+  ──────
+  4. Verification Plan (Both Cell 1 Guile 3.0.11 & Cell 2 Guile 4.0 Whippet)
+
+  1. DAG Accuracy: Build with make clean && make -j$(nproc) all CC=gcc on both cells and verify build/scm-deps.mk contains all 8 exact dependency rules (result, utf8, env, contracts, reactor, pool, pty, boot)
+  with zero missing edges.
+  2. Parallel Race Stress (make -j$(nproc)): Run 5 consecutive make clean && make -j$(nproc) all CC=gcc cycles on both Cell 1 and Cell 2 — 0 ELF load errors, 0 C/Guile warnings, 0 leftover *.tmp* files in
+  build/.
+  3. Incremental Macro-Change Recompilation:
+      • touch scm/guixmacs/result.scm + make -j$(nproc) all CC=gcc: verify result.go, utf8.go, contracts.go, reactor.go, pool.go, pty.go, and core.go recompile, while unrelated raw.go, env.go, and boot.go are
+      not recompiled.
+      • touch scm/guixmacs/env.scm + make -j$(nproc) all CC=gcc: verify only env.go, boot.go, and core.go recompile.
+      • Immediate second make -j$(nproc) all CC=gcc: verify 0 .go recompilations (clean no-op).
+  4. Target Hygiene (clean, clean all, outside guix shell, lockfiles, install):
+      • Outside guix shell: make print-config and make clean succeed without guile and without creating build/.
+      • Inside both cells: make clean all CC=gcc (the SPEC.md §7 command) succeeds cleanly.
+      • Temporary dangling Emacs lockfile scm/guixmacs/.#result.scm does not break make -j$(nproc) all CC=gcc (removed afterward).
+      • Staged make -j$(nproc) install DESTDIR=/tmp/gm-install-test PREFIX=/usr installs all 9 .scm, 9 .go, core.go, guixmacs, and libguixmacs-kernel.so cleanly with zero .tmp artifacts (cleaned up afterward).
+      • ./build/guixmacs --boot-probe=verbose exits 0 on both cells.
+
+  ──────
+  5. Pitfalls / Re-plan Triggers
+
+  • make clean all with GNU Make include re-exec: Verify empirically that make clean all CC=gcc recreates build/ cleanly after clean runs without missing-directory errors on $(CORE_GO) or $(KERNEL_LIB).
+  • Guile 4.0 Whippet tools/gen-scm-deps.scm compatibility: Verify tools/gen-scm-deps.scm produces byte-identical build/scm-deps.mk with zero errors on both Guile 3.0.11 and Guile 4.0 Whippet.
+
+***** Changes Made
+
+  • **tools/gen-scm-deps.scm** (new):
+      • Pure-Guile dependency generator driven by scm/manifest.scm.
+      • Validates manifest completeness against non-dotfile .scm files under scm/guixmacs/, parses each file's (define-module ...) form via UTF-8 read for #:use-module, #:use-syntax, and #:autoload, verifies
+      topological ordering against scm/manifest.scm, and atomically writes build/scm-deps.mk via <out>.tmp.<pid> + rename-file.
+  • **Makefile:58-157**:
+      • Excluded dotfiles/dotdirs (-not -path '*/.*') in SCM_SRCS so Emacs lockfiles (.#*.scm) are never compiled or installed.
+      • Replaced the incomplete manual .go dependency lines with the $(SCM_DEPS_MK) rule and -include $(SCM_DEPS_MK) (gated off when GUILE_PKG=MISSING or when all MAKECMDGOALS are in clean print-config).
+      • Wrapped $(CCACHE_DIR)/%.go compilation in a PID-scoped temp file ($@.tmp.$$$$) with trap 'rm -f "$$tmp"' EXIT INT TERM cleanup and atomic mv -f "$$tmp" $@.
+      • Added @mkdir -p $(dir $@) to object, binary, scm-deps.mk, and core.go recipes so warm-tree make clean all is immune to stale directory caches.
+  • **SPEC.md:71**: Marked Finding #10 resolved in §7.
+
+  Verification Results
+
+  Ran ~/.gemini/antigravity-cli/brain/4b7bc1bb-f6ce-4c13-b834-497139fd0b01/scratch/verify_fix10.sh on both Cell 1 (guixmacs, Guile 3.0.11) and Cell 2 (guixmacs-whippet, Guile 4.0 Whippet) (nproc=24):
+
+  • Generated DAG parity: All 8 dependent modules (result, utf8, env, contracts, kernel/reactor, kernel/pool, kernel/pty, boot) emitted exact prerequisite lists; cmp -s confirmed byte-identical build/scm-
+  deps.mk across Cell 1 and Cell 2.
+  • Parallel build stress: 5 consecutive make clean && make -j24 all CC=gcc cycles passed on both cells with 0 errors, 0 C/Guile warnings, and 0 leftover *.tmp* files.
+  • Incremental macro-change rebuilds:
+      • touch scm/guixmacs/result.scm rebuilt result.go, utf8.go, contracts.go, reactor.go, pool.go, pty.go, and core.go while leaving raw.go, env.go, and boot.go untouched.
+      • touch scm/guixmacs/env.scm rebuilt only env.go, boot.go, and core.go.
+      • Immediate follow-up make -j24 all CC=gcc performed 0 guild compile invocations.
+  • Target & packaging hygiene:
+      • PKG_CONFIG=false GUILE=false make clean && make print-config exited 0 without creating build/.
+      • Both cold-tree and warm-tree make clean all CC=gcc passed on both cells.
+      • Dangling Emacs lockfile scm/guixmacs/.#result.scm was ignored cleanly.
+      • Staged make -j24 install DESTDIR=... PREFIX=/usr installed all 9 .scm, 9 .go, core.go, guixmacs, and libguixmacs-kernel.so with 0 .tmp files.
+      • ./build/guixmacs --boot-probe=verbose exited 0 on both cells (Guile 3.0, bdw-gc, abi 1 and	Guile	4.0, whippet, abi 1).
+      
 **** 11. Guix Channel Packaging Breaks on guix pull (%source-dir Climbs Out of Channel Root)
 
   • Where: .guix-channel:1-3, guix/guixmacs/packages/guixmacs.scm:19-50

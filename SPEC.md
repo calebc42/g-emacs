@@ -68,6 +68,6 @@ This document records the **normative Milestone 0 invariants** empirically estab
   - `guix shell -L guix -D guixmacs -- make clean all CC=gcc`
   - `guix shell -L guix -D guixmacs-whippet -- make clean all CC=gcc`
 - **Tracked remediation passes before Component 5** (documented in `liturature.org`):
-  - High-severity (individual passes): Findings #10 (`Makefile` parallel `.go` deps), #11 (Guix channel `guix pull` packaging & baked paths). *(Findings #7, #8, and #9 resolved.)*
+  - High-severity (individual passes): Finding #11 (Guix channel `guix pull` packaging & baked paths). *(Findings #7, #8, #9, and #10 resolved.)*
   - Medium-severity pass: Findings #13 (`contracts.scm` hardening), #14 (`pool.c` I/O edge cases). *(Findings #12 and #15 items 1–2 resolved.)*
   - Low-severity pass: Whippet cold-boot profiling, `README.md` GC wording, exported `GM_E*` errno constants and minor edge cases.
