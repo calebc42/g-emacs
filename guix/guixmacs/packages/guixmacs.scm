@@ -16,38 +16,82 @@
             guixmacs
             guixmacs-whippet))
 
-(define %source-dir
-  (let ((this-file (or (current-filename)
-                       (string-append (getcwd)
-                                      "/guix/guixmacs/packages/guixmacs.scm"))))
-    (dirname (dirname (dirname (dirname this-file))))))
+(define (safe-canonicalize path)
+  (and (string? path)
+       (file-exists? path)
+       (false-if-exception (canonicalize-path path))))
 
-(define (guixmacs-source-file? file _stat)
-  (let* ((prefix (string-append %source-dir "/"))
-         (rel (if (string-prefix? prefix file)
-                  (substring file (string-length prefix))
-                  file))
-         (base (basename file)))
-    (not (or (string=? rel ".git")
-             (string-prefix? ".git/" rel)
-             (string=? rel "build")
-             (string-prefix? "build/" rel)
-             (string=? base "result")
-             (string-prefix? "result-" base)
-             (string=? base ".guix-profile")
-             (string-prefix? ".guix-profile-" base)
-             (any (lambda (ext) (string-suffix? ext base))
-                  '(".o" ".d" ".so" ".a" ".go"))))))
+(define (guixmacs-source-root? dir)
+  (and (string? dir)
+       (not (string=? dir "/"))
+       (not (string=? dir "/gnu/store"))
+       (file-exists? (string-append dir "/Makefile"))
+       (file-exists? (string-append dir "/c/launcher/main.c"))
+       (file-exists? (string-append dir "/scm/manifest.scm"))))
+
+(define %guixmacs-module-file
+  (or (current-filename)
+      "guixmacs/packages/guixmacs.scm"))
+
+(define (resolve-guixmacs-source-dir)
+  (let* ((env-dir (safe-canonicalize (getenv "GUIXMACS_SOURCE_DIR")))
+         (mod-file (or (safe-canonicalize %guixmacs-module-file)
+                       (safe-canonicalize
+                        (search-path %load-path "guixmacs/packages/guixmacs.scm"))))
+         (chan-root (and mod-file (dirname (dirname (dirname mod-file)))))
+         (parent-root (and chan-root
+                           (string=? (basename chan-root) "guix")
+                           (dirname chan-root)))
+         (cwd (safe-canonicalize (getcwd))))
+    (cond
+     ((guixmacs-source-root? env-dir) env-dir)
+     ((guixmacs-source-root? chan-root) chan-root)
+     ((guixmacs-source-root? parent-root) parent-root)
+     ((guixmacs-source-root? cwd) cwd)
+     (else #f))))
+
+(define (make-guixmacs-source-predicate root-dir)
+  (let ((prefix (string-append root-dir "/")))
+    (lambda (file _stat)
+      (let* ((rel (if (string-prefix? prefix file)
+                      (substring file (string-length prefix))
+                      file))
+             (base (basename file)))
+        (not (or (string=? rel ".git")
+                 (string-prefix? ".git/" rel)
+                 (string=? rel "build")
+                 (string-prefix? "build/" rel)
+                 (string=? rel "docs")
+                 (string-prefix? "docs/" rel)
+                 (string=? rel "liturature.org")
+                 (string=? base "result")
+                 (string-prefix? "result-" base)
+                 (string=? base ".guix-profile")
+                 (string-prefix? ".guix-profile-" base)
+                 (string-suffix? "~" base)
+                 (and (>= (string-length base) 2)
+                      (string-prefix? "#" base)
+                      (string-suffix? "#" base))
+                 (string-prefix? ".#" base)
+                 (any (lambda (ext) (string-suffix? ext base))
+                      '(".o" ".d" ".so" ".a" ".go" ".swp" ".swo"))))))))
+
+(define (guixmacs-package-source name)
+  (let ((root (resolve-guixmacs-source-dir)))
+    (if root
+        (local-file (assume-valid-file-name root)
+                    (string-append name "-checkout")
+                    #:recursive? #t
+                    #:select? (make-guixmacs-source-predicate root))
+        (computed-file
+         (string-append name "-missing-source")
+         #~(error "guixmacs source tree not found; build from a full git checkout, guix pull channel, or set GUIXMACS_SOURCE_DIR")))))
 
 (define* (make-guixmacs-package #:key name guile-pkg fibers-pkg eff-ver whippet?)
   (package
     (name name)
     (version "0.1.0-m0")
-    (source
-     (local-file %source-dir
-                 (string-append name "-checkout")
-                 #:recursive? #t
-                 #:select? guixmacs-source-file?))
+    (source (guixmacs-package-source name))
     (build-system gnu-build-system)
     (native-inputs
      (list pkg-config guile-pkg))

@@ -16,7 +16,7 @@ This document records the **normative Milestone 0 invariants** empirically estab
 - **`INV-B3` — Dual-Guile Matrix Parity**: All C11 and Scheme sources MUST compile with zero warnings (`-std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow` and `guild` strict warnings `-Warity-mismatch -Wunbound-variable -Wunused-variable -Wshadowed-toplevel`) and pass all gates identically on:
   - **Cell 1**: Stock Guile 3.0.11 (BDW-GC) + `guile-fibers-3.0.11`.
   - **Cell 2**: `guile-whippet` (Guile 4.0 parallel moving MMC) + `guile-fibers-whippet`.
-- **`INV-B4` — Fast-Start ELF Launcher & Source-Preserving `core.go`**: `bin/guixmacs` MUST remain a native C11 ELF executable (no outer shell wrapper) so Guix generates `<out>/etc/ld.so.cache` (`$ORIGIN/../etc/ld.so.cache`). The launcher defaults `GUILE_AUTO_COMPILE=0` and, under `GUIXMACS_WHIPPET=1`, defaults `GUILE_GC_OPTIONS` to lowercase `heap-size-policy=growable,heap-size=32m,heap-expansiveness=2.5`. Production boot loads consolidated `core.go` in a single `mmap` (`scm_load_thunk_from_file`), and `tools/bundle-go.scm` MUST preserve authentic per-file `guixmacs/<path>.scm:line:col` source locations (for backtraces and M2 `syntax-source` keys) while ignoring dotfiles/Emacs lockfiles.
+- **`INV-B4` — Fast-Start ELF Launcher & Source-Preserving `core.go`**: `bin/guixmacs` MUST remain a native C11 ELF executable (no outer shell wrapper) so Guix generates `<out>/etc/ld.so.cache` (`$ORIGIN/../etc/ld.so.cache`). The launcher defaults `GUILE_AUTO_COMPILE=0`, prepends baked ABI-matched store paths ahead of user `GUILE_LOAD_PATH` / `GUILE_LOAD_COMPILED_PATH` (unless `GUIXMACS_DEV=1` is set), and, under `GUIXMACS_WHIPPET=1`, defaults `GUILE_GC_OPTIONS` to lowercase `heap-size-policy=growable,heap-size=32m,heap-expansiveness=2.5`. Production boot loads consolidated `core.go` in a single `mmap` (`scm_load_thunk_from_file`), and `tools/bundle-go.scm` MUST preserve authentic per-file `guixmacs/<path>.scm:line:col` source locations (for backtraces and M2 `syntax-source` keys) while ignoring dotfiles/Emacs lockfiles.
 - **`INV-B5` — Zero Eager Cold-Boot Imports**: The `--boot-probe` cold-boot path MUST NOT eagerly import `(fibers ...)` or `(system repl ...)`; kernel and boot modules MUST use `#:autoload` for both.
 
 ---
@@ -68,6 +68,6 @@ This document records the **normative Milestone 0 invariants** empirically estab
   - `guix shell -L guix -D guixmacs -- make clean all CC=gcc`
   - `guix shell -L guix -D guixmacs-whippet -- make clean all CC=gcc`
 - **Tracked remediation passes before Component 5** (documented in `liturature.org`):
-  - High-severity (individual passes): Finding #11 (Guix channel `guix pull` packaging & baked paths). *(Findings #7, #8, #9, and #10 resolved.)*
+  - High-severity (individual passes): All resolved! *(Findings #7, #8, #9, #10, and #11 resolved.)*
   - Medium-severity pass: Findings #13 (`contracts.scm` hardening), #14 (`pool.c` I/O edge cases). *(Findings #12 and #15 items 1–2 resolved.)*
   - Low-severity pass: Whippet cold-boot profiling, `README.md` GC wording, exported `GM_E*` errno constants and minor edge cases.

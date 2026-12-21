@@ -29,8 +29,15 @@
 #define GUIXMACS_BAKED_COMPILED_PATH ""
 #endif
 
+static int
+is_dev_mode (void)
+{
+  const char *dev_mode = getenv ("GUIXMACS_DEV");
+  return (dev_mode && dev_mode[0] != '\0' && strcmp (dev_mode, "0") != 0);
+}
+
 static void
-merge_env_path (const char *var, const char *baked)
+merge_env_path (const char *var, const char *baked, int prepend)
 {
   if (!baked || baked[0] == '\0')
     return;
@@ -40,11 +47,14 @@ merge_env_path (const char *var, const char *baked)
       setenv (var, baked, 1);
       return;
     }
-  size_t len = strlen (existing) + 1 + strlen (baked) + 1;
+  size_t len = strlen (baked) + 1 + strlen (existing) + 1;
   char *combined = (char *) malloc (len);
   if (!combined)
     return;
-  snprintf (combined, len, "%s:%s", existing, baked);
+  if (prepend)
+    snprintf (combined, len, "%s:%s", baked, existing);
+  else
+    snprintf (combined, len, "%s:%s", existing, baked);
   setenv (var, combined, 1);
   free (combined);
 }
@@ -95,8 +105,7 @@ inner_main (void *closure, int argc, char **argv)
                             "scm_init_guixmacs_kernel",
                             gm_ext_init, NULL);
 
-  const char *dev_mode = getenv ("GUIXMACS_DEV");
-  int skip_core_go = (dev_mode && dev_mode[0] != '\0' && strcmp (dev_mode, "0") != 0);
+  int skip_core_go = is_dev_mode ();
   int loaded_boot = 0;
 
   if (!skip_core_go)
@@ -219,8 +228,9 @@ main (int argc, char **argv)
   setenv ("GUILE_GC_OPTIONS",
           "heap-size-policy=growable,heap-size=32m,heap-expansiveness=2.5", 0);
 #endif
-  merge_env_path ("GUILE_LOAD_PATH", GUIXMACS_BAKED_LOAD_PATH);
-  merge_env_path ("GUILE_LOAD_COMPILED_PATH", GUIXMACS_BAKED_COMPILED_PATH);
+  int prepend_baked = !is_dev_mode ();
+  merge_env_path ("GUILE_LOAD_PATH", GUIXMACS_BAKED_LOAD_PATH, prepend_baked);
+  merge_env_path ("GUILE_LOAD_COMPILED_PATH", GUIXMACS_BAKED_COMPILED_PATH, prepend_baked);
 
   scm_boot_guile (argc, argv, inner_main, NULL);
   return 0;

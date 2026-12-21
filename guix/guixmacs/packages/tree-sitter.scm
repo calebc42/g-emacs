@@ -67,11 +67,7 @@ macros, cleanly severed from the Rust @code{tree-sitter-cli}, Node.js, and ICU4C
   "Return a pure-C11 Guix package compiling pre-generated @file{src/parser.c}
 (and optional @file{src/scanner.c} / @file{src/scanner.cc}) directly with GCC,
 with zero Rust or Node.js build dependencies."
-  (let ((pkg-name (string-append "c-tree-sitter-" lang))
-        (cc (cc-for-target))
-        (cxx (if (%current-target-system)
-                 (string-append (%current-target-system) "-g++")
-                 "g++")))
+  (let ((pkg-name (string-append "c-tree-sitter-" lang)))
     (package
       (name pkg-name)
       (version version)
@@ -98,20 +94,20 @@ with zero Rust or Node.js build dependencies."
                   (let ((so-name (string-append "libtree-sitter-" #$lang ".so")))
                     (cond
                      ((file-exists? "src/scanner.cc")
-                      (invoke #$cc "-std=c11" "-O2" "-g" "-fPIC" "-Isrc"
+                      (invoke #$(cc-for-target) "-std=c11" "-O2" "-g" "-fPIC" "-Isrc"
                               "-c" "src/parser.c" "-o" "parser.o")
-                      (invoke #$cxx "-O2" "-g" "-fPIC" "-fno-exceptions" "-Isrc"
+                      (invoke #$(cxx-for-target) "-O2" "-g" "-fPIC" "-fno-exceptions" "-Isrc"
                               "-c" "src/scanner.cc" "-o" "scanner.o")
-                      (invoke #$cxx "-shared"
+                      (invoke #$(cxx-for-target) "-shared"
                               (string-append "-Wl,-soname," so-name)
                               "-o" so-name "parser.o" "scanner.o"))
                      ((file-exists? "src/scanner.c")
-                      (invoke #$cc "-std=c11" "-O2" "-g" "-shared" "-fPIC"
+                      (invoke #$(cc-for-target) "-std=c11" "-O2" "-g" "-shared" "-fPIC"
                               (string-append "-Wl,-soname," so-name)
                               "-Isrc" "src/parser.c" "src/scanner.c"
                               "-o" so-name))
                      (else
-                      (invoke #$cc "-std=c11" "-O2" "-g" "-shared" "-fPIC"
+                      (invoke #$(cc-for-target) "-std=c11" "-O2" "-g" "-shared" "-fPIC"
                               (string-append "-Wl,-soname," so-name)
                               "-Isrc" "src/parser.c"
                               "-o" so-name)))))))
@@ -133,9 +129,18 @@ with zero Rust or Node.js build dependencies."
                                 "queries")
                                (else #f))))
                     (when qdir
-                      (for-each (lambda (f)
-                                  (install-file f queries-out))
-                                (find-files qdir "\\.scm$"))))))))))
+                      (let ((prefix (string-append qdir "/")))
+                        (for-each
+                         (lambda (f)
+                           (let* ((rel (if (string-prefix? prefix f)
+                                           (substring f (string-length prefix))
+                                           (basename f)))
+                                  (rel-dir (dirname rel))
+                                  (dest-dir (if (string=? rel-dir ".")
+                                                queries-out
+                                                (string-append queries-out "/" rel-dir))))
+                             (install-file f dest-dir)))
+                         (find-files qdir "\\.scm$")))))))))))
       (home-page repository-url)
       (synopsis (string-append "Pure-C11 Tree-sitter " description-text " grammar"))
       (description

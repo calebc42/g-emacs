@@ -2281,12 +2281,12 @@ Changes Made
 
 **** 5. GC Use-After-Free & Moving-GC Interior Pointer Hazards in c/kernel/
 
-  • Where:
-      • c/kernel/pool.c:615-629: gm_bytevector_slice takes raw interior pointer src = SCM_BYTEVECTOR_CONTENTS(s_bv) + start, then calls scm_to_utf8_string(s_path) (which can allocate/trigger Whippet moving GC) before memcpy(copy, src, count), with no scm_remember_upto_here_1(s_bv). Under -O2, s_bv is dead after line 615; GC can collect/move s_bv before memcpy.
-      • c/kernel/pool.c:588-758 & c/kernel/pty.c:384-505: Every gm_pool_submit_* and gm_pty_* extracts raw gm_pool_t * / gm_pty_t * at the top, performs Guile conversions/allocations, then dereferences the raw pointer with zero scm_remember_upto_here_1(s_pool) / scm_remember_upto_here_1(s_pty). If the caller dropped its last reference to the foreign object, GC can invoke pool_finalizer / pty_finalizer and free() the C struct mid-call.
-      • c/kernel/pool.c:490-507, c/kernel/pool.c:874-883, c/kernel/pty.c:31-48, c/kernel/pty.c:493-505: gm_pool_destroy_x and gm_pty_close_x read/clear slot 0 non-atomically with no lock/refcount against concurrent gm_pool_poll_x / gm_pool_submit_* / gm_pty_* or the finalizer thread -> concurrent double-free and UAF under #:parallelism > 1.
-  • Fix:
-      • In gm_pool_submit_write_file_x, call scm_to_utf8_string(s_path) before extracting src, and add scm_remember_upto_here_1(s_bv) after memcpy.
+- Where:
+ - c/kernel/pool.c:615-629: gm_bytevector_slice takes raw interior pointer src = SCM_BYTEVECTOR_CONTENTS(s_bv) + start, then calls scm_to_utf8_string(s_path) (which can allocate/trigger Whippet moving GC) before memcpy(copy, src, count), with no scm_remember_upto_here_1(s_bv). Under -O2, s_bv is dead after line 615; GC can collect/move s_bv before memcpy.
+- c/kernel/pool.c:588-758 & c/kernel/pty.c:384-505: Every gm_pool_submit_* and gm_pty_* extracts raw gm_pool_t * / gm_pty_t * at the top, performs Guile conversions/allocations, then dereferences the raw pointer with zero scm_remember_upto_here_1(s_pool) / scm_remember_upto_here_1(s_pty). If the caller dropped its last reference to the foreign object, GC can invoke pool_finalizer / pty_finalizer and free() the C struct mid-call.
+- c/kernel/pool.c:490-507, c/kernel/pool.c:874-883, c/kernel/pty.c:31-48, c/kernel/pty.c:493-505: gm_pool_destroy_x and gm_pty_close_x read/clear slot 0 non-atomically with no lock/refcount against concurrent gm_pool_poll_x / gm_pool_submit_* / gm_pty_* or the finalizer thread -> concurrent double-free and UAF under #:parallelism > 1.
+  - Fix:
+    - In gm_pool_submit_write_file_x, call scm_to_utf8_string(s_path) before extracting src, and add scm_remember_upto_here_1(s_bv) after memcpy.
       • Add scm_remember_upto_here_1(s_pool) / scm_remember_upto_here_1(s_pty) after every last C-pointer use.
       • Use an atomic CAS/exchange (C11 <stdatomic.h>) or mutex+refcount for foreign-object teardown and master_fd close.
 
@@ -3238,50 +3238,175 @@ Compared against current HEAD (commit 5fe0907 plus uncommitted Fix #8 changes):
       • Dangling Emacs lockfile scm/guixmacs/.#result.scm was ignored cleanly.
       • Staged make -j24 install DESTDIR=... PREFIX=/usr installed all 9 .scm, 9 .go, core.go, guixmacs, and libguixmacs-kernel.so with 0 .tmp files.
       • ./build/guixmacs --boot-probe=verbose exited 0 on both cells (Guile 3.0, bdw-gc, abi 1 and	Guile	4.0, whippet, abi 1).
-      
-**** 11. Guix Channel Packaging Breaks on guix pull (%source-dir Climbs Out of Channel Root)
 
-  • Where: .guix-channel:1-3, guix/guixmacs/packages/guixmacs.scm:19-50
-  • Failure: .guix-channel sets (directory "guix"), so guix pull / guix time-machine copies only guix/ into /gnu/store/<hash>-channel/. In guixmacs.scm, %source-dir calls dirname four times on ...
-  /guixmacs/packages/guixmacs.scm, which in a pulled channel resolves to /gnu/store and passes it to (local-file %source-dir #:recursive? #t).
-  • Related Guix issues:
-      • guix/guixmacs/packages/tree-sitter.scm:71-74: (cc-for-target) and (%current-target-system) are evaluated eagerly in a let outside (package ...) (at module load time, when %current-target-system is #f),
-      breaking cross-compilation of c-tree-sitter-*. Also find-files qdir "\\.scm$" + install-file flattens subdirectories under queries/.
-      • guix/guixmacs/packages/guixmacs.scm:25-40: guixmacs-source-file? does not exclude liturature.org, docs/, or editor backup files (*~, #*#), causing unnecessary Guix rebuilds.
-      • c/launcher/main.c:29-46, c/launcher/main.c:181-182: merge_env_path appends baked store paths after user GUILE_LOAD_COMPILED_PATH. A user with Guile 3.0 guile-fibers in their shell profile running
-      guixmacs-whippet (Guile 4.0) will load ABI-incompatible .go files first.
+**** 11. Guix Channel Packaging Breaks on guix pull (%source-dir Climbs Out of Channel Root)
+- Where: .guix-channel:1-3, guix/guixmacs/packages/guixmacs.scm:19-50
+- Failure: .guix-channel sets (directory "guix"), so guix pull / guix time-machine copies only guix/ into /gnu/store/<hash>-channel/. In guixmacs.scm, %source-dir calls dirname four times on .../guixmacs/packages/guixmacs.scm, which in a pulled channel resolves to /gnu/store and passes it to (local-file %source-dir #:recursive? #t).
+- Related Guix issues:
+  - guix/guixmacs/packages/tree-sitter.scm:71-74: (cc-for-target) and (%current-target-system) are evaluated eagerly in a let outside (package ...) (at module load time, when %current-target-system is #f), breaking cross-compilation of c-tree-sitter-*. Also find-files qdir "\\.scm$" + install-file flattens subdirectories under queries/.
+  - guix/guixmacs/packages/guixmacs.scm:25-40: guixmacs-source-file? does not exclude liturature.org, docs/, or editor backup files (*~, #*#), causing unnecessary Guix rebuilds.
+  - c/launcher/main.c:29-46, c/launcher/main.c:181-182: merge_env_path appends baked store paths after user GUILE_LOAD_COMPILED_PATH. A user with Guile 3.0 guile-fibers in their shell profile running guixmacs-whippet (Guile 4.0) will load ABI-incompatible .go files first.
   ──────
+
+***** 1. Audit of Current State vs. Finding #11
+
+  Inspecting .guix-channel, guix.scm, guix/guixmacs/packages/guixmacs.scm, guix/guixmacs/packages/tree-sitter.scm, c/launcher/main.c, and GNU Guix's own guix/channels.scm in /gnu/store:
+
+  1. %source-dir climbs out of channel root (guix/guixmacs/packages/guixmacs.scm:19-50):
+      • .guix-channel sets (directory "guix") (which is required so guix pull only compiles guix/**/*.scm and does not try to compile scm/ or tools/).
+      • %source-dir unconditionally runs 4× lexical dirname on (current-filename) without canonicalizing symlinks or verifying that the result is actually a guixmacs source checkout.
+      • Reproduced live: loading (guixmacs packages guixmacs) from a standalone copy of guix/ at /tmp/gm-chan-only resolved %source-dir to "/tmp" (and in /gnu/store/<hash>-channel/, 4× dirname climbs to
+      "/gnu/store" and hands "/gnu/store" to (local-file %source-dir #:recursive? #t)). Likewise, an uncanonicalized symlink $profile/share/guile/site/3.0 -> <checkout>/guix or relative filename resolves to
+      the wrong directory.
+  2. Eager cross-compilation evaluation & flattened queries/ (guix/guixmacs/packages/tree-sitter.scm:70-75, L128-L138):
+      • cc and cxx are bound in a let outside (package ...) at module load time (when %current-target-system is #f), freezing "gcc"/"g++" and breaking cross-compilation (--target=...). (guix utils) already
+      provides both cc-for-target and cxx-for-target.
+      • find-files qdir "\\.scm$" passed straight to (install-file f queries-out) flattens nested subdirectories under queries/ (e.g., queries/neovim/highlights.scm silently overwrites queries/highlights.scm).
+  3. Unfiltered docs/notes/backup files in guixmacs-source-file? (guix/guixmacs/packages/guixmacs.scm:25-40):
+      • liturature.org, docs/, Emacs backups (*~), autosaves (#*#), lockfiles (.#*), and Vim swaps (*.swp, *.swo) are not excluded, triggering unnecessary Guix store rebuilds.
+  4. Inverted baked path precedence (c/launcher/main.c:32-50, L222-L223):
+      • merge_env_path appends GUIXMACS_BAKED_LOAD_PATH and GUIXMACS_BAKED_COMPILED_PATH after the user's GUILE_LOAD_PATH / GUILE_LOAD_COMPILED_PATH.
+      • Reproduced earlier in this session: running Guile 4.0 guixmacs-whippet in a shell containing Guile 3.0 guile-fibers attempts to load ABI-incompatible Guile 3.0 fibers.go / fibers.scm first and fails
+      with incompatible bytecode version / Unbound variable: after-gc-hook.
+  ──────
+  2. Key Design Decisions (For Your Review)
+  1. Keep .guix-channel at (directory "guix") + Safe Canonical Source Root Resolution
+      • Keep (directory "guix") in .guix-channel (changing it to "/" would break guix pull because Guix's build-channel-instance compiles all *.scm under the channel directory, including
+      scm/guixmacs/kernel/raw.scm and tools/*.scm).
+      • In guix/guixmacs/packages/guixmacs.scm, replace raw 4× dirname with a validated resolve-guixmacs-source-dir evaluated lazily inside (package (source ...)):
+          • Sentinel guixmacs-source-root?: rejects "/" and "/gnu/store", and requires Makefile, c/launcher/main.c, and scm/manifest.scm to exist.
+	  • Resolution order:
+              1. Explicit GUIXMACS_SOURCE_DIR environment override (if set and satisfies guixmacs-source-root?).
+              2. Canonicalized path of guixmacs/packages/guixmacs.scm (via (current-filename) when existing, else (search-path %load-path "guixmacs/packages/guixmacs.scm")): let chan-root = (dirname (dirname
+              (dirname canon))); accept chan-root if guixmacs-source-root?, else climb one level to (dirname chan-root) only if (string=? (basename chan-root) "guix") and (guixmacs-source-root? (dirname chan-
+              root)) (handles both local -L guix / -f guix.scm and guix pull / guix time-machine, where Guix stores the full repo at /gnu/store/<hash>-<repo>-<commit> and symlinks site/3.0 -> .../guix).
+              3. (getcwd) only if (guixmacs-source-root? (getcwd)).
+              4. Otherwise return #f — never climb into /gnu/store or /tmp and never break module import (guix pull, guix show, and building libtree-sitter-runtime/c-tree-sitter-*/guile-whippet continue to
+              work cleanly); attempting to build guixmacs without a source tree yields a computed-file with an explicit error message instructing the caller to build from a full checkout/channel or set
+              GUIXMACS_SOURCE_DIR.
+      • Also canonicalize this-file in guix.scm.
+  2. Tighten Source Filtering (make-guixmacs-source-predicate)
+      • Parameterize the filter predicate on the resolved root-dir and exclude:
+	  • Directories/files: .git, .git/..., build, build/..., docs, docs/..., liturature.org, result, result-*, .guix-profile, .guix-profile-*.
+	  • Editor temp/backup/lock files: *~, #*#, .#*, *.swp, *.swo.
+	  • Build artifacts: *.o, *.d, *.so, *.a, *.go.
+
+  3. Lazy Cross-Compilation Tools & Subdirectory-Preserving Query Install in tree-sitter.scm
+      • Remove eager cc and cxx bindings from the outer let in make-c-tree-sitter-grammar and splice #$(cc-for-target) and #$(cxx-for-target) directly inside (arguments (list ... #~(...))) (which Guix's
+      (package ...) thunks until target lowering).
+      • Compute each query file's path relative to qdir and install into queries-out + relative subdirectory (dest-dir) so nested queries/<subdir>/*.scm files preserve hierarchy without overwriting top-level
+      queries.
+  4. Prepend Baked Guile Paths in Production, Preserve Dev Override under GUIXMACS_DEV=1
+      • Update merge_env_path(const char *var, const char *baked, int prepend) in c/launcher/main.c and extract a shared is_dev_mode() helper:
+	  • Normal production runs (!is_dev_mode()): prepend baked store paths (baked:existing) for both GUILE_LOAD_PATH and GUILE_LOAD_COMPILED_PATH, ensuring ABI-matched guile-fibers and guixmacs always win
+	  over a user's mismatched Guile 3.0 shell profile while still keeping user paths searchable afterward.
+	  • Dev runs (GUIXMACS_DEV=1): keep existing:baked so loose local scm/ overrides still take precedence.
+
+
+  ──────
+  3. Proposed File-by-File Changes
+
+  1. **guix/guixmacs/packages/guixmacs.scm**
+      • Replace %source-dir / guixmacs-source-file? with guixmacs-source-root?, resolve-guixmacs-source-dir, make-guixmacs-source-predicate, and guixmacs-package-source (using (local-file (assume-valid-file-
+      name root) ...) with computed-file fallback when #f).
+      • Add liturature.org, docs/, *~, #*#, .#*, *.swp, *.swo exclusions.
+  2. **guix.scm**
+      • Canonicalize this-file when computing channel-dir.
+  3. **guix/guixmacs/packages/tree-sitter.scm**
+      • Remove eager cc/cxx bindings outside (package ...); use #$(cc-for-target) and #$(cxx-for-target) inside the thunked arguments gexp.
+      • Preserve relative subdirectories under queries/ when installing *.scm query files.
+  4. **c/launcher/main.c**
+      • Add is_dev_mode() helper; update merge_env_path(var, baked, prepend) to prepend baked before existing when !is_dev_mode() and append when is_dev_mode().
+  5. **SPEC.md**
+      • Update INV-B4 (note baked path precedence over user GUILE_LOAD_PATH/GUILE_LOAD_COMPILED_PATH unless GUIXMACS_DEV=1) and mark Finding #11 resolved in §7.
+
+  ──────
+  4. Verification Plan
+
+  1. Channel Root & Source Filter Checks (guix repl):
+      • Local -L guix and -f guix.scm (invoked from both repo root and /tmp) resolve to /home/calebc42/workspace/g-emacs.
+      • Simulated guix pull layout (compiled guix/ + symlinked share/guile/site/3.0 -> <repo>/guix, loaded from /tmp with GUILE_AUTO_COMPILE=0) resolves cleanly to /home/calebc42/workspace/g-emacs.
+      • Standalone guix/-only copy at /tmp/gm-chan-only (invoked from /tmp) resolves to #f (never "/tmp" or "/gnu/store"), still loads cleanly for libtree-sitter-runtime/c-tree-sitter-c/guile-whippet, and
+      resolves to $PWD when GUIXMACS_SOURCE_DIR=$PWD is set.
+      • Predicate unit check confirms liturature.org, docs/, docs/research/a.txt, Makefile~, #foo#, .#foo.scm, foo.swp, .git/, build/, *.go return #f, while Makefile, COPYING, .guix-channel, c/launcher/main.c,
+      scm/manifest.scm, tools/gen-scm-deps.scm return #t.
+  2. Tree-sitter Cross-Compilation & Query Subdirs:
+      • In guix repl -L guix, inspect (package-arguments c-tree-sitter-c) under (parameterize ((%current-target-system "aarch64-linux-gnu")) ...) and confirm "aarch64-linux-gnu-gcc" and "aarch64-linux-gnu-g++
+      " appear (and "gcc"/"g++" natively).
+      • Verify guix build -L guix c-tree-sitter-c c-tree-sitter-scheme succeeds and installs expected .so + share/tree-sitter/queries/<lang>/*.scm, and unit-test nested queries/neovim/highlights.scm
+      preservation.
+  3. Full Guix Package Builds, INV-B1, & Poisoned-Env Launcher Test (Both Cells):
+      • Run guix build -L guix --without-tests=guixmacs guixmacs and guix build -L guix --without-tests=guixmacs-whippet guixmacs-whippet (verifying parallel make -j, etc/ld.so.cache, and baked paths).
+      • Execute the Guix-built guixmacs-whippet/bin/guixmacs with poisoned Guile 3.0 GUILE_LOAD_PATH and GUILE_LOAD_COMPILED_PATH (pointing at guile-fibers-3.0.11) running (use-modules (fibers)) (run-fibers ...) -> verify clean execution with zero incompatible bytecode version warnings; also verify GUIXMACS_DEV=1 still puts user GUILE_LOAD_PATH first.
+      • Verify INV-B1: guix graph -L guix -t bag-emerged guixmacs guixmacs-whippet contains zero rust/cargo/node/kotlin/gradle nodes.
+      • Re-verify make clean all CC=gcc passes with 0 warnings on both Cell 1 and Cell 2.
+
+  ──────
+5. Pitfalls / Re-plan Triggers
+
+- guix build sandbox /etc/ld.so.cache: Verify guix build -L guix --without-tests=... succeeds inside the current Guix daemon environment (and that verify-ld-so-cache passes for both guixmacs and guixmacs-whippet).
+- local-file non-literal path warnings: Ensure (assume-valid-file-name root) suppresses any Guix "resolving ... relative to current directory" warnings when root comes from resolve-guixmacs-source-dir.
+
+***** Changes Made
+
+  • **guix/guixmacs/packages/guixmacs.scm:19-89**:
+      • Replaced raw 4× dirname %source-dir with sentinel-validated resolve-guixmacs-source-dir (guixmacs-source-root? rejects "/" and "/gnu/store" and requires Makefile, c/launcher/main.c, and scm/manifest.
+      scm). Resolves via GUIXMACS_SOURCE_DIR override -> canonicalized module path (climbing to parent only when (basename chan-root) is "guix" and parent satisfies guixmacs-source-root?) -> (getcwd) if valid
+      -> #f (computed-file with an actionable error, keeping module import and sibling packages working cleanly if guix/ is ever copied standalone).
+      • Parameterized source filtering in make-guixmacs-source-predicate and added exclusions for liturature.org, docs/, *~, #*#, .#*, *.swp, and *.swo.
+  • **guix.scm:7-14**: Canonicalized this-file before resolving channel-dir.
+  • **guix/guixmacs/packages/tree-sitter.scm:70-144**:
+      • Removed eager (cc-for-target) / (%current-target-system) bindings from outside (package ...) and spliced #$(cc-for-target) / #$(cxx-for-target) directly inside the thunked arguments gexp so cross-
+      compilation evaluates lazily.
+      • Preserved relative subdirectory layout under queries/ during install so nested queries/<subdir>/*.scm files never overwrite top-level queries.
+  • **c/launcher/main.c:32-60** (L231-L234):
+      • Added is_dev_mode() and updated merge_env_path(var, baked, prepend) to prepend baked store paths ahead of user GUILE_LOAD_PATH and GUILE_LOAD_COMPILED_PATH in production (!is_dev_mode()), while
+      keeping user paths first when GUIXMACS_DEV=1.
+  • **SPEC.md:19** (L71): Updated INV-B4 for baked path precedence and marked Finding #11 resolved in §7 (all High-severity findings #7–#11 resolved).
+
+  Verification Results
+
+  Ran ~/.gemini/antigravity-cli/brain/4b7bc1bb-f6ce-4c13-b834-497139fd0b01/scratch/verify_fix11_part1.sh and ~/.gemini/antigravity-cli/brain/4b7bc1bb-f6ce-4c13-b834-497139fd0b01/scratch/verify_fix11_part2.sh:
+
+  • Channel root resolution: -L guix (from repo root and /tmp), -f guix.scm via symlink from /tmp, and simulated guix pull compiled + symlinked site/3.0 -> <repo>/guix all resolved to
+  /home/calebc42/workspace/g-emacs. Standalone guix/-only copy returned #f (computed-file? = #t, never /tmp or /gnu/store), loaded libtree-sitter-runtime/c-tree-sitter-c/guile-whippet cleanly, and honored
+  GUIXMACS_SOURCE_DIR.
+  • Source filter predicate: Verified all exclude patterns (liturature.org, docs/, *~, #*#, .#*, *.swp, *.swo, .git/, build/, *.go) and required include paths.
+  • Tree-sitter cross-compilation & queries: Verified package-cross-derivation for c-tree-sitter-c (aarch64-linux-gnu) emits "aarch64-linux-gnu-gcc" and "aarch64-linux-gnu-g++" (and "gcc"/"g++" natively);
+  built c-tree-sitter-c and c-tree-sitter-scheme via guix build; unit-tested nested queries/neovim/highlights.scm preservation.
+  • Real guix build & poisoned-env launcher test:
+      • Built guixmacs (/gnu/store/j3m3yj0hgh88v4nkrd43ry3r7v92h0mh-guixmacs-0.1.0-m0) and guixmacs-whippet (/gnu/store/iisn3zwmmsbdl267wjlgg5ii5w3ha75b-guixmacs-whippet-0.1.0-m0) cleanly with etc/ld.so.cache
+      and core.go, both passing --boot-probe=verbose.
+      • Ran the Guix-built guixmacs-whippet with intentionally poisoned Guile 3.0 GUILE_LOAD_PATH & GUILE_LOAD_COMPILED_PATH (guile-fibers-3.0.11): executed (use-modules (fibers)) (run-fibers ...) cleanly
+      with 0 incompatible bytecode version warnings, while GUIXMACS_DEV=1 preserved user GUILE_LOAD_PATH precedence.
+	• Verified	INV-B1: 0 rust/cargo/node/kotlin/gradle nodes in guix graph -L guix -t bag-emerged guixmacs guixmacs-whippet.
+      • Re-verified make clean all CC=gcc on both Cell 1 and Cell 2 (0 warnings).
+
 *** Medium-Severity Findings
 **** 12. Exceptions Raised via make-exception-with-message Fail (error? e) (Reproduced Live)
-  • Where: All 17 occurrences across scm/guixmacs/result.scm:90-92, scm/guixmacs/result.scm:151-166, scm/guixmacs/contracts.scm:123-173, scm/guixmacs/kernel/reactor.scm:68-70,
+- Where: All 17 occurrences across scm/guixmacs/result.scm:90-92, scm/guixmacs/result.scm:151-166, scm/guixmacs/contracts.scm:123-173, scm/guixmacs/kernel/reactor.scm:68-70,
   scm/guixmacs/kernel/reactor.scm:254-257, scm/guixmacs/kernel/pool.scm:152-227, scm/guixmacs/kernel/pty.scm:56-105
-  • Failure: In Guile (ice-9 exceptions), &message does not inherit from &error. Live check confirmed (error? e) => #f on result-unwrap-or 42 #f. Standard (guard (e ((error? e) ...))) handlers miss all
-  validation errors from Components 4.
+- Failure: In Guile (ice-9 exceptions), &message does not inherit from &error. Live check confirmed (error? e) => #f on result-unwrap-or 42 #f. Standard (guard (e ((error? e) ...))) handlers miss all validation errors from Components 4.
   • Fix: Wrap with (make-exception (make-assertion-failure) (make-exception-with-message ...)) (or a shared raise-assertion-error helper in result.scm).
 
 **** 13. contracts.scm Registry Collisions, Silent Compile-Time Bypass, and wire-encode Typo Swallowing (Reproduced Live)
 
-  • Where: scm/guixmacs/contracts.scm:43-52, scm/guixmacs/contracts.scm:101-119, scm/guixmacs/contracts.scm:218-253, scm/guixmacs/contracts.scm:275-354
-  • Issues:
-      1. Silent compile-time bypass & name collisions: %contract-specs-registry is keyed by unqualified symbol cname. Importing a contract with #:prefix (a:renderer) makes (lookup-contract-specs 'a:renderer)
-      return #f, silently skipping all compile-time checks ((when specs ...)). Two modules defining contracts with the same name clobber each other.
-      2. implements? spoofing: Compares (contract-name ...) symbols instead of <gm-contract> identity and ignores arities.
-      3. Overly rigid arity checking: proc-satisfies-arity? rejects case-lambda and optional/keyword lambda* implementations that validly accept the required arity.
-      4. wire-encode silently drops unknown/misspelled fields (reproduced live): (wire-encode schema 'open '((paht . "/typo"))) returns (ok (open 1 ((path . "/default")))) instead of rejecting unknown field
-      paht.
-      5. wire-decode completely ignores frame version: Checks (exact? (cadr datum)) (even negative numbers pass!) and discards it.
-      6. define-wire-schema does not reject duplicate tags or duplicate field names.
+- Where: scm/guixmacs/contracts.scm:43-52, scm/guixmacs/contracts.scm:101-119, scm/guixmacs/contracts.scm:218-253, scm/guixmacs/contracts.scm:275-354
+  - Issues:
+    1. Silent compile-time bypass & name collisions: %contract-specs-registry is keyed by unqualified symbol cname. Importing a contract with #:prefix (a:renderer) makes (lookup-contract-specs 'a:renderer) return #f, silently skipping all compile-time checks ((when specs ...)). Two modules defining contracts with the same name clobber each other.
+    2. implements? spoofing: Compares (contract-name ...) symbols instead of <gm-contract> identity and ignores arities.
+    3. Overly rigid arity checking: proc-satisfies-arity? rejects case-lambda and optional/keyword lambda* implementations that validly accept the required arity.
+    4. wire-encode silently drops unknown/misspelled fields (reproduced live): (wire-encode schema 'open '((paht . "/typo"))) returns (ok (open 1 ((path . "/default")))) instead of rejecting unknown field path.
+    5. wire-decode completely ignores frame version: Checks (exact? (cadr datum)) (even negative numbers pass!) and discards it.
+    6. define-wire-schema does not reject duplicate tags or duplicate field names.
 
 **** 14. pool.c Edge-Case Bugs (exec_read_file, exec_write_file, exec_fsync, exec_getaddrinfo)
-
-  • Where: c/kernel/pool.c:159-176, c/kernel/pool.c:211-243, c/kernel/pool.c:335-370, c/kernel/pool.c:726-741
-  • Issues:
-      1. exec_read_file: At total == max_bytes, read(fd, &probe, 1) ignores EINTR and I/O errors (pr < 0 silently breaks and returns err = 0 with truncated data); cap * 2 can overflow size_t if max_bytes is
-      huge; max_bytes = 0 silently means 64 MiB rather than 0.
-      2. exec_write_file (atomic): Hardcodes mode 0644 (clobbering 0755 executables and exposing 0600 private files before/after rename), fails with ENAMETOOLONG for basenames > ~215 bytes, and does not fsync
-      the parent directory after rename.
-      3. gm_pool_submit_fsync_x: Leaks job if scm_to_int or scm_to_utf8_string throws; raw integer fd is not dup'd, creating an FD-close race while queued.
-      4. exec_getaddrinfo: Stores negative EAI_* codes directly into job->err (mixed with positive POSIX errno on ENOMEM at line 365); loses errno on EAI_SYSTEM.
+- Where: c/kernel/pool.c:159-176, c/kernel/pool.c:211-243, c/kernel/pool.c:335-370, c/kernel/pool.c:726-741
+  - Issues:
+    1. exec_read_file: At total == max_bytes, read(fd, &probe, 1) ignores EINTR and I/O errors (pr < 0 silently breaks and returns err = 0 with truncated data); cap * 2 can overflow size_t if max_bytes is huge; max_bytes = 0 silently means 64 MiB rather than 0.
+    2. exec_write_file (atomic): Hardcodes mode 0644 (clobbering 0755 executables and exposing 0600 private files before/after rename), fails with ENAMETOOLONG for basenames > ~215 bytes, and does not fsync the parent directory after rename.
+    3. gm_pool_submit_fsync_x: Leaks job if scm_to_int or scm_to_utf8_string throws; raw integer fd is not dup'd, creating an FD-close race while queued.
+    4. exec_getaddrinfo: Stores negative EAI_* codes directly into job->err (mixed with positive POSIX errno on ENOMEM at line 365); loses errno on EAI_SYSTEM.
 
 **** 15. bundle-go.scm Loses Source Locations & Fails on Emacs Lockfiles
 
