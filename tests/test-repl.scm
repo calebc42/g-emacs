@@ -406,7 +406,9 @@
             (img (make-live-image))
             (file-reg-path (string-append %fibers-tmp-root "/region-test.scm"))
             (mod-dir (string-append %fibers-tmp-root "/reload-mods"))
-            (mod-file (string-append mod-dir "/gmtest-hot.scm")))
+            (mod-file (string-append mod-dir "/gmtest-hot.scm"))
+            (rpc-escape-file (string-append %fibers-tmp-root "/rpc-escape.scm"))
+            (rpc-pwned-file (string-append %fibers-tmp-root "/rpc-pwned.flag")))
        (write-text-file file-reg-path
                         (string-append "(define skipped-top 1)\n"
                                        "(define reg-a 19)\n"
@@ -415,6 +417,9 @@
        (mkdir mod-dir #o700)
        (write-text-file mod-file
                         "(define-module (gmtest-hot) #:export (hot-fn))\n(define (hot-fn) 'v1)\n")
+       (write-text-file rpc-escape-file
+                        (format #f "(define-module (.. rpc-escape))\n(call-with-output-file ~s (lambda (p) (display \"pwned\" p)))\n"
+                                rpc-pwned-file))
        (set! %load-path (cons mod-dir %load-path))
 
        (call-with-repl-server
@@ -545,6 +550,54 @@
                              (let ((ex (assq-ref (ok-value hsrc) 'excerpt)))
                                (and (pair? ex) (integer? (caar ex)) (string? (cdar ex)))))))
 
+            ;; RPC module/reload & module/set path traversal and NUL refusal
+            (for-each
+             (lambda (pair)
+               (let* ((label (car pair))
+                      (bad-mod (cdr pair))
+                      (res (repl-client-reload-module! ca bad-mod)))
+                 (test-assert (string-append "RPC module/reload refused: " label) (err? res))
+                 (test-equal (string-append "RPC module/reload INVALID_PARAMS: " label)
+                             RPC_ERR_INVALID_PARAMS (rpc-error-code (err-error res)))))
+             (list (cons ".." (list (string->symbol "..") 'rpc-escape))
+                   (cons "." (list (string->symbol ".") 'gmtest-hot))
+                   (cons "empty" (list (string->symbol "")))
+                   (cons "slash" (list (string->symbol "../rpc-escape")))
+                   (cons "nul" (list (string->symbol "foo\x00bar")))))
+            (for-each
+             (lambda (pair)
+               (let* ((label (car pair))
+                      (bad-mod (cdr pair))
+                      (res (repl-client-set-module! ca bad-mod)))
+                 (test-assert (string-append "RPC module/set refused: " label) (err? res))
+                 (test-equal (string-append "RPC module/set INVALID_PARAMS: " label)
+                             RPC_ERR_INVALID_PARAMS (rpc-error-code (err-error res)))))
+             (list (cons ".." (list (string->symbol "..") 'rpc-escape))
+                   (cons "slash" (list (string->symbol "../rpc-escape")))))
+            (test-assert "RPC out-of-load-path rpc-escape.scm never executed"
+                         (not (file-exists? rpc-pwned-file)))
+
+            ;; RPC huge irritant error (PROBE-A2) stays structured RPC_ERR_EVAL_RUNTIME (not -32603)
+            (let ((r-big-err (repl-client-eval-region ca "(+ (make-string 1000000 #\\Z) 1)")))
+              (test-assert "RPC huge irritant returns err" (err? r-big-err))
+              (test-equal "RPC huge irritant code is EVAL_RUNTIME (not INTERNAL)"
+                          RPC_ERR_EVAL_RUNTIME (rpc-error-code (err-error r-big-err)))
+              (test-assert "RPC huge irritant message bounded <= 4200"
+                           (<= (string-length (rpc-error-message (err-error r-big-err))) 4200)))
+
+            ;; RPC multi-stream escaped quotes + 4-byte UTF-8 emojis stays under 4 MiB wire cap
+            (let ((r-flood (repl-client-eval-region
+                            ca
+                            "(display (make-string 1100000 #\\\")) (display (make-string 1100000 #\\x1F600) (current-error-port)) 'wire-ok")))
+              (test-assert "RPC multi-stream flood succeeds within 4 MiB wire cap" (ok? r-flood))
+              (let ((v (ok-value r-flood)))
+                (test-equal "RPC flood return value intact" "wire-ok"
+                            (assq-ref (car (assq-ref v 'values)) 'repr))
+                (test-assert "RPC flood stdout truncated"
+                             (string-contains-sub? (assq-ref v 'stdout) "[output truncated]"))
+                (test-assert "RPC flood stderr truncated"
+                             (string-contains-sub? (assq-ref v 'stderr) "[output truncated]"))))
+
             (repl-client-close! ca)
             (repl-client-close! cb)))
         #:image img
@@ -584,6 +637,19 @@
                (test-equal "sleep 60 error code 1301" RPC_ERR_CANCELLED
                            (rpc-error-code (err-error r2)))
                (test-assert "sleep 60 cancelled < 250 ms" (< ms2 250.0)))
+
+             ;; Cancel permanently-blocked (get-message (make-channel)) & verify eval/list is empty
+             (let ((r3 (repl-client-eval-region
+                        c "(use-modules (fibers channels)) (get-message (make-channel))"
+                        #:cancel-operation (sleep-operation 0.02))))
+               (test-assert "abandoned get-message cancelled" (err? r3))
+               (test-equal "abandoned get-message error code 1301" RPC_ERR_CANCELLED
+                           (rpc-error-code (err-error r3))))
+             (sleep 0.05)
+             (let ((list-res (repl-client-eval-list c)))
+               (test-assert "eval/list ok after cancelling blocked evals" (ok? list-res))
+               (test-equal "eval/list empty after cancelling blocked evals"
+                           '() (assq-ref (ok-value list-res) 'evals)))
 
              ;; Unknown cancel ignored, connection stays healthy
              (test-assert "unknown cancel notify ok" (ok? (repl-client-cancel! c 999999)))

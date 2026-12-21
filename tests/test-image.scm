@@ -677,15 +677,60 @@
          (test-equal "nested interrupted outer capture port deactivated cleanly"
                      'ok (car res-box))))
 
-     ;; 2. Cancelled blocking (sleep 60) clears active-evals and marks done?
+     ;; 2. PROBE-E: Cancelled blocking (sleep 60) clears active-evals and marks done?
      (let* ((img-s (make-live-image))
             (h (image-eval-async img-s "(use-modules (fibers timers)) (sleep 60)"
                                  #:module (make-fresh-user-module))))
        (sleep 0.01)
        (eval-handle-interrupt! h)
-       (eval-handle-await h)
-       (test-assert "cancelled sleep60 marked done?" (eval-handle-done? h))
-       (test-equal "cancelled sleep60 removed from active-evals" '() (image-active-evals img-s)))
+       (let ((res (eval-handle-await h)))
+         (sleep 0.05)
+         (test-assert "cancelled sleep60 is interrupted"
+                      (and (err? res) (eq? (eval-error-kind (err-error res)) 'interrupted)))
+         (test-assert "cancelled sleep60 marked done? after 50ms" (eval-handle-done? h))
+         (test-assert "cancelled sleep60 marked interrupted? after 50ms" (eval-handle-interrupted? h))
+         (test-equal "cancelled sleep60 removed from active-evals" '() (image-active-evals img-s))
+         (test-equal "cancelled sleep60 lookup returns #f" #f (image-lookup-eval img-s (eval-handle-id h)))))
+
+     ;; 2b. Abandoned permanently-blocked (get-message (make-channel)) clears active-evals,
+     ;;     marks done?, and detaches capture ports immediately
+     (let* ((img-ab (make-live-image))
+            (sink (open-output-string))
+            (h (parameterize ((current-output-port sink))
+                 (image-eval-async
+                  img-ab
+                  "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (fibers channels))\n(spawn-fiber (lambda () (sleep 0.03) (display \"BG-AFTER-ABANDON\") (force-output)))\n(display \"BEFORE-BLOCK\")\n(get-message (make-channel))"
+                  #:module (make-fresh-user-module)))))
+       (sleep 0.01)
+       (eval-handle-interrupt! h)
+       (let ((res (eval-handle-await h)))
+         (sleep 0.05)
+         (test-assert "abandoned get-message interrupted"
+                      (and (err? res) (eq? (eval-error-kind (err-error res)) 'interrupted)))
+         (test-assert "abandoned get-message done? #t" (eval-handle-done? h))
+         (test-assert "abandoned get-message interrupted? #t" (eval-handle-interrupted? h))
+         (test-equal "abandoned get-message removed from active-evals" '() (image-active-evals img-ab))
+         (test-equal "abandoned get-message lookup returns #f" #f (image-lookup-eval img-ab (eval-handle-id h)))
+         (test-assert "abandoned eval capture port detached for bg fiber"
+                      (and (string-contains (get-output-string sink) "BG-AFTER-ABANDON") #t))
+         (close-port sink)))
+
+     ;; 2c. Idempotent double-interrupt + delayed wakeup finish! keeps handle sealed & pruned
+     (let* ((img-id (make-live-image))
+            (h (image-eval-async img-id "(use-modules (fibers timers)) (sleep 0.03) 'late"
+                                 #:module (make-fresh-user-module))))
+       (sleep 0.005)
+       (eval-handle-interrupt! h)
+       (eval-handle-interrupt! h)
+       (test-assert "double-interrupt done? #t immediately" (eval-handle-done? h))
+       (test-equal "double-interrupt active-evals empty immediately" '() (image-active-evals img-id))
+       (sleep 0.06)
+       (let ((res (eval-handle-await h)))
+         (test-assert "delayed finish! stays interrupted"
+                      (and (err? res) (eq? (eval-error-kind (err-error res)) 'interrupted)))
+         (test-assert "delayed finish! done? stays #t" (eval-handle-done? h))
+         (test-assert "delayed finish! interrupted? stays #t" (eval-handle-interrupted? h))
+         (test-equal "delayed finish! active-evals stays empty" '() (image-active-evals img-id))))
 
      ;; 3. Spawned background fiber writing to stdout after eval finishes does not crash
      (let* ((img-bg (make-live-image))
@@ -770,13 +815,55 @@
              (test-equal "coop cpu counter stopped after grace window" c1 c2))))))
    #:parallelism 2 #:hz 100 #:drain? #f)
 
-  ;; 4. Bounded error messages & bounded output capture
+  ;; 4. Bounded error messages & bounded UTF-8 output capture
   (let ((img (make-live-image)))
     (let ((r (image-eval-string img "(+ (make-string 1000000 #\\Z) 1)"
                                 #:module (make-fresh-user-module))))
       (test-assert "huge irritant error is err" (err? r))
       (test-assert "error message bounded <= 4200 chars"
                    (<= (string-length (eval-error-message (err-error r))) 4200)))
+    ;; Huge symbol, huge bignum (O(1), no freeze), huge rational, huge msg, huge origin
+    (let ((r (image-eval-string img "(error \"bad ~s\" (string->symbol (make-string 1000000 #\\S)))"
+                                #:module (make-fresh-user-module))))
+      (test-assert "huge symbol error is err" (err? r))
+      (test-assert "huge symbol error bounded <= 4200 chars"
+                   (<= (string-length (eval-error-message (err-error r))) 4200)))
+    (let* ((big (expt 10 100000))
+           (big-rat (/ big 3))
+           (m-big (make-fresh-user-module)))
+      (module-define! m-big 'big big)
+      (module-define! m-big 'big-rat big-rat)
+      (let* ((t0 (monotonic-ns))
+             (r (image-eval-string img "(error \"num\" big)" #:module m-big))
+             (r-raw (image-eval-string img "(scm-error 'misc-error #f \"num ~a\" (list big) #f)" #:module m-big))
+             (dt-ms (/ (- (monotonic-ns) t0) 1000000.0)))
+        (test-assert "huge bignum error is err" (err? r))
+        (test-assert "huge bignum error bounded <= 4200 chars"
+                     (<= (string-length (eval-error-message (err-error r))) 4200))
+        (test-assert "huge bignum uses #<bignum summary"
+                     (and (string-contains (eval-error-message (err-error r)) "#<bignum") #t))
+        (test-assert "huge bignum direct irritant uses #<bignum summary"
+                     (and (err? r-raw)
+                          (string-contains (eval-error-message (err-error r-raw)) "#<bignum")
+                          #t))
+        (test-assert "huge bignum formatted fast (< 500ms)" (< dt-ms 500.0)))
+      (let ((r (image-eval-string img "(error \"rat\" big-rat)" #:module m-big)))
+        (test-assert "huge rational error is err" (err? r))
+        (test-assert "huge rational uses #<big-rational>"
+                     (and (string-contains (eval-error-message (err-error r)) "#<big-rational>") #t))))
+    (let ((r (image-eval-string img "(error (make-string 100000 #\\M))"
+                                #:module (make-fresh-user-module))))
+      (test-assert "huge msg error is err" (err? r))
+      (test-assert "huge msg bounded <= 4200 chars"
+                   (<= (string-length (eval-error-message (err-error r))) 4200)))
+    (let ((r (image-eval-string
+              img
+              "(use-modules (ice-9 exceptions))\n(raise-exception (make-exception (make-exception-with-origin (make-string 100000 #\\O)) (make-exception-with-message \"hi\")))"
+              #:module (make-fresh-user-module))))
+      (test-assert "huge origin error is err" (err? r))
+      (test-assert "huge origin bounded <= 4200 chars"
+                   (<= (string-length (eval-error-message (err-error r))) 4200)))
+    ;; ASCII byte cap
     (let ((r (image-eval-region img "(display (make-string 10000 #\\A)) 'done"
                                 #:module (make-fresh-user-module)
                                 #:max-output-bytes 256)))
@@ -785,6 +872,62 @@
                    (string-contains (eval-outcome-stdout (ok-value r)) "[output truncated]"))
       (test-assert "stdout length bounded"
                    (< (string-length (eval-outcome-stdout (ok-value r))) 400)))
+    ;; 4-byte UTF-8 emoji cap measures UTF-8 bytes, not characters
+    (let* ((r (image-eval-region img "(display (make-string 100 #\\x1F600)) 'done"
+                                 #:module (make-fresh-user-module)
+                                 #:max-output-bytes 20))
+           (out (eval-outcome-stdout (ok-value r)))
+           (notice "\n...[output truncated]")
+           (prefix-len (- (string-length out) (string-length notice)))
+           (prefix (substring out 0 prefix-len)))
+      (test-assert "emoji capped stdout ok" (ok? r))
+      (test-assert "emoji stdout ends with truncation notice" (string-suffix? notice out))
+      (test-equal "emoji prefix is exactly 5 chars (20 UTF-8 bytes)" 5 (string-length prefix))
+      (test-equal "emoji prefix UTF-8 bytes == 20" 20 (bytevector-length (string->utf8 prefix))))
+    ;; Truncation lockout preserves prefix ordering (smaller writes after overflow do not slip in)
+    (let ((r (image-eval-region img "(display \"abc\") (display (make-string 1 #\\x1F600)) (display \"z\") 'done"
+                                #:module (make-fresh-user-module)
+                                #:max-output-bytes 5)))
+      (test-assert "lockout eval ok" (ok? r))
+      (test-equal "lockout preserves exact prefix before notice"
+                  "abc\n...[output truncated]"
+                  (eval-outcome-stdout (ok-value r))))
+    ;; Finite runaway small-write loop before runtime error bounds eval-error-stdout
+    (let ((r (image-eval-region
+              img
+              "(do ((i 0 (+ i 1))) ((= i 50000)) (display \"AAAA\")) (+ 1 \"boom\")"
+              #:module (make-fresh-user-module)
+              #:max-output-bytes 1024)))
+      (test-assert "runaway small-write error is err" (err? r))
+      (let ((sout (eval-error-stdout (err-error r))))
+        (test-assert "runaway error stdout truncated" (string-contains sout "[output truncated]"))
+        (test-assert "runaway error stdout UTF-8 bytes bounded"
+                     (<= (bytevector-length (string->utf8 sout)) 1060))))
+    ;; Infinite runaway output loop under image-eval-async stops cleanly without OOM
+    (let ((sink (open-output-string)))
+      (parameterize ((current-output-port sink))
+        (run-fibers
+         (lambda ()
+           (let ((h (image-eval-async img "(let loop () (display \"AAAA\") (loop))"
+                                      #:module (make-fresh-user-module)
+                                      #:max-output-bytes 1024)))
+             (sleep 0.03)
+             (let ((t0 (monotonic-ns)))
+               (eval-handle-interrupt! h)
+               (let* ((res (eval-handle-await h))
+                      (dt-ms (/ (- (monotonic-ns) t0) 1000000.0)))
+                 (test-assert "runaway async output loop interrupted"
+                              (and (err? res) (eq? (eval-error-kind (err-error res)) 'interrupted)))
+                 (test-assert "runaway async output loop interrupted < 200ms" (< dt-ms 200.0))))))
+         #:parallelism 2 #:hz 100 #:drain? #f))
+      (close-port sink))
+    ;; #:max-output-bytes validation on file/reload APIs
+    (test-assert "image-load-file rejects max-output-bytes 0"
+                 (raises-assertion? (lambda () (image-load-file img "/tmp/x.scm" #:max-output-bytes 0))))
+    (test-assert "image-eval-file-region rejects max-output-bytes 0"
+                 (raises-assertion? (lambda () (image-eval-file-region img "/tmp/x.scm" 1 1 #:max-output-bytes 0))))
+    (test-assert "image-reload-module! rejects max-output-bytes 0"
+                 (raises-assertion? (lambda () (image-reload-module! img '(guile-user) #:max-output-bytes 0))))
 
     ;; 5. Stack frames strip internal guixmacs/image.scm & boot-9.scm frames
     (let ((r (image-eval-region img "(define (u-boom x) (+ x \"bad\"))\n(u-boom 1)\n"
@@ -833,12 +976,19 @@
       (test-equal "hook output reached outer port" "FROM-HOOK" (get-output-string hook-sink))
       (close-port hook-sink))
 
-    ;; 9. image-reload-module! traversal refusal, mismatch refusal & genuine removed-exports
+    ;; 9. image-reload-module! & resolve-target-module traversal refusal, mismatch refusal,
+    ;;    runtime export reconciliation (incl. define-public/rollback) & Fibers serialization
     (let* ((tmp-dir (make-temp-dir "gm-img-adv-rel"))
            (sub (string-append tmp-dir "/sub"))
            (escape-f (string-append tmp-dir "/escape.scm"))
+           (pwned-f (string-append tmp-dir "/pwned.flag"))
+           (wrong-pwned-f (string-append tmp-dir "/wrong-pwned.flag"))
            (mismatch-f (string-append sub "/gm-adv-mis.scm"))
+           (wrong-f (string-append sub "/gm-adv-wrong.scm"))
+           (multi-f (string-append sub "/gm-adv-multi.scm"))
            (drop-f (string-append sub "/gm-adv-drop.scm"))
+           (serial-f (string-append sub "/gm-adv-serial.scm"))
+           (other-f (string-append sub "/gm-adv-other-par.scm"))
            (old-lp %load-path))
       (mkdir sub #o700)
       (with-exception-handler
@@ -848,31 +998,209 @@
           (raise-exception ex))
         (lambda ()
           (set! %load-path (cons sub old-lp))
-          (write-text-file escape-f "(define pwned 1)\n")
+          (write-text-file
+           escape-f
+           (format #f "(define-module (.. escape))\n(call-with-output-file ~s (lambda (p) (display \"pwned\" p)))\n"
+                   pwned-f))
           (write-text-file mismatch-f "(define no-defmod 42)\n")
-          (write-text-file drop-f
-                           "(define-module (gm-adv-drop) #:export (keep drop))\n(define keep 1)\n(define drop 2)\n")
-          ;; Traversal refused with GM_EINVAL
-          (let ((r-trav (image-reload-module! img (list (string->symbol "..") 'escape))))
-            (test-assert "traversal reload refused" (err? r-trav))
-            (test-equal "traversal errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-trav))))
-          ;; Mismatched file refused with GM_EINVAL
+          (write-text-file
+           wrong-f
+           (format #f "(define-module (gm-adv-wrong-other) #:export (x))\n(define x 1)\n(call-with-output-file ~s (lambda (p) (display \"pwned\" p)))\n"
+                   wrong-pwned-f))
+          (write-text-file
+           multi-f
+           "(define-module (gm-adv-multi) #:export (a))\n(define a 1)\n(define-module (gm-adv-multi-other) #:export (b))\n(define b 2)\n")
+          (write-text-file
+           drop-f
+           (string-append
+            "(define-module (gm-adv-drop)\n"
+            "  #:use-module ((srfi srfi-1) #:select (first second))\n"
+            "  #:export (keep drop)\n"
+            "  #:export-syntax (mac-keep mac-drop)\n"
+            "  #:re-export (first second))\n"
+            "(define keep 1)\n"
+            "(define drop 2)\n"
+            "(define-syntax-rule (mac-keep x) (+ x 10))\n"
+            "(define-syntax-rule (mac-drop x) (+ x 20))\n"
+            "(define-public (pub-keep x) (+ x keep))\n"
+            "(define-public (pub-drop) 99)\n"
+            "(define extra-drop 42)\n"
+            "(export extra-drop)\n"))
+          ;; All traversal / empty / dot / slash / NUL segment classes refused with GM_EINVAL
+          (for-each
+           (lambda (pair)
+             (let* ((label (car pair))
+                    (bad-mod (cdr pair))
+                    (res (image-reload-module! img bad-mod)))
+               (test-assert (string-append "reload refused: " label) (err? res))
+               (test-equal (string-append "reload errno EINVAL: " label)
+                           GM_EINVAL (kernel-error-errno (err-error res)))))
+           (list (cons "leading .." (list (string->symbol "..") 'escape))
+                 (cons "interior .." (list 'sub (string->symbol "..") 'escape))
+                 (cons "dot ." (list (string->symbol ".") 'gm-adv-drop))
+                 (cons "empty leading" (list (string->symbol "") 'gm-adv-drop))
+                 (cons "empty sole" (list (string->symbol "")))
+                 (cons "relative slash" (list (string->symbol "../escape")))
+                 (cons "absolute slash" (list (string->symbol "/etc/passwd")))
+                 (cons "embedded NUL" (list (string->symbol "foo\x00bar")))))
+          ;; image-eval-region & image-eval-async also refuse traversal / NUL #:module specs
+          (test-assert "image-eval-region rejects .. module"
+                       (raises-assertion?
+                        (lambda ()
+                          (image-eval-region img "1" #:module (list (string->symbol "..") 'escape)))))
+          (test-assert "image-eval-region rejects NUL module"
+                       (raises-assertion?
+                        (lambda ()
+                          (image-eval-region img "1" #:module (list (string->symbol "foo\x00bar"))))))
+          (run-fibers
+           (lambda ()
+             (test-assert "image-eval-async rejects .. module"
+                          (raises-assertion?
+                           (lambda ()
+                             (image-eval-async img "1" #:module (list (string->symbol "..") 'escape))))))
+           #:parallelism 1 #:hz 100 #:drain? #f)
+          (test-assert "out-of-load-path escape.scm was NEVER executed"
+                       (not (file-exists? pwned-f)))
+
+          ;; Mismatched files refused with GM_EINVAL (PROBE-M)
           (let ((r-mis (image-reload-module! img '(gm-adv-mis))))
             (test-assert "mismatched module file refused" (err? r-mis))
-            (test-equal "mismatch errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-mis))))
-          ;; Genuine export removal
+            (test-equal "mismatch errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-mis)))
+            (test-equal "mismatched module not created" #f (resolve-module '(gm-adv-mis) #f #:ensure #f))
+            (test-equal "mismatched module not recorded in reloads" #f (assoc '(gm-adv-mis) (live-image-reloads img))))
+          (let ((r-wrong (image-reload-module! img '(gm-adv-wrong))))
+            (test-assert "wrong define-module refused" (err? r-wrong))
+            (test-equal "wrong define-module EINVAL" GM_EINVAL (kernel-error-errno (err-error r-wrong)))
+            (test-assert "wrong define-module body never executed" (not (file-exists? wrong-pwned-f))))
+          (let ((r-multi (image-reload-module! img '(gm-adv-multi))))
+            (test-assert "conflicting multi define-module refused" (err? r-multi))
+            (test-equal "conflicting multi define-module EINVAL" GM_EINVAL (kernel-error-errno (err-error r-multi))))
+
+          ;; Runtime export reconciliation: v1 load, unchanged v1b reload (define-public preserved!),
+          ;; v2 export drop + add, v3 mid-reload error rollback, v4 dynamic set-current-module refusal
           (test-assert "drop v1 reload ok" (ok? (image-reload-module! img '(gm-adv-drop))))
-          (write-text-file drop-f
-                           "(define-module (gm-adv-drop) #:export (keep))\n(define keep 99)\n")
-          (let ((r-v2 (image-reload-module! img '(gm-adv-drop))))
-            (test-assert "drop v2 reload ok" (ok? r-v2))
-            (test-equal "removed-exports reports drop" '(drop)
-                        (reload-report-removed-exports (ok-value r-v2)))
-            (test-equal "current-exports only keep" '(keep)
-                        (reload-report-current-exports (ok-value r-v2)))
-            (let ((iface (module-public-interface (resolve-module '(gm-adv-drop)))))
-              (test-assert "drop actually removed from public interface"
-                           (not (module-local-variable iface 'drop))))))
+          (let* ((mod-v1 (resolve-module '(gm-adv-drop) #f #:ensure #f))
+                 (iface-v1 (module-public-interface mod-v1))
+                 (caller (make-fresh-user-module)))
+            (test-assert "caller imports gm-adv-drop"
+                         (ok? (image-eval-region
+                               img "(use-modules (gm-adv-drop))\n(define (call-pub x) (pub-keep x))\n"
+                               #:module caller)))
+            (test-equal "v1 caller pub-keep" 6 ((module-ref caller 'call-pub) 5))
+            ;; Unchanged second reload MUST NOT drop define-public / export / re-export symbols
+            (let ((r-v1b (image-reload-module! img '(gm-adv-drop))))
+              (test-assert "unchanged second reload ok" (ok? r-v1b))
+              (test-equal "unchanged reload added empty" '() (reload-report-added-exports (ok-value r-v1b)))
+              (test-equal "unchanged reload removed empty" '() (reload-report-removed-exports (ok-value r-v1b)))
+              (test-assert "define-public pub-keep preserved" (and (module-local-variable iface-v1 'pub-keep) #t))
+              (test-assert "define-public pub-drop preserved" (and (module-local-variable iface-v1 'pub-drop) #t)))
+            ;; v2 drops drop, mac-drop, second, pub-drop, extra-drop and adds added-fn
+            (write-text-file
+             drop-f
+             (string-append
+              "(define-module (gm-adv-drop)\n"
+              "  #:use-module ((srfi srfi-1) #:select (first))\n"
+              "  #:export (keep added-fn)\n"
+              "  #:export-syntax (mac-keep)\n"
+              "  #:re-export (first))\n"
+              "(define keep 100)\n"
+              "(define (added-fn) 555)\n"
+              "(define-syntax-rule (mac-keep x) (+ x 200))\n"
+              "(define-public (pub-keep x) (* x keep))\n"))
+            (let ((r-v2 (image-reload-module! img '(gm-adv-drop))))
+              (test-assert "drop v2 reload ok" (ok? r-v2))
+              (test-assert "v2 preserves module eq? identity"
+                           (eq? mod-v1 (resolve-module '(gm-adv-drop) #f #:ensure #f)))
+              (test-assert "v2 preserves public interface eq? identity"
+                           (eq? iface-v1 (module-public-interface mod-v1)))
+              (test-equal "v2 added-exports reports added-fn"
+                          '(added-fn) (reload-report-added-exports (ok-value r-v2)))
+              (test-equal "v2 removed-exports reports all 5 dropped exports"
+                          '(drop extra-drop mac-drop pub-drop second)
+                          (reload-report-removed-exports (ok-value r-v2)))
+              (test-equal "v2 existing caller sees updated pub-keep" 500 ((module-ref caller 'call-pub) 5))
+              (let ((fresh-imp (make-fresh-user-module)))
+                (test-assert "fresh importer loads v2"
+                             (ok? (image-eval-string img "(use-modules (gm-adv-drop)) (added-fn)" #:module fresh-imp)))
+                (test-assert "fresh importer sees pub-keep" (and (module-variable fresh-imp 'pub-keep) #t))
+                (test-assert "fresh importer does NOT see drop" (not (module-variable fresh-imp 'drop)))
+                (test-assert "fresh importer does NOT see pub-drop" (not (module-variable fresh-imp 'pub-drop)))
+                (test-assert "fresh importer does NOT see second" (not (module-variable fresh-imp 'second)))
+                (test-assert "fresh importer does NOT see extra-drop" (not (module-variable fresh-imp 'extra-drop)))))
+            ;; v3 mid-reload runtime error rolls back staged interface cleanly
+            (write-text-file
+             drop-f
+             "(define-module (gm-adv-drop) #:export (keep))\n(define keep 999)\n(error \"mid-reload-boom\")\n")
+            (let ((r-v3 (image-reload-module! img '(gm-adv-drop))))
+              (test-assert "v3 failed reload is err" (err? r-v3))
+              (test-assert "v3 rollback preserves public interface eq?"
+                           (eq? iface-v1 (module-public-interface mod-v1)))
+              (test-assert "v3 rollback preserves added-fn export"
+                           (and (module-local-variable iface-v1 'added-fn) #t))
+              (test-assert "v3 rollback preserves pub-keep export"
+                           (and (module-local-variable iface-v1 'pub-keep) #t)))
+            ;; v4 dynamic set-current-module away from target module refused & rolled back
+            (write-text-file
+             drop-f
+             "(define-module (gm-adv-drop) #:export (keep))\n(define keep 1)\n(set-current-module (resolve-module '(guile-user)))\n")
+            (let ((r-v4 (image-reload-module! img '(gm-adv-drop))))
+              (test-assert "v4 switched-module reload refused" (err? r-v4))
+              (test-equal "v4 switched-module errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-v4)))
+              (test-assert "v4 rollback preserves public interface eq?"
+                           (eq? iface-v1 (module-public-interface mod-v1)))
+              (test-assert "v4 rollback preserves pub-keep export"
+                           (and (module-local-variable iface-v1 'pub-keep) #t))))
+
+          ;; Per-module Fibers serialization + io-pool compatibility + concurrent distinct modules
+          (let ((trace-mod (resolve-module '(gm-adv-trace-box)))
+                (trace-box (make-atomic-box '())))
+            (module-use! trace-mod (resolve-interface '(guile)))
+            (unless (module-public-interface trace-mod)
+              (set-module-public-interface! trace-mod (make-module)))
+            (module-define! trace-mod 'record-trace!
+                            (lambda (tag)
+                              (let lp ()
+                                (let ((cur (atomic-box-ref trace-box)))
+                                  (unless (eq? (atomic-box-compare-and-swap! trace-box cur (cons tag cur)) cur)
+                                    (lp))))))
+            (module-export! trace-mod '(record-trace!))
+            (write-text-file
+             serial-f
+             (string-append
+              "(define-module (gm-adv-serial)\n"
+              "  #:use-module (fibers timers)\n"
+              "  #:use-module (gm-adv-trace-box)\n"
+              "  #:export (v))\n"
+              "(record-trace! 'enter)\n"
+              "(sleep 0.025)\n"
+              "(record-trace! 'exit)\n"
+              "(define v 7)\n"))
+            (write-text-file
+             other-f
+             "(define-module (gm-adv-other-par) #:export (w))\n(define w 11)\n")
+            (run-fibers
+             (lambda ()
+               (let ((ch1 (make-channel))
+                     (ch2 (make-channel))
+                     (ch3 (make-channel)))
+                 (spawn-fiber (lambda () (put-message ch1 (image-reload-module! img '(gm-adv-serial)))))
+                 (spawn-fiber (lambda () (put-message ch2 (image-reload-module! img '(gm-adv-serial)))))
+                 (spawn-fiber (lambda () (put-message ch3 (image-reload-module! img '(gm-adv-other-par)))))
+                 (let ((r1 (get-message ch1))
+                       (r2 (get-message ch2))
+                       (r3 (get-message ch3)))
+                   (test-assert "concurrent reload 1 ok" (ok? r1))
+                   (test-assert "concurrent reload 2 ok" (ok? r2))
+                   (test-assert "concurrent distinct module reload ok" (ok? r3))
+                   (test-equal "same-module reloads strictly serialized (non-interleaved)"
+                               '(enter exit enter exit)
+                               (reverse (atomic-box-ref trace-box)))))
+               ;; Reload using #:pool inside Fibers
+               (with-io-pool
+                (lambda (p)
+                  (let ((rp (image-reload-module! img '(gm-adv-other-par) #:pool p)))
+                    (test-assert "image-reload-module! with #:pool ok" (ok? rp))))))
+             #:parallelism 2 #:hz 100 #:drain? #f)))
         #:unwind? #t)
       (set! %load-path old-lp)
       (rm-rf-temp! tmp-dir))))

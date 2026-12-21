@@ -4230,8 +4230,164 @@ What Changed
       active-evals immediately.
       • Instead of an unconditional 25 ms grace window for all evals, only grant the grace window if user code actually read (current-eval-cancel-operation) (e.g., flip a coop-flag atomic box inside a
       wrapper/getter or track cooperative registration); otherwise abort immediately on first in-thunk resume after cancel-box is set.
+***** Fix Plan
+1. Cooperative cancellation result flip (PROBE-COOP-LATE-AWAIT): eval-handle-interrupt! skips eval-handle-seal-
+  interrupted! when coop-used-box is #t, while eval-handle-operation seals 'interrupted immediately on cancel-cond.
+  Result: an interrupted cooperative eval returns (err 'interrupted) if a waiter is already blocked in eval-handle-
+  await (as in scm/guixmacs/repl.scm:695), but flips to (ok '(coop-ok)) while eval-handle-interrupted? is #t if
+  awaited after the cleanup handler finishes.
+  2. Abandoned cooperative eval stays done? = #f (PROBE-COOP-ABANDONED): If an eval calls (current-eval-cancel-
+  operation) and later blocks on (sleep 60) without selecting on it, interrupting without calling eval-handle-await
+  leaves (eval-handle-done? h) as #f indefinitely.
+  3. False eval-handle-interrupted? on completed handles (PROBE-DONE-THEN-INT): Calling eval-handle-interrupt! on
+  an already-completed (ok ...) handle still sets cancel-box (scm/guixmacs/image.scm:838), causing eval-handle-
+  interrupted? to report #t even though the committed result is (ok ...).
+  4. Form-boundary side effects & object-table leaks after interrupt (PROBE-FORM-BOUNDARY): Cancellation is only
+  checked inside dynamic-wind's in-thunk on fiber resume (scm/guixmacs/image.scm:967-974). If a non-cooperative
+  multi-form eval is interrupted without yielding between forms (or on a parallel scheduler thread before the next
+  preemption tick), image-eval-region still reads, compiles, and executes subsequent forms and calls register-
+  outcome-values! into <live-image>'s object table after done-box is already sealed 'interrupted.
+  5. Secondary — single-slot %image-eval-cleanup-box clobber: image-eval-region overwrites a single thunk in
+  cleanup-box, so a nested synchronous image-eval-region inside image-eval-async drops the outer eval's cleanup-
+  ports! handler on abort.
+  6. Secondary — <eval-handle> summary label: scm/guixmacs/inspect.scm:1062-1065 checks eval-handle-done? before
+  eval-handle-interrupted?, so an immediately-sealed interrupted handle renders as "(done)" instead of
+  "(interrupted)".
+  ──────
+  Fix Plan
 
-2. Cancelled blocking evals leak permanently in image-active-evals and never mark eval-handle-done?
+  1. Unify write-once sealing and truthful state predicates in scm/guixmacs/image.scm:811-867
+  • Add helper (eval-result-interrupted? res) checking (and (err? res) (eval-error? (err-error res)) (eq? (eval-
+  error-kind (err-error res)) 'interrupted)).
+  • Update eval-handle-interrupted?:
+      • Read done-box first. If non-#f, return (eval-result-interrupted? done). Only fall back to (and (atomic-box-
+      ref cancel-box) #t) while done-box is still #f.
+      • Guarantee: an already-completed (ok ...) or (err 'runtime-error) handle never flips to interrupted? = #t if
+      interrupted afterwards.
+  • Update eval-handle-seal-interrupted!:
+      • Fast-path read of done-box before allocating make-interrupted-error; if empty, CAS #f -> ie; always
+      (signal-condition! done-cond) after done-box is non-#f; return (or prev ie).
+  • Update eval-handle-interrupt!:
+      • Fast path: if done-box already holds a non-interrupted result, return #t without touching cancel-box or
+      cancel-cond.
+      • Otherwise:
+          1. CAS cancel-box #f -> (monotonic-ns) first (so any resuming/checkpointing worker immediately observes
+	  cancellation).
+	  2. Unconditionally call (eval-handle-seal-interrupted! handle) (regardless of coop-used-box) so done-box
+	  is strictly write-once and eval-handle-done? becomes #t immediately for both cooperative and non-
+	  cooperative evals.
+	  3. If (eval-result-interrupted? final) (i.e., interrupt won the race or was already committed): remove id
+	  from live-image-active-evals-table under live-image-lock (idempotent with finish!), and call (signal-
+	  condition! cancel-cond) to wake any cooperative current-eval-cancel-operation handler.
+  • Simplify eval-handle-operation (scm/guixmacs/image.scm:848-859):
+      • Since every terminal transition (finish! and eval-handle-interrupt!) writes done-box via CAS before
+      signalling done-cond, eval-handle-operation becomes a single (wrap-operation (wait-operation done-cond)
+      (lambda () (atomic-box-ref done-box))) — eliminating the choice-operation race between done-cond and cancel-
+      cond (and drop the now-unused choice-operation from #:autoload (fibers operations) at
+      scm/guixmacs/image.scm:25-27).
+
+  2. Enforce conditional grace window + form-boundary/EOF checkpoints in scm/guixmacs/image.scm:137-145 and
+  scm/guixmacs/image.scm:700-789 / scm/guixmacs/image.scm:932-990
+  • Keep current-eval-cancel-operation reading %image-cancel-cell ((cons (wait-operation cancel-cond) coop-used-
+  box)) and flipping coop-used-box to #t only when user code actually requests the cancel operation.
+  • Add private parameters %image-eval-abort-check (default #f) and %image-eval-eof-cancel-check (default #f) — or
+  a single cell/pair bound inside image-eval-async:
+      • check-cancel-abort!: if cancel-box is non-#f and either (not (atomic-box-ref coop-used-box)) or (>= (-
+      (monotonic-ns) cns) %cancel-preempt-grace-ns), call (abort-to-prompt cancel-tag 'interrupted).
+      • check-eof-cancel!: if (atomic-box-ref cancel-box) is non-#f, call (abort-to-prompt cancel-tag 'interrupted)
+      (at EOF, all forms and any cooperative cleanup handlers have already finished, so aborting skips register-
+      outcome-values! and avoids registering discarded values in <live-image>).
+  • In image-eval-async:
+      • Call (check-cancel-abort!) in dynamic-wind's in-thunk.
+	• Parameterize %image-eval-abort-check and %image-eval-eof-cancel-check around image-eval-region.
+      • Remove the duplicate (finish! err-res) inside the outer with-exception-handler (scm/guixmacs/image.scm:956),
+      relying on the single (finish! res) at scm/guixmacs/image.scm:989.
+  • In image-eval-region's form loop (scm/guixmacs/image.scm:743-768):
+      • Call (when abort-check (abort-check)) at the top of each form iteration (before read-syntax) and right
+      before (call-with-values thunk ...) (so a non-cooperative eval interrupted during read/compile never executes
+      the compiled thunk).
+      • On EOF, call (when eof-check (eof-check)) before register-outcome-values!.
+      • Note: prompt abort to cancel-tag cleanly unwinds save-module-excursion and parameterize without triggering
+      with-exception-handler or debugger-hook.
+  • Make %image-eval-cleanup-box hold a list of cleanup thunks (initialized to '() in image-eval-async):
+      • Push cleanup-ports! via CAS on entry to image-eval-region; remove via CAS (delq cleanup-ports! cur) inside
+      cleanup-ports! (O(1) at depth 1, no leak in loops); run-cleanup! swaps to '() and invokes every registered
+      cleanup thunk on abort or finish!.
+
+  3. Fix <eval-handle> summary ordering in scm/guixmacs/inspect.scm:1062-1065
+
+  • Swap the cond order to check (eval-handle-interrupted? val) before (eval-handle-done? val) so interrupted
+  handles report "interrupted" while completed handles report "done".
+  4. Expand regression tests in tests/test-image.scm and tests/test-inspect.scm
+  • In tests/test-image.scm:574-618 (Group 10):
+      • Run PROBE-D ((sleep 0.005) (define side-effect 'BOOM) 999) under both #:parallelism 1 and #:parallelism 2,
+      asserting both awaits return 'interrupted, side-effect is unbound, and image-recent-objects is empty.
+      • Add CPU-spin cessation test (atomic counter stops incrementing after eval-handle-interrupt! rather than
+      merely checking eval-handle-done?).
+      • Add form-boundary test (PROBE-FORM-BOUNDARY): form 1 interrupts handle -> form 2 (define side-effect 'BOOM)
+      does not run and image-recent-objects stays empty.
+      • Add cooperative cancellation tests:
+	  • Cooperative handler runs cleanup ('coop-canceled received on channel), and awaiting after cleanup
+	  completes still returns (err 'interrupted) (no flip to (ok 'canceled)), with 0 leaked objects.
+	  • Cooperative eval that reads (current-eval-cancel-operation) then ignores it in (sleep 60) still marks
+	  eval-handle-done? = #t and clears image-active-evals immediately upon eval-handle-interrupt! without
+	  calling eval-handle-await.
+	  • Cooperative eval that exceeds the 25 ms grace window in a CPU loop is force-preempted (counter stops
+	  incrementing).
+      • Add completed-handle truthfulness check: interrupting an already-completed (ok 123) handle preserves (ok
+      123) and keeps (eval-handle-interrupted? h) as #f.
+      • Add nested image-eval-region inside interrupted image-eval-async check (outer capture ports deactivated
+      cleanly).
+  • In tests/test-inspect.scm:
+      • Assert describe on an interrupted <eval-handle> reports "interrupted" in summary and (done? . #t) /
+      (interrupted? . #t) in meta, while a completed handle reports "done" and (interrupted? . #f).
+
+
+  5. Verification
+
+  Run full rebuild + test suite in both Guile cells (ensuring zero -Warity-mismatch, -Wunbound-variable, -Wunused-
+  variable, -Wshadowed-toplevel warnings and fresh build/core.go):
+
+  • guix shell -L guix -D guixmacs -- sh -c 'make clean && make all && make check-invariants check-unit check-image
+  check-inspect check-repl'
+  • guix shell -L guix -D guixmacs-whippet -- sh -c 'make clean && make all && make check-invariants check-unit
+  check-image check-inspect check-repl'
+***** Changes Made
+  • **scm/guixmacs/image.scm**
+      • Write-once sealing & truthful status (L811-L885):
+          • Added eval-result-interrupted? and eval-handle-remove-active!.
+	  • Updated eval-handle-interrupted? to inspect done-box first so interrupting an already-completed handle
+	  preserves (ok ...) and keeps eval-handle-interrupted? #f.
+	  • Updated eval-handle-seal-interrupted! with a fast-path check on done-box before allocating make-
+	  interrupted-error, CAS-sealing done-box and signalling done-cond.
+	  • Updated eval-handle-interrupt! to skip mutating already-completed non-interrupted handles; otherwise
+	  CAS cancel-box, unconditionally seal done-box (regardless of coop-used-box), remove the handle from
+	  active-evals, and signal cancel-cond.
+	  • Simplified eval-handle-operation to wait solely on done-cond (removing the choice-operation race and
+	  unused choice-operation autoload).
+      • Conditional grace window, form-boundary/EOF checkpoints & stacked cleanup (L137-L148, L700-L795,
+      L945-L1025):
+          • Added %image-eval-abort-check and %image-eval-eof-cancel-check parameters wired from image-eval-async
+	  into image-eval-region's form loop (before read-syntax, before invoking each compiled thunk, and before
+	  register-outcome-values! at EOF).
+	  • Non-cooperative evals abort immediately on resume or form boundary; cooperative evals (that read
+	  current-eval-cancel-operation) retain the 25 ms grace window before forced preemption while still
+	  skipping orphaned object-table registration at EOF.
+	  • Converted %image-eval-cleanup-box to a CAS-managed list of cleanup thunks (push on entry, remove on
+	  exit, drain on abort/finish!) so nested image-eval-region calls do not clobber outer port cleanup.
+	  • Removed the duplicate (finish! err-res) inside image-eval-async's outer exception handler.
+
+  • **scm/guixmacs/inspect.scm:1062-1065**: Checked eval-handle-interrupted? before eval-handle-done? in the <eval-
+  handle> describer so interrupted handles report "(interrupted)" rather than "(done)".
+  • **tests/test-image.scm:473-735**: Added regression coverage for PROBE-D under both #:parallelism 1 and
+  #:parallelism 2 (including 0 leaked objects), non-cooperative CPU spin cessation, PROBE-FORM-BOUNDARY,
+  cooperative late-await consistency, abandoned cooperative sleep 60, cooperative grace-window-exceeded preemption,
+  completed-handle interrupted? = #f, and nested image-eval-region abort cleanup.
+  • **tests/test-inspect.scm:6-10**, **tests/test-inspect.scm:707-728**: Added missing (srfi srfi-9 gnu) import for
+  set-record-type-printer! and added tests verifying describe on interrupted vs completed <eval-handle>.
+  
+
+*** 2. Cancelled blocking evals leak permanently in image-active-evals and never mark eval-handle-done?
 
   • Where: scm/guixmacs/image.scm:703-707, scm/guixmacs/image.scm:786-795
   • Live probe (PROBE-E): Cancelling (sleep 60) and awaiting eval-handle-await returned 'interrupted, then 50 ms later:
@@ -4240,6 +4396,30 @@ What Changed
   handle remains in image-active-evals (and ,evals / eval/list over RPC) for 60 s or forever in a long-running daemon.
   • Fix: Remove the handle from active-evals on interrupt (or track state 'running / 'cancelling / 'done explicitly and prune cancelled handles from active-evals as soon as the caller's cancellation commits,
   while keeping finish! idempotent).
+
+  Changes Made
+
+  • **scm/guixmacs/image.scm**
+      • Immediate active-evals pruning (eval-handle-remove-active!) and write-once done-box sealing (eval-handle-
+      seal-interrupted!) on eval-handle-interrupt! were already in place from Fix #1, with finish! remaining
+      idempotent.
+      • Closed the remaining capture-port & buffer leak on permanently blocked/abandoned evals (L137-L141,
+      L212-L229, L610-L619, L690-L745, L870-L920, L985-L1060):
+	  • Added thread-safe detach! to image-make-capture-port (flips active-box to #f and clears chunks/used
+	  under lock without touching Guile ports cross-thread), and had deactivate! delegate to detach! after
+	  force-output so completed evals also release captured buffers.
+	  • Added detach-box to <eval-handle> and %image-eval-detach-box registration in image-eval-region (with
+	  CAS push/pop mirroring %image-eval-cleanup-box).
+	  • Called eval-handle-detach-ports! inside eval-handle-interrupt! once 'interrupted commits, so even
+	  fibers blocked indefinitely on (sleep 60) or (get-message (make-channel)) immediately drop capture
+	  buffers and forward escaped background-fiber writes to outer stdout/stderr/warnings.
+
+  • **tests/test-image.scm:680-736**: Added regression tests for PROBE-E ((sleep 60) checked 50 ms after interrupt,
+  verifying done?, interrupted?, image-active-evals, and image-lookup-eval), permanently blocked (get-message
+  (make-channel)) (including background-fiber stdout forwarding via detach!), and idempotent double-interrupt
+  followed by delayed wakeup finish!.
+  • **tests/test-repl.scm:588-598**: Added RPC cancellation of abandoned (get-message (make-channel)) and asserted
+  (repl-client-eval-list c) (eval/list) returns '() after cancelling blocked evals.
   ──────
   High Findings
 3. Path traversal in image-reload-module! escapes %load-path
@@ -4248,6 +4428,103 @@ What Changed
   arbitrary Scheme code outside %load-path (traversal-result=#t). A symbol containing #\nul also bypasses validation and throws an unexpected error in string->os-path.
   • Impact: (guixmacs repl) exposes module/reload directly over RPC, turning this into arbitrary file loading outside %load-path.
   • Fix: Validate every symbol in mod-name inside module-name->rel-path: reject empty names, ".", "..", any segment containing / or \x00.
+
+  fix plan
+  urrent State & Audit of Finding #3
+  The uncommitted changes in scm/guixmacs/image.scm:1212-1230 already add image-valid-module-segment? and update
+  module-name->rel-path to reject empty segments, ".", "..", /, and #\nul, returning (err <kernel-error GM_EINVAL>)
+  in image-reload-module! (image.scm:1313-L1317).
+  However, auditing all module-name resolution paths across scm/ uncovered a critical live traversal bypass in
+  resolve-module callers plus several hardening and test gaps:
+  1. Same traversal escape via Guile's (resolve-module '(.. escape)) autoload: Live-verified in Guile: calling
+  (resolve-module (list (string->symbol "..") 'escape)) with %load-path containing /tmp/.../sub autoloads and
+  executes /tmp/.../escape.scm outside %load-path. Both of the following paths currently accept unvalidated module
+  name segments and pass them directly to (resolve-module ...):
+      • assert-module-spec / resolve-target-module in scm/guixmacs/image.scm:274-278 and
+      scm/guixmacs/image.scm:625-634 (affecting image-eval-region, image-eval-string, image-eval-async, image-load-
+      file, image-eval-file-region).
+      • repl-mod-name-list? / repl-resolve-session-module in scm/guixmacs/repl.scm:137-145 (affecting RPC
+      module/set, eval/region, eval/file-region, file/load, module/reload, inspect/*, and local REPL ,m / ,reload).
+  2. RPC module/reload boundary validation: Because repl-mod-name-list? only checks symbol?, invalid segments (..,
+  ., "", /, #\nul) pass RPC parameter validation in repl-handle-module-reload! (scm/guixmacs/repl.scm:769-770) and
+  fall through to RPC_ERR_RELOAD_FAILED instead of RPC_ERR_INVALID_PARAMS (-32602).
+  3. Defensive gaps in module-name->rel-path and error formatting:
+      • module-name->rel-path (scm/guixmacs/image.scm:1221-1230) uses (every image-valid-module-segment? mod-name)
+      without (pair? mod-name), so an empty list '() would yield ".scm" if called directly.
+      • The GM_EINVAL error message at scm/guixmacs/image.scm:1317 formats raw mod-name with ~s unbounded; using
+      safe-value-repr bounds oversized hostile symbol names.
+  4. Incomplete test coverage: tests/test-image.scm:901-903 only tests (.. escape) on image-reload-module! and does
+  not verify "", ".", interior "..", "/", #\nul, non-execution of escape.scm, image-eval-region / resolve-target-
+  module traversal refusal, or RPC module/reload / module/set traversal refusal.
+  (Note: we intentionally do not reject symlinks whose canonical target lies outside %load-path, because Guix
+  profiles populate %load-path with symlinks into /gnu/store/....)
+  ──────
+  Fix Plan
+  1. Harden module-segment validation in scm/guixmacs/image.scm
+
+  • Move image-valid-module-segment? up next to module-name-list? (scm/guixmacs/image.scm:255-279):
+      • Reject non-symbols, empty strings (""), ".", "..", any segment containing #\/, and any segment containing
+      #\nul.
+  • Keep module-name-list? checking (and (list? x) (not (null? x)) (every symbol? x)) so image-reload-module!
+  preserves its distinction between structural type errors (&assertion) and invalid segment names ((err <kernel-
+  error GM_EINVAL>)).
+  • Tighten assert-module-spec (scm/guixmacs/image.scm:274-278) so list module specs must also satisfy (every
+  image-valid-module-segment? mod) — blocking (resolve-module '(.. escape)) autoload traversal in image-eval-region,
+  image-eval-string, image-eval-async, image-load-file, and image-eval-file-region.
+  • Tighten module-name->rel-path (scm/guixmacs/image.scm:1221-1230) to require (and (pair? mod-name) (every image-
+  valid-module-segment? mod-name) ...).
+  • Bound the GM_EINVAL message in image-reload-module! (scm/guixmacs/image.scm:1315-1317) with (safe-value-repr
+  mod-name).
+
+  2. Harden RPC & REPL module-name validation in scm/guixmacs/repl.scm
+  • Add repl-valid-module-segment? (same rules: non-empty, not ".", not "..", no #\/, no #\nul) and require it
+  inside repl-mod-name-list? (scm/guixmacs/repl.scm:137-138).
+  • This rejects traversal/NUL module names up front with RPC_ERR_INVALID_PARAMS (-32602) across module/reload,
+  module/set, eval/region, eval/file-region, file/load, inspect/*, and local REPL ,m / ,reload — preventing repl-
+  resolve-session-module (scm/guixmacs/repl.scm:140-145) from ever calling (resolve-module ...) on traversal paths.
+
+  3. Expand regression tests
+
+  • In **tests/test-image.scm:881-923** (Group 10 item 9):
+      • Make escape.scm define a canary binding (e.g., (define-module (.. escape)) (set-car! canary #t) or top-
+      level file side effect via a temp marker file) and assert the marker is never created.
+      • Test image-reload-module! refuses all bad segment classes with (err <kernel-error GM_EINVAL>) (never
+      throwing an unhandled exception):
+	  • Leading ..: (list (string->symbol "..") 'escape)
+	  • Interior ..: (list 'sub (string->symbol "..") 'escape)
+	  • Dot .: (list (string->symbol ".") 'gm-adv-drop)
+	  • Empty segment "": (list (string->symbol "") 'gm-adv-drop) and (list (string->symbol ""))
+	  • Embedded / & absolute path: (list (string->symbol "../escape")) and (list (string->symbol
+	  "/etc/passwd"))
+	  • Embedded #\nul: (list (string->symbol "foo\x00bar"))
+      • Test image-eval-region and image-eval-async reject #:module (list (string->symbol "..") 'escape) and
+      #:module (list (string->symbol "a\x00b")) with &assertion and do not autoload escape.scm.
+  • In **tests/test-repl.scm:529-550**:
+      • Verify RPC repl-client-reload-module! and repl-client-set-module! reject traversal/slash/empty/NUL module
+      names ('(.. escape), '(.), '(""), '(a/b), (list (string->symbol "a\x00b"))) with RPC_ERR_INVALID_PARAMS and
+      never execute an out-of-%load-path escape.scm.
+
+**** Changes Made
+
+  • **scm/guixmacs/image.scm**
+      • Moved image-valid-module-segment? next to module-name-list? (L255-L268), rejecting non-symbols, "", ".", ".
+      .", /, and #\nul.
+      • Tightened assert-module-spec (L284-L291) so image-eval-region, image-eval-string, image-eval-async, image-
+      load-file, and image-eval-file-region reject traversal/NUL module names with &assertion before resolve-
+      target-module can autoload via (resolve-module ...).
+      • Tightened module-name->rel-path (L1225-L1235) to require (pair? mod-name) in addition to (every image-
+      valid-module-segment? mod-name), and bounded the GM_EINVAL message in image-reload-module! (L1321-L1323) via
+      safe-value-repr.
+  • **scm/guixmacs/repl.scm:137-147**: Added repl-valid-module-segment? and enforced it in repl-mod-name-list?,
+  rejecting traversal/empty/dot/slash/NUL module names at the RPC and local REPL boundary with
+  RPC_ERR_INVALID_PARAMS before repl-resolve-session-module or image-reload-module! can run.
+  • **tests/test-image.scm:881-958**: Added canary-backed tests confirming image-reload-module! refuses leading ..,
+  interior .., ., empty segments, relative/absolute /, and embedded #\nul with GM_EINVAL; image-eval-region and
+  image-eval-async refuse traversal/NUL #:module specs with &assertion; and out-of-%load-path escape.scm is never
+  executed.
+  • **tests/test-repl.scm:408-423**, **tests/test-repl.scm:552-584**: Added canary-backed RPC tests confirming
+  module/reload and module/set reject .., ., empty, /, and #\nul module names with RPC_ERR_INVALID_PARAMS and never
+  execute rpc-escape.scm.
 
 4. Unbounded exception messages & stdout/stderr capture cause OOM and break the 4 MiB RPC wire limit
   • Where: scm/guixmacs/image.scm:428-444, scm/guixmacs/image.scm:574-576
@@ -4259,6 +4536,121 @@ What Changed
   • Fix:
       • Pre-sanitize/truncate irritants (or bound the formatted message to e.g. 4 KiB using a bounded output port / truncated safe-value-repr).
       • Back out-port / err-port / warn-port with a soft bounded capture port (e.g., 1 MiB default cap, configurable via #:max-output-bytes, appending "\n...[output truncated]" once full).
+
+      Current State & Audit of Finding #4
+  The uncommitted working tree in scm/guixmacs/image.scm already adds image-truncate-str, image-sanitize-irritant,
+  %image-max-error-msg-chars (4096), %image-default-max-output-bytes (1 MiB), and image-make-capture-port (#:max-
+  output-bytes).
+  However, live probing against the current implementation uncovered five real remaining bugs/gaps that can still
+  OOM, freeze CPU, or break the 4 MiB RPC wire limit (%wire-max-body-bytes = 4194304):
+  1. Capture ports count characters instead of UTF-8 bytes (live-verified): image-make-capture-port bounds used by
+  character count. Evaluating (display (make-string 1100000 #\x1F600)) with default max-output-bytes = 1048576
+  captured 1,048,598 chars = 4,194,326 UTF-8 bytes — exceeding the 4 MiB wire cap from stdout alone.
+  2. S-exp wire escaping + 3 streams can still exceed the 4 MiB RPC cap: Even with UTF-8 byte caps, 1 MiB of " (\",
+  2×) or #\nul (\x00;, 5×) on stdout, or filling all 3 streams (stdout + stderr + warnings = 3 MiB raw), expands
+  past %wire-max-body-bytes in repl-eval-outcome->wire / repl-eval-error->response, causing repl-safe-encode-
+  response to fail over to -32603.
+  3. Bignum / huge-symbol / huge-msg / huge-origin DoS in format-guile-exception & safe-value-repr (live-verified):
+      • image-sanitize-irritant passes number? and symbol? through untruncated. (error "num ~a" (expt 10 100000))
+      froze for >10 seconds (O(N²) decimal conversion inside format + truncated-print in safe-value-repr), and huge
+      symbols ((string->symbol (make-string 1000000 #\S))), huge msg strings, huge origin values, or 100k-element
+      irritant lists allocate megabytes before final truncation.
+  4. Capture-port chunk assembly & prefix-order edge cases:
+      • get-text! uses (apply string-append (reverse chunks)), pushing every chunk onto the VM stack (risky if a
+      loop writes 1-char chunks) and allocating an extra reversed list.
+      • If a multi-byte character exceeds remaining max-bytes when used < max-bytes, truncated? must lock out
+      subsequent smaller writes so output is never reordered after truncation.
+  5. Inconsistent #:max-output-bytes API: image-eval-region, image-eval-string, and image-eval-async accept #:max-
+  output-bytes, whereas image-load-file, image-eval-file-region, and image-reload-module! do not forward it.
+  ──────
+  Fix Plan
+
+  1. Harden safe-value-repr & format-guile-exception in scm/guixmacs/image.scm:375-497
+
+  • Add O(1) huge-number guards (%image-max-exact-int-bits = 1024) to a helper image-huge-number-repr:
+      • Exact integer with (> (integer-length val) 1024) → "#<bignum N-bit>"
+      • Exact non-integer rational with numerator or denominator integer-length > 1024 → "#<big-rational>"
+      • Apply in both safe-value-repr (before truncated-print, preventing stack-frame local capture from freezing
+      on bignums) and image-sanitize-irritant.
+  • Tighten image-sanitize-irritant (scm/guixmacs/image.scm:471-476):
+      • Cap symbols > 256 chars (image-truncate-str (symbol->string val) 256), strings > 256 chars, huge
+      bignums/rationals in O(1), and compound values via safe-value-repr.
+  • Tighten format-guile-exception (scm/guixmacs/image.scm:478-496):
+      • Bound origin to 120 chars (via image-truncate-str / safe-value-repr).
+      • Bound msg to %image-max-error-msg-chars (4096) before calling format.
+      • Cap sanitized irrs list to at most %image-max-error-irritants (64) items.
+      • Truncate final message cleanly to %image-max-error-msg-chars.
+  2. Make image-make-capture-port strictly UTF-8 byte-bounded & stack-safe in scm/guixmacs/image.scm:589-635
+  • Add O(1) image-char-utf8-bytes helper (< #x80 -> 1, < #x800 -> 2, < #x10000 -> 3, else 4) and image-join-rev-
+  chunks (single-pass make-string + string-copy! — O(N) time, O(1) VM stack depth even for 1M 1-char chunks, zero
+  extra imports).
+  • In the custom port write callback:
+      • Guard with (and (not truncated?) (< used max-bytes)) so once truncated (including when a multi-byte char
+      doesn't fit), all subsequent writes return in O(1) without reordering or scanning str.
+      • Advance character-by-character up to (+ start count) while (+ used (image-char-utf8-bytes ch)) <= max-bytes,
+      slice (substring str start end) once, and set truncated? = #t if end < (+ start count).
+      • Guarantees (bytevector-length (string->utf8 base)) <= max-bytes and never splits a UTF-8 codepoint.
+  • Add optional #:max-output-bytes %image-default-max-output-bytes (validated with exact-pos-int?) to image-load-
+  file, image-eval-file-region, and image-reload-module!, forwarding it to image-eval-region.
+
+  3. Guarantee RPC eval responses stay safely under the 4 MiB wire cap in scm/guixmacs/repl.scm:488-533
+
+  • Add a fast repl-bound-wire-string helper (e.g., %repl-max-wire-output-bytes = 1048576 per stream, counting
+  exact S-exp write-escaped UTF-8 bytes: \"/\\ = 2 bytes, control chars < 32 or 127 = 5 bytes \xNN;, else UTF-8
+  byte length) appending "\n...[output truncated]" if exceeded.
+  • Apply repl-bound-wire-string to stdout, stderr, and warnings in repl-eval-outcome->wire and repl-eval-error-
+  >response, so even 3 simultaneous 1 MiB streams filled with quotes, control chars, or 4-byte emojis always encode
+  cleanly under %wire-max-body-bytes (4 MiB) without falling back to -32603.
+
+  4. Expand regression tests
+
+	• In **tests/test-image.scm:820-835** (Group 10 item 4):
+      • Keep existing huge-string irritant (PROBE-A2) & ASCII #:max-output-bytes 256 tests.
+	• Add huge-symbol irritant, huge-bignum irritant (expt 10 100000) (verifying bounded message + fast
+      completion, no freeze), huge-message string (error (make-string 100000 #\M)), and huge-origin tests.
+      • Add 4-byte UTF-8 emoji capture cap test: #:max-output-bytes 20 with (make-string 100 #\x1F600) asserts
+      captured prefix has exact UTF-8 byte length <= 20 (5 emojis = 20 bytes), truncated notice present, and no
+      subsequent smaller ASCII write leaks past truncation (#:max-output-bytes 5 writing "abc" then "😀" then "z"
+      produces "abc\n...[output truncated]").
+      • Add runaway output loop test under image-eval-async ((let loop () (display "AAAA") (loop)) with #:max-
+      output-bytes 1024) interrupted cleanly with bounded eval-error-stdout.
+      • Add #:max-output-bytes validation/forwarding check on image-load-file / image-eval-file-region / image-
+      reload-module!.
+	• In **tests/test-repl.scm**:
+      • Add RPC eval/region tests verifying:
+          • PROBE-A2 (+ (make-string 1000000 #\Z) 1) returns structured RPC_ERR_EVAL_RUNTIME (NOT -32603!) with
+	  bounded message;
+	  • Printing 1.2 MiB	of " or 4-byte UTF-8 emojis to stdout AND stderr over RPC eval/region returns (ok ...)
+	  cleanly within the 4 MiB wire frame limit (NOT -32603!) with [output truncated].
+           Changes Made
+  • **scm/guixmacs/image.scm**
+      • O(1) bignum/rational/complex & nested repr hardening (L127-L133, L394-L456):
+	  • Added image-huge-number-repr (> 1024-bit exact integers, rationals, and complex numbers) and
+	  depth/breadth-bounded image-scrub-for-repr inside safe-value-repr, preventing O(N²) decimal conversion
+	  freezes when formatting huge bignums or irritant lists containing them.
+	  • Hardened image-sanitize-irritant, added image-sanitize-origin (120 chars) and image-take-at-most (64
+	  irritants), and truncated raw msg to 4096 chars before format inside format-guile-exception (L520-L574).
+      • Strict UTF-8 byte-bounded, stack-safe capture ports & #:max-output-bytes forwarding (L660-L735,
+      L1250-L1480):
+          • Added image-char-utf8-bytes and O(1)-stack image-join-rev-chunks (make-string + string-copy!).
+	  • Updated image-make-capture-port to measure exact UTF-8 bytes without splitting multi-byte codepoints
+	  and lock out further writes once truncated? is #t (preserving prefix order and O(1) discard on runaway
+	  loops).
+          • Added validated #:max-output-bytes forwarding to image-load-file, image-eval-file-region, and image-
+	  reload-module!.
+
+  • **scm/guixmacs/repl.scm:497-566**, **scm/guixmacs/repl.scm:825-835**: Added repl-char-wire-bytes and repl-
+  bound-wire-string (%repl-max-wire-output-bytes = 1048576 escaped wire bytes per stream) across repl-eval-outcome-
+  >wire, repl-eval-error->response, and repl-handle-module-reload! so multi-stream quoted/control-char/4-byte-UTF-8
+  output stays safely under the 4 MiB %wire-max-body-bytes cap.
+  • **tests/test-image.scm:818-935**: Added regression tests for huge symbols, huge bignums (both nested error and
+  direct scm-error irritants, < 500 ms), huge rationals, huge messages/origins, 4-byte UTF-8 emoji byte caps, post-
+  truncation lockout ordering, finite small-write loops on error, infinite runaway async output loops, and #:max-
+  output-bytes validation on file/reload APIs.
+  • **tests/test-repl.scm:579-600**: Added RPC tests verifying PROBE-A2 returns RPC_ERR_EVAL_RUNTIME (not -32603)
+  and simultaneous 1.1M escaped-quote stdout + 1.1M 4-byte emoji stderr returns (ok ...) cleanly within the 4 MiB
+  wire limit.
+  
 5. image-reload-module! never removes dropped exports (removed-exports is always '()) and accepts mismatched files
 
   • Where: scm/guixmacs/image.scm:988-1048
@@ -4273,6 +4665,49 @@ What Changed
       while preserving eq? identity of the module and its public interface — noting module-remove! on the public interface removes stale exports cleanly without breaking existing importers' module object
       references).
       • Also serialize concurrent reloads of the same mod-name (per-module lock or reload-in-progress guard) so two fibers don't interleave form evaluation inside the same module.
+
+5. image-reload-module! never removes dropped exports (removed-exports is always '()) and accepts mismatched files
+
+  • Where: scm/guixmacs/image.scm:988-1048
+  • Live probes (PROBE-F, PROBE-M):
+      • PROBE-F: Reloading (adv-rm) after removing drop from #:export returned prev=(drop keep) cur=(drop keep) removed=() — drop remained permanently exported! Guile's define-module only adds exports to an
+      existing module-public-interface, never removing stale ones.
+      • PROBE-M: Reloading (claimed-mod) when claimed-mod.scm contained only (define just-a-script 42) (no define-module) returned (ok <reload-report>) and recorded (claimed-mod) in live-image-reloads even
+      though (resolve-module '(claimed-mod) #f #:ensure #f) was still #f.
+  • Fix:
+      • Verify the file declares/targets mod-name (check (equal? (eval-outcome-module-name outcome) mod-name) or pre-scan for define-module matching mod-name).
+      • To genuinely reconcile removed exports (and make reload-report-removed-exports real), compute the new file's declared exports (or clear/re-sync module-public-interface against the reloaded declaration
+      while preserving eq? identity of the module and its public interface — noting module-remove! on the public interface removes stale exports cleanly without breaking existing importers' module object
+      references).
+      • Also serialize concurrent reloads of the same mod-name (per-module lock or reload-in-progress guard) so two fibers don't interleave form evaluation inside the same module
+
+      Changes Made
+  • **scm/guixmacs/image.scm**
+      • Fibers-safe per-module reload gate (L155-L174, L320-L345, L1429-L1479):
+	  • Replaced the global OS reload-lock mutex (which unlocked across Fibers suspensions via dynamic-wind and
+	  serialized unrelated modules) with reload-active (per-mod-name hash table) and reload-cvar, preserving
+	  INV-B5 (zero eager (fibers ...) imports).
+	  • Added acquire-module-reload-gate! so contending Fibers callers suspend on a per-module Fibers condition
+	  (wait-operation) without blocking OS scheduler threads or releasing mutual exclusion across io-read-
+	  file/sleep/yields, while non-Fibers callers wait on reload-cvar. Release is CAS-idempotent and also
+	  registered on %image-eval-cleanup-box for safe abort cleanup.
+      • Target verification & runtime staged public-interface reconciliation (L1372-L1633):
+	  • Replaced brittle static export parsing with image-scan-reload-target (verifying at least one top-level
+	  (define-module <mod-name> ...) and zero conflicting define-module forms before evaluating) plus post-eval
+	  (equal? (eval-outcome-module-name outcome) mod-name) checking.
+	  • Added staged public-interface reconciliation (image-reconcile-staged-interface!): reloads of existing
+	  modules evaluate against a fresh staging interface and, on success, sync bindings (module-add! / module-
+	  remove!) and module-replacements back into orig-iface while preserving eq? identity of both module and
+	  public interface. Works uniformly for #:export, #:export-syntax, #:re-export, #:replace, export, define-
+	  public, define*-public, and macro-generated exports, and rolls back orig-iface untouched on mid-reload
+	  errors, module switches, or aborts.
+
+  • **tests/test-image.scm:979-1204**: Added regression tests for mismatched/wrong/multi-define-module/dynamic-set-
+  current-module files (PROBE-M), unchanged reloads preserving define-public, full export removal across
+  #:export/#:export-syntax/#:re-export/define-public/export (PROBE-F) with eq? module+interface identity and fresh-
+  importer isolation, mid-reload runtime-error rollback, strict per-module Fibers serialization ('(enter exit enter
+  exit) under #:parallelism 2), concurrent distinct-module reloads, and #:pool reload inside Fibers.
+  
 6. Closing captured string ports crashes background fibers spawned during eval
 
   • Where: scm/guixmacs/image.scm:587-591, scm/guixmacs/image.scm:664
@@ -4575,162 +5010,6 @@ High Findings
       cap on #:before / #:after (directly exposed over RPC via inspect/source).
   • Fix: Validate module segments (reject empty, ., .., /, \x00); resolve module paths strictly via search-path %load-path (never raw CWD file-exists? for module names); stat-check 'regular and cap read size
   (e.g. 2 MiB) & excerpt span (e.g. 200 lines) in source-loc-excerpt.
-
-***** Fix Plan
-1. Cooperative cancellation result flip (PROBE-COOP-LATE-AWAIT): eval-handle-interrupt! skips eval-handle-seal-
-  interrupted! when coop-used-box is #t, while eval-handle-operation seals 'interrupted immediately on cancel-cond.
-  Result: an interrupted cooperative eval returns (err 'interrupted) if a waiter is already blocked in eval-handle-
-  await (as in scm/guixmacs/repl.scm:695), but flips to (ok '(coop-ok)) while eval-handle-interrupted? is #t if
-  awaited after the cleanup handler finishes.
-  2. Abandoned cooperative eval stays done? = #f (PROBE-COOP-ABANDONED): If an eval calls (current-eval-cancel-
-  operation) and later blocks on (sleep 60) without selecting on it, interrupting without calling eval-handle-await
-  leaves (eval-handle-done? h) as #f indefinitely.
-  3. False eval-handle-interrupted? on completed handles (PROBE-DONE-THEN-INT): Calling eval-handle-interrupt! on
-  an already-completed (ok ...) handle still sets cancel-box (scm/guixmacs/image.scm:838), causing eval-handle-
-  interrupted? to report #t even though the committed result is (ok ...).
-  4. Form-boundary side effects & object-table leaks after interrupt (PROBE-FORM-BOUNDARY): Cancellation is only
-  checked inside dynamic-wind's in-thunk on fiber resume (scm/guixmacs/image.scm:967-974). If a non-cooperative
-  multi-form eval is interrupted without yielding between forms (or on a parallel scheduler thread before the next
-  preemption tick), image-eval-region still reads, compiles, and executes subsequent forms and calls register-
-  outcome-values! into <live-image>'s object table after done-box is already sealed 'interrupted.
-  5. Secondary — single-slot %image-eval-cleanup-box clobber: image-eval-region overwrites a single thunk in
-  cleanup-box, so a nested synchronous image-eval-region inside image-eval-async drops the outer eval's cleanup-
-  ports! handler on abort.
-  6. Secondary — <eval-handle> summary label: scm/guixmacs/inspect.scm:1062-1065 checks eval-handle-done? before
-  eval-handle-interrupted?, so an immediately-sealed interrupted handle renders as "(done)" instead of
-  "(interrupted)".
-  ──────
-  Fix Plan
-
-  1. Unify write-once sealing and truthful state predicates in scm/guixmacs/image.scm:811-867
-  • Add helper (eval-result-interrupted? res) checking (and (err? res) (eval-error? (err-error res)) (eq? (eval-
-  error-kind (err-error res)) 'interrupted)).
-  • Update eval-handle-interrupted?:
-      • Read done-box first. If non-#f, return (eval-result-interrupted? done). Only fall back to (and (atomic-box-
-      ref cancel-box) #t) while done-box is still #f.
-      • Guarantee: an already-completed (ok ...) or (err 'runtime-error) handle never flips to interrupted? = #t if
-      interrupted afterwards.
-  • Update eval-handle-seal-interrupted!:
-      • Fast-path read of done-box before allocating make-interrupted-error; if empty, CAS #f -> ie; always
-      (signal-condition! done-cond) after done-box is non-#f; return (or prev ie).
-  • Update eval-handle-interrupt!:
-      • Fast path: if done-box already holds a non-interrupted result, return #t without touching cancel-box or
-      cancel-cond.
-      • Otherwise:
-          1. CAS cancel-box #f -> (monotonic-ns) first (so any resuming/checkpointing worker immediately observes
-	  cancellation).
-	  2. Unconditionally call (eval-handle-seal-interrupted! handle) (regardless of coop-used-box) so done-box
-	  is strictly write-once and eval-handle-done? becomes #t immediately for both cooperative and non-
-	  cooperative evals.
-	  3. If (eval-result-interrupted? final) (i.e., interrupt won the race or was already committed): remove id
-	  from live-image-active-evals-table under live-image-lock (idempotent with finish!), and call (signal-
-	  condition! cancel-cond) to wake any cooperative current-eval-cancel-operation handler.
-  • Simplify eval-handle-operation (scm/guixmacs/image.scm:848-859):
-      • Since every terminal transition (finish! and eval-handle-interrupt!) writes done-box via CAS before
-      signalling done-cond, eval-handle-operation becomes a single (wrap-operation (wait-operation done-cond)
-      (lambda () (atomic-box-ref done-box))) — eliminating the choice-operation race between done-cond and cancel-
-      cond (and drop the now-unused choice-operation from #:autoload (fibers operations) at
-      scm/guixmacs/image.scm:25-27).
-
-  2. Enforce conditional grace window + form-boundary/EOF checkpoints in scm/guixmacs/image.scm:137-145 and
-  scm/guixmacs/image.scm:700-789 / scm/guixmacs/image.scm:932-990
-  • Keep current-eval-cancel-operation reading %image-cancel-cell ((cons (wait-operation cancel-cond) coop-used-
-  box)) and flipping coop-used-box to #t only when user code actually requests the cancel operation.
-  • Add private parameters %image-eval-abort-check (default #f) and %image-eval-eof-cancel-check (default #f) — or
-  a single cell/pair bound inside image-eval-async:
-      • check-cancel-abort!: if cancel-box is non-#f and either (not (atomic-box-ref coop-used-box)) or (>= (-
-      (monotonic-ns) cns) %cancel-preempt-grace-ns), call (abort-to-prompt cancel-tag 'interrupted).
-      • check-eof-cancel!: if (atomic-box-ref cancel-box) is non-#f, call (abort-to-prompt cancel-tag 'interrupted)
-      (at EOF, all forms and any cooperative cleanup handlers have already finished, so aborting skips register-
-      outcome-values! and avoids registering discarded values in <live-image>).
-  • In image-eval-async:
-      • Call (check-cancel-abort!) in dynamic-wind's in-thunk.
-	• Parameterize %image-eval-abort-check and %image-eval-eof-cancel-check around image-eval-region.
-      • Remove the duplicate (finish! err-res) inside the outer with-exception-handler (scm/guixmacs/image.scm:956),
-      relying on the single (finish! res) at scm/guixmacs/image.scm:989.
-  • In image-eval-region's form loop (scm/guixmacs/image.scm:743-768):
-      • Call (when abort-check (abort-check)) at the top of each form iteration (before read-syntax) and right
-      before (call-with-values thunk ...) (so a non-cooperative eval interrupted during read/compile never executes
-      the compiled thunk).
-      • On EOF, call (when eof-check (eof-check)) before register-outcome-values!.
-      • Note: prompt abort to cancel-tag cleanly unwinds save-module-excursion and parameterize without triggering
-      with-exception-handler or debugger-hook.
-  • Make %image-eval-cleanup-box hold a list of cleanup thunks (initialized to '() in image-eval-async):
-      • Push cleanup-ports! via CAS on entry to image-eval-region; remove via CAS (delq cleanup-ports! cur) inside
-      cleanup-ports! (O(1) at depth 1, no leak in loops); run-cleanup! swaps to '() and invokes every registered
-      cleanup thunk on abort or finish!.
-
-  3. Fix <eval-handle> summary ordering in scm/guixmacs/inspect.scm:1062-1065
-
-  • Swap the cond order to check (eval-handle-interrupted? val) before (eval-handle-done? val) so interrupted
-  handles report "interrupted" while completed handles report "done".
-  4. Expand regression tests in tests/test-image.scm and tests/test-inspect.scm
-  • In tests/test-image.scm:574-618 (Group 10):
-      • Run PROBE-D ((sleep 0.005) (define side-effect 'BOOM) 999) under both #:parallelism 1 and #:parallelism 2,
-      asserting both awaits return 'interrupted, side-effect is unbound, and image-recent-objects is empty.
-      • Add CPU-spin cessation test (atomic counter stops incrementing after eval-handle-interrupt! rather than
-      merely checking eval-handle-done?).
-      • Add form-boundary test (PROBE-FORM-BOUNDARY): form 1 interrupts handle -> form 2 (define side-effect 'BOOM)
-      does not run and image-recent-objects stays empty.
-      • Add cooperative cancellation tests:
-	  • Cooperative handler runs cleanup ('coop-canceled received on channel), and awaiting after cleanup
-	  completes still returns (err 'interrupted) (no flip to (ok 'canceled)), with 0 leaked objects.
-	  • Cooperative eval that reads (current-eval-cancel-operation) then ignores it in (sleep 60) still marks
-	  eval-handle-done? = #t and clears image-active-evals immediately upon eval-handle-interrupt! without
-	  calling eval-handle-await.
-	  • Cooperative eval that exceeds the 25 ms grace window in a CPU loop is force-preempted (counter stops
-	  incrementing).
-      • Add completed-handle truthfulness check: interrupting an already-completed (ok 123) handle preserves (ok
-      123) and keeps (eval-handle-interrupted? h) as #f.
-      • Add nested image-eval-region inside interrupted image-eval-async check (outer capture ports deactivated
-      cleanly).
-  • In tests/test-inspect.scm:
-      • Assert describe on an interrupted <eval-handle> reports "interrupted" in summary and (done? . #t) /
-      (interrupted? . #t) in meta, while a completed handle reports "done" and (interrupted? . #f).
-
-
-  5. Verification
-
-  Run full rebuild + test suite in both Guile cells (ensuring zero -Warity-mismatch, -Wunbound-variable, -Wunused-
-  variable, -Wshadowed-toplevel warnings and fresh build/core.go):
-
-  • guix shell -L guix -D guixmacs -- sh -c 'make clean && make all && make check-invariants check-unit check-image
-  check-inspect check-repl'
-  • guix shell -L guix -D guixmacs-whippet -- sh -c 'make clean && make all && make check-invariants check-unit
-  check-image check-inspect check-repl'
-***** Changes Made
-  • **scm/guixmacs/image.scm**
-      • Write-once sealing & truthful status (L811-L885):
-          • Added eval-result-interrupted? and eval-handle-remove-active!.
-	  • Updated eval-handle-interrupted? to inspect done-box first so interrupting an already-completed handle
-	  preserves (ok ...) and keeps eval-handle-interrupted? #f.
-	  • Updated eval-handle-seal-interrupted! with a fast-path check on done-box before allocating make-
-	  interrupted-error, CAS-sealing done-box and signalling done-cond.
-	  • Updated eval-handle-interrupt! to skip mutating already-completed non-interrupted handles; otherwise
-	  CAS cancel-box, unconditionally seal done-box (regardless of coop-used-box), remove the handle from
-	  active-evals, and signal cancel-cond.
-	  • Simplified eval-handle-operation to wait solely on done-cond (removing the choice-operation race and
-	  unused choice-operation autoload).
-      • Conditional grace window, form-boundary/EOF checkpoints & stacked cleanup (L137-L148, L700-L795,
-      L945-L1025):
-          • Added %image-eval-abort-check and %image-eval-eof-cancel-check parameters wired from image-eval-async
-	  into image-eval-region's form loop (before read-syntax, before invoking each compiled thunk, and before
-	  register-outcome-values! at EOF).
-	  • Non-cooperative evals abort immediately on resume or form boundary; cooperative evals (that read
-	  current-eval-cancel-operation) retain the 25 ms grace window before forced preemption while still
-	  skipping orphaned object-table registration at EOF.
-	  • Converted %image-eval-cleanup-box to a CAS-managed list of cleanup thunks (push on entry, remove on
-	  exit, drain on abort/finish!) so nested image-eval-region calls do not clobber outer port cleanup.
-	  • Removed the duplicate (finish! err-res) inside image-eval-async's outer exception handler.
-
-  • **scm/guixmacs/inspect.scm:1062-1065**: Checked eval-handle-interrupted? before eval-handle-done? in the <eval-
-  handle> describer so interrupted handles report "(interrupted)" rather than "(done)".
-  • **tests/test-image.scm:473-735**: Added regression coverage for PROBE-D under both #:parallelism 1 and
-  #:parallelism 2 (including 0 leaked objects), non-cooperative CPU spin cessation, PROBE-FORM-BOUNDARY,
-  cooperative late-await consistency, abandoned cooperative sleep 60, cooperative grace-window-exceeded preemption,
-  completed-handle interrupted? = #f, and nested image-eval-region abort cleanup.
-  • **tests/test-inspect.scm:6-10**, **tests/test-inspect.scm:707-728**: Added missing (srfi srfi-9 gnu) import for
-  set-record-type-printer! and added tests verifying describe on interrupted vs completed <eval-handle>.
 
 **** 2. Entire exception branch of describe is dead unreachable code
 

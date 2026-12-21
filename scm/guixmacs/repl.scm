@@ -134,8 +134,17 @@
 (define (repl-exact-pos? x)
   (and (integer? x) (exact? x) (> x 0)))
 
+(define (repl-valid-module-segment? sym)
+  (and (symbol? sym)
+       (let ((s (symbol->string sym)))
+         (and (> (string-length s) 0)
+              (not (string=? s "."))
+              (not (string=? s ".."))
+              (not (string-index s #\/))
+              (not (string-index s #\nul))))))
+
 (define (repl-mod-name-list? x)
-  (and (pair? x) (list? x) (every symbol? x)))
+  (and (pair? x) (list? x) (every repl-valid-module-segment? x)))
 
 (define (repl-resolve-session-module mod-name)
   (let ((m (resolve-module mod-name)))
@@ -476,12 +485,39 @@
                         (cons (car pair) (repl-object-ref->wire (cdr pair))))
                       (stack-frame-bindings frame)))))
 
+(define %repl-max-wire-output-bytes 1048576)
+(define %repl-wire-truncation-notice "\n...[output truncated]")
+
+(define (repl-char-wire-bytes ch)
+  ;; Conservative upper bound on UTF-8 bytes emitted by Guile `write` inside a string literal.
+  (let ((cp (char->integer ch)))
+    (cond
+     ((or (= cp 34) (= cp 92)) 2)                    ; \" or \\
+     ((and (>= cp 7) (<= cp 13)) 2)                  ; \a \b \t \n \v \f \r
+     ((or (< cp 32) (= cp 127)) 6)                   ; \xNN;
+     ((< cp #x80) 1)
+     ((< cp #x800) 2)
+     ((< cp #x10000) 3)
+     (else 4))))
+
+(define (repl-bound-wire-string s max-wire-bytes)
+  (if (not (string? s))
+      ""
+      (let ((len (string-length s)))
+        (let loop ((i 0) (used 0))
+          (if (>= i len)
+              s
+              (let ((cb (repl-char-wire-bytes (string-ref s i))))
+                (if (<= (+ used cb) max-wire-bytes)
+                    (loop (+ i 1) (+ used cb))
+                    (string-append (substring s 0 i) %repl-wire-truncation-notice))))))))
+
 (define (repl-eval-outcome->wire outcome)
   `((values . ,(map repl-object-ref->wire (eval-outcome-value-refs outcome)))
     (forms-count . ,(eval-outcome-forms-count outcome))
-    (stdout . ,(eval-outcome-stdout outcome))
-    (stderr . ,(eval-outcome-stderr outcome))
-    (warnings . ,(eval-outcome-warnings outcome))
+    (stdout . ,(repl-bound-wire-string (eval-outcome-stdout outcome) %repl-max-wire-output-bytes))
+    (stderr . ,(repl-bound-wire-string (eval-outcome-stderr outcome) %repl-max-wire-output-bytes))
+    (warnings . ,(repl-bound-wire-string (eval-outcome-warnings outcome) %repl-max-wire-output-bytes))
     (module . ,(eval-outcome-module-name outcome))
     (elapsed-ns . ,(eval-outcome-elapsed-ns outcome))))
 
@@ -506,9 +542,9 @@
            (eval-error-message ev-err)
            #:data `((kind . ,kind)
                     (error-object-id . ,err-id)
-                    (stdout . ,(eval-error-stdout ev-err))
-                    (stderr . ,(eval-error-stderr ev-err))
-                    (warnings . ,(eval-error-warnings ev-err))
+                    (stdout . ,(repl-bound-wire-string (eval-error-stdout ev-err) %repl-max-wire-output-bytes))
+                    (stderr . ,(repl-bound-wire-string (eval-error-stderr ev-err) %repl-max-wire-output-bytes))
+                    (warnings . ,(repl-bound-wire-string (eval-error-warnings ev-err) %repl-max-wire-output-bytes))
                     (elapsed-ns . ,(eval-error-elapsed-ns ev-err))
                     (frames . ,(map repl-stack-frame->wire (eval-error-frames ev-err)))))))))
 
@@ -784,7 +820,7 @@
                (current-exports . ,(reload-report-current-exports rep))
                (added-exports . ,(reload-report-added-exports rep))
                (removed-exports . ,(reload-report-removed-exports rep))
-               (warnings . ,(reload-report-warnings rep))
+               (warnings . ,(repl-bound-wire-string (reload-report-warnings rep) %repl-max-wire-output-bytes))
                (elapsed-ns . ,(reload-report-elapsed-ns rep))))))
          ((eval-error? (err-error res))
           (let* ((ev-err (err-error res))
