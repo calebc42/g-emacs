@@ -3918,7 +3918,1024 @@ Recommended Fix Order Before Component 5
       • A lightweight, inspectable registry for live commands, hooks, and running subsystems/actors (with docstrings and source locations). That's what makes (describe-command ...), live actor inspection, and
       hot-swapping commands work uniformly across M1–M5.
 
-     
+  Module DAG & Manifest Order
+
+  All three new modules sit cleanly in scm/manifest.scm right before scm/guixmacs/boot.scm with zero circular imports and zero eager (fibers ...) / (system repl ...) imports (INV-B5 stays green; --boot-probe
+  cold boot is unaffected):
+    M0 kernel spine (raw, result, utf8, env, contracts, reactor, pool, pty)
+       └──► (guixmacs image)    — live eval / eval-region, object table, cancel, hot-reload
+              └──► (guixmacs inspect) — data-first describe-*, inspect, apropos, find-source
+                     └──► (guixmacs repl)  — S-exp wire RPC, Unix socket server, concurrent --repl & --connect
+                            └──► (guixmacs boot) [#:autoload] — upgraded --repl, --daemon, --connect
+  ──────
+** 1. (guixmacs image) — scm/guixmacs/image.scm (~350 LOC)
+  Transport-agnostic live Lisp image engine. Used identically by the concurrent REPL, Unix-socket daemon, unit tests, and later M2's Compose editor.
+  Core Data Types
+  • <live-image>:
+      • Boot timestamp (monotonic-ns), atomic counters for eval IDs and live object IDs
+	• Active eval table (eval-id -> <eval-handle>)
+	• Bounded live object presentation table (obj-id -> live Scheme value, default cap 4096 with FIFO eviction) for $1, $2, … handles across the wire and inside the REPL
+	• Reloaded-module ledger (mod-name -> <reload-report>)
+	• debugger-hook slot (starts #f; M0.5's upcoming restart/supervision layer plugs directly in here)
+  • <eval-outcome>: values (actual live Scheme values), value-refs (list of <object-ref> records (id type repr)), forms-count, stdout, stderr, warnings, module-name, elapsed-ns.
+  • <eval-error>: kind ('read-error | 'compile-error | 'runtime-error | 'interrupted), exception (raw Guile exception), message, frames (list of <stack-frame>), stdout, stderr, warnings, elapsed-ns.
+  • <stack-frame>: index, proc-name, filename, line, col, bindings (list of (name . <object-ref>) captured via (system vm frame) frame-bindings and registered in the image object table so you can inspect live
+  locals after a crash!).
+  • <eval-handle>: id, module-name, filename, line, started-ns, cancel-box, cancel-cond, done-box, done-cond.
+  Core Operations
+  • Live Eval & Live Eval Region (image-eval-region, image-eval-string):
+      • (image-eval-region img code #:key (module '(guile-user)) (filename "repl") (line 0) (col 0) (capture-output? #t))
+	• Sets set-port-filename!, set-port-line!, and set-port-column! on the input string port before reading every top-level form via read-syntax. Verified live: defining a procedure inside an eval'd region
+	at line 41, col 4 stamps program-source with (0 "foo/bar.scm" 41 . 4), preserves its docstring, and preserves named argument lists!
+	• Zero continuation barriers: Never calls (eval ...). Compiles each form via (compile stx #:from 'scheme #:to 'bytecode #:env (current-module)) → (load-thunk-from-memory bv) → (thunk) inside the Fiber's
+	isolated current-module fluid.
+	• Captures current-output-port, current-error-port, and current-warning-port via parameterize (VM fluids, Fibers-safe).
+	• Captures full backtraces + local bindings via with-exception-handler #:unwind? #f → (make-stack #t) → abort-to-prompt (verified safe across prior Fiber suspensions!).
+	• Formats <object-ref> summaries with (ice-9 pretty-print) truncated-print (verified safe on cyclic lists and huge bytevectors!).
+  • Concurrent / Interruptible Eval (image-eval-async, eval-handle-await, eval-handle-operation, eval-handle-interrupt!, image-active-evals):
+      • Runs the eval in its own Fiber with:
+          1. (current-eval-cancel-operation) parameter for clean cooperative cancellation inside Fibers choice-operation.
+	  2. Verified preemption-interrupt guard (dynamic-wind in-thunk checking cancel-box) so runaway CPU loops (let loop () (loop)) abort within ~10 ms under Fibers #:hz 100.
+	  3. choice-operation racing done-cond against cancel-cond so I/O- or sleep-blocked evals immediately return (err <eval-error 'interrupted ...>) without wedging the REPL.
+
+  • Live File Loading & Hot-Reloading:
+      • (image-load-file img path #:key (module #f)) — Reads UTF-8 source via <os-path> / (guixmacs utf8) and feeds image-eval-region with filename=path, line=0, col=0 (works identically under GUIXMACS_DEV=1
+      and bundled core.go).
+      • (image-eval-file-region img path start-line end-line #:key (module #f)) — Slices exact 1-based lines start-line..end-line from path and evaluates them via image-eval-region with filename=path, line=(-
+      start-line 1), col=0.
+      • (image-reload-module! img mod-name) — Resolves mod-name's .scm file on %load-path, re-evaluates its forms directly into the existing live module object (updating bindings in place while preserving
+      module identity and exports), and records a <reload-report>.
+  • Object Table:
+      • (image-register-object! img val) → <object-ref>
+      • (image-object-ref img id) → (ok val) | (err ...)
+      • (image-recent-objects img #:optional (limit 20))
+  ──────
+*** Planning
+1. Scope & Hard Invariants
+  Files to create / update:
+
+  1. [NEW] scm/guixmacs/image.scm (~350–400 LOC)
+  2. [MODIFY] scm/manifest.scm — insert "guixmacs/image.scm" right before "guixmacs/boot.scm"
+  3. [NEW] tests/test-image.scm — SRFI-64 unit & concurrency suite
+  4. [MODIFY] Makefile — add check-image target (and wire into check if desired)
+  Invariants enforced:
+  • INV-B3 (Dual-Guile Parity): Zero guild/compile-go.scm warnings (-Warity-mismatch -Wunbound-variable -Wunused-variable -Wshadowed-toplevel) and 100% green tests on both Cell 1 (Guile 3.0.11 BDW-GC) and
+  Cell 2 (Guile 4.0 Whippet).
+  • INV-B5 (Zero Eager Cold-Boot Imports): Strictly #:autoload for (fibers ...), (system base compile), (system vm loader), (system vm frame), (system vm debug), (ice-9 pretty-print) — never eager #:use-
+  module.
+  • INV-F1 (Continuation Barrier Law): Never call (eval ...). Never hold a mutex across any Fiber suspension. Scoped cleanup uses with-exception-handler #:unwind? #t.
+	• INV-U2 / INV-U3 (Lossless Paths & Audited UTF-8): All file paths accept string or <os-path> (rejecting embedded NULs); source bytes decode via (guixmacs utf8) utf8->string-strict.
+	• INV-E1 / INV-E2 (Error Taxonomy): Expected eval/read/compile/file failures return (err <eval-error>) / (err <kernel-error>) / (err <utf8-error>); invalid caller arguments raise compound &assertion via
+  raise-assertion-error.
+  ──────
+  2. Records & Public API of (guixmacs image)
+
+  Records
+  1. <live-image>
+      • Fields: boot-ns, lock (short non-blocking mutex guarding tables only), next-eval-id (atomic box), next-obj-id (atomic box), object-limit, objects (hashv table id -> val), object-order (FIFO queue /
+      vector ring for bounded eviction), active-evals (hashv table id -> <eval-handle>), reloads (hash table mod-name -> <reload-report>), debugger-hook (atomic box, default #f).
+      • API: make-live-image, live-image?, live-image-boot-ns, live-image-uptime-ns, live-image-debugger-hook, set-live-image-debugger-hook!, live-image-reloads.
+  2. <object-ref>
+      • Fields: id (positive exact integer), type (symbol tag), repr (bounded cycle-safe string).
+	• API: object-ref?, object-ref-id, object-ref-type, object-ref-repr, image-register-object!, image-object-ref, image-recent-objects.
+  3. <stack-frame>
+      • Fields: index, proc-name (symbol or #f), filename (string or #f), line (1-based integer or #f), col (0-based integer or #f), bindings (list of (sym . <object-ref>)).
+	• API: stack-frame?, stack-frame-index, stack-frame-proc-name, stack-frame-filename, stack-frame-line, stack-frame-col, stack-frame-bindings.
+  4. <eval-outcome>
+      • Fields: values (list of live Scheme values), value-refs (list of <object-ref>), forms-count, stdout, stderr, warnings, module-name, elapsed-ns.
+	• API: eval-outcome?, accessors for all fields.
+  5. <eval-error>
+      • Fields: kind ('read-error | 'compile-error | 'runtime-error | 'interrupted), exception (raw exception or #f), message (formatted string), frames (list of <stack-frame>), stdout, stderr, warnings,
+      elapsed-ns.
+      • API: eval-error?, format-eval-error, accessors for all fields.
+  6. <eval-handle>
+      • Fields: id, module-name, filename, line, started-ns, cancel-box (atomic #f/#t), cancel-cond (Fibers condition), done-box (atomic #f/result), done-cond (Fibers condition).
+	• API: eval-handle?, eval-handle-id, eval-handle-module-name, eval-handle-filename, eval-handle-line, eval-handle-started-ns, eval-handle-done?, eval-handle-interrupted?, eval-handle-interrupt!, eval-
+	handle-operation, eval-handle-await, image-active-evals, image-lookup-eval.
+  7. <reload-report>
+      • Fields: module-name, path (<os-path>), forms-count, previous-exports, current-exports, added-exports, removed-exports, warnings, elapsed-ns, reloaded-ns.
+	• API: reload-report?, accessors for all fields.
+  Evaluation, Region, & Reload Entrypoints
+
+  • current-eval-cancel-operation — Guile parameter (default #f; bound inside image-eval-async to (wait-operation cancel-cond) so cooperative Fibers code can race against cancellation).
+  • (image-eval-region img code #:key (module '(guile-user)) (filename "repl") (line 0) (col 0) (capture-output? #t) (warnings '(arity-mismatch unbound-variable)))
+	• (image-eval-string img code #:key ...) — convenience alias over image-eval-region.
+	• (image-eval-async img code #:key (module '(guile-user)) (filename "repl") (line 0) (col 0) (capture-output? #t) (warnings '(arity-mismatch unbound-variable))) → <eval-handle>.
+	• (image-load-file img path #:key (module #f) (capture-output? #t)) → (ok <eval-outcome>) | (err <eval-error>|<kernel-error>|<utf8-error>).
+	• (image-eval-file-region img path start-line end-line #:key (module #f) (capture-output? #t)) → (ok <eval-outcome>) | (err ...).
+	• (image-reload-module! img mod-name #:key (capture-output? #t)) → (ok <reload-report>) | (err <eval-error>|<kernel-error>|<utf8-error>).
+  ──────
+  3. Internal Design Details (Section by Section)
+  A. Module Header & #:autoload Hygiene (INV-B5)
+  • Eager #:use-module: (srfi srfi-1) (selected), (srfi srfi-9), (rnrs bytevectors), (ice-9 atomic), (ice-9 control), (ice-9 exceptions), (ice-9 ports), (ice-9 threads), (guixmacs result), (guixmacs utf8),
+  (guixmacs env), (guixmacs kernel raw).
+  • #:autoload:
+      • (fibers) (spawn-fiber)
+      • (fibers scheduler) (current-scheduler)
+	• (fibers conditions) (make-condition, signal-condition!, wait-operation)
+	• (fibers operations) (choice-operation, wrap-operation, perform-operation)
+	• (system base compile) (compile)
+	• (system vm loader) (load-thunk-from-memory)
+		• (system vm frame) (frame-procedure-name, frame-source, frame-bindings, binding-name, binding-ref)
+		• (ice-9 pretty-print) (truncated-print)
+
+  B. Value Classification, Cycle-Safe Formatting, & Bounded Object Table
+  • value-type-tag: classifies unspecified, eof, boolean, null, pair, number, char, string, symbol, keyword, vector, bytevector, hash-table, procedure, macro, module, port, record (or specific record type
+  name if available via record-type-name), exception, other.
+  • safe-value-repr: formats with (truncated-print val port #:width 120) (verified live to terminate cleanly on circular lists and 100 KB bytevectors without OOM), wrapped in with-exception-handler #:unwind?
+  #t fallback "#<unprintable>".
+  • Bounded FIFO object table (image-register-object!):
+      • Acquires live-image-lock strictly for O(1) hashv insert + optional FIFO eviction (never calls user code or suspends inside the mutex!).
+	• When object-limit is exceeded, pops oldest id from a two-list queue (head/tail) and removes it from objects.
+	• (image-object-ref img id) returns (ok val) or (err (make-kernel-error 'image-object-ref GM_ENOENT ...)) (distinguishing #f stored as a valid live value by using a private %not-found sentinel!).
+
+
+  C. Exception Formatting & Stack-Frame Capture
+  • format-guile-exception ex:
+      • Verified live: exception-message on read-error / wrong-type-arg contains format placeholders (~A, ~S) paired with exception-irritants, while (guixmacs result) exceptions have plain messages and no
+      irritants.
+      • Format rule:
+          1. Extract origin if (exception-with-origin? ex) and non-#f.
+	  2. If (exception-with-message? ex): if (exception-with-irritants? ex), try (apply format #f msg irritants) (guarded by false-if-exception, falling back to msg); otherwise use msg.
+	  3. Else format via safe-value-repr.
+	  4. Prefix "In procedure <origin>: " when origin is present.
+  • Prompt-narrowed stack capture (capture-stack-frames img escape-tag):
+      • Verified live: (make-stack #t 1 escape-tag) narrows strictly to frames inside our call-with-prompt escape-tag boundary (never leaking outer Fibers/REPL frames).
+	• Walk frames 0 .. (stack-length st)-1, dropping leading internal with-exception-handler / raise-exception / image.scm handler frames, re-indexing from 0, extracting:
+	  • proc-name via (frame-procedure-name fr)
+	  • filename, 1-based line (+ 1 (caddr src) when src is (offset file line . col)), col ((cdddr src)) via (frame-source fr)
+	  • bindings via (frame-bindings fr): for each binding whose name isn't #f, read (false-if-exception (binding-ref b)) and register into img via image-register-object! (capped at e.g. 32 frames × 16
+	  locals per frame to bound memory on deep stack overflows!).
+
+
+  D. Synchronous Eval & Live Eval Region (image-eval-region)
+
+  Works both outside and inside a Fibers scheduler:
+
+  1. Validate arguments (live-image?, string?, module is module? / proper list of symbols / #f, filename is NUL-free string, line/col exact non-negative integers, capture-output? boolean).
+  2. Resolve target module:
+      • If module is #f → (resolve-module '(guile-user))
+      • If module is a list of symbols → (resolve-module module)
+      • If (module? module) → module
+  3. Create string input port (open-input-string code) and stamp (set-port-filename! in filename), (set-port-line! in line), (set-port-column! in col).
+  4. Create string capture ports (out-port, err-port, warn-port) when capture-output? is #t (otherwise pass through existing ports and capture "").
+  5. Run inside parameterize (current-output-port, current-error-port, current-warning-port) and save/restore current-module via fluid save+restore in with-exception-handler #:unwind? #t (NOTE: NOT save-
+  module-excursion's dynamic-wind, or carefully noting that inside a Fiber current-module is already a per-Fiber fluid—let's save orig-mod = (current-module), (set-current-module target-mod), and restore
+  (set-current-module orig-mod) on exit/unwind so there is ZERO dynamic-wind overhead on Fiber suspends!).
+  6. Track current execution phase (phase mutable box: 'read → 'compile → 'runtime) inside call-with-prompt escape-tag + with-exception-handler #:unwind? #f:
+      • Loop:
+          • Set phase to 'read; call (read-syntax in).
+          • On (eof-object? stx): finish! Return (ok (%make-eval-outcome last-vals refs count stdout stderr warnings (module-name (current-module)) elapsed-ns)).
+          • Set phase to 'compile; call (compile stx #:from 'scheme #:to 'bytecode #:env (current-module) #:opts (list #:warnings warnings)) and (load-thunk-from-memory bv).
+          • Set phase to 'runtime; execute (call-with-values thunk (lambda vals ...)) updating last-vals and incrementing forms-count.
+      • On exception inside with-exception-handler #:unwind? #f:
+  	  • Capture frames (only when phase is 'runtime, or shallow frames on 'compile), format message.
+	  • Map phase to kind: 'read → 'read-error, 'compile → 'compile-error, 'runtime → 'runtime-error.
+		  • If phase is 'runtime and (live-image-debugger-hook img) is a procedure, invoke (hook img ex frames) before aborting (allowing M0.5 Part 3's restart handler to intercept/resume later!).
+		  • abort-to-prompt escape-tag returning (err (%make-eval-error kind ex message frames stdout stderr warnings elapsed-ns)).
+
+  7. Register returned last-vals in img (for a single *unspecified* value—e.g. (define x 1) or empty input—store values = '() or (list *unspecified*) consistently; recommend keeping values exact as returned
+  by call-with-values, omitting *unspecified* only from value-refs OR tagging it 'unspecified without polluting $id slots—tagging 'unspecified with id = #f avoids wasting $id numbers on (define ...)!).
+  E. Concurrent & Interruptible Eval (image-eval-async)
+  Requires active Fibers scheduler (raises compound &assertion via raise-assertion-error if (not (current-scheduler))):
+  1. Allocate unique id via atomic increment, create <eval-handle> with cancel-box = (make-atomic-box #f), cancel-cond, done-box, done-cond, and insert into active-evals under live-image-lock.
+  2. spawn-fiber:
+      • Uses with-exception-handler #:unwind? #t to guarantee removal from active-evals and completion of done-box/done-cond even on unexpected errors.
+	• Binds (current-eval-cancel-operation) to (wait-operation cancel-cond).
+	• Wraps the image-eval-region call in our verified preemption-interrupt guard:
+	(call-with-prompt cancel-tag
+	  (lambda ()
+	    (dynamic-wind
+	      (lambda ()
+		        (when (atomic-box-ref cancel-box)
+		  (abort-to-prompt cancel-tag 'interrupted)))
+		(lambda () (image-eval-region ...))
+			(lambda () #f)))
+			(lambda (_k _reason)
+		(err (%make-eval-error 'interrupted #f "evaluation interrupted" '() "" "" "" elapsed))))
+      • On completion: atomically CAS done-box from #f to res and signal-condition! done-cond.
+  3. eval-handle-interrupt!:
+      • Sets cancel-box to #t and calls signal-condition! cancel-cond (idempotent).
+  4. eval-handle-operation / eval-handle-await:
+      • choice-operation of:
+          • (wrap-operation (wait-operation done-cond) (lambda () (atomic-box-ref done-box)))
+          • (wrap-operation (wait-operation cancel-cond) (lambda () (or (atomic-box-ref done-box) (err interrupted-eval-error))))
+      • Thus CPU infinite loops abort within ~10 ms (1/#:hz) AND blocked (sleep 9999) / channel waits return 'interrupted immediately without hanging the caller!
+  F. Live File Loading, File-Region Eval, & Module Hot-Reload
+
+  • File reading helper (read-utf8-source-file who path):
+      • Coerces path via ->os-path (validating NUL-free <os-path>).
+	• Opens binary file with (open-file (os-path->string ...) ...) — wait: for raw <os-path> that might be non-UTF-8 or standard UTF-8: reads bytes cleanly into a bytevector, closes port in with-exception-
+	handler #:unwind? #t, decodes via (guixmacs utf8) utf8->string-strict (returning (err <kernel-error>) on OS error or (err <utf8-error>) on invalid UTF-8!).
+  • image-load-file img path #:key module capture-output?:
+      • Reads UTF-8 string via read-utf8-source-file, calls image-eval-region with filename = (os-path->display-string ospath), line = 0, col = 0, module = (or module (make-fresh-user-module)) (so a file
+      starting with (define-module ...) switches into its own module, while a plain script runs cleanly without polluting (guile-user) unless requested).
+  • image-eval-file-region img path start-line end-line #:key module capture-output?:
+      • Validates exact 1-based integers 1 <= start-line <= end-line.
+	• Reads file, slices exact lines start-line..end-line (preserving newlines; returns (err <kernel-error GM_EINVAL ...>) if start-line exceeds file line count), and evaluates via image-eval-region with
+	filename = (os-path->display-string ospath), line = (- start-line 1), col = 0.
+  • image-reload-module! img mod-name #:key capture-output?:
+      • Validates mod-name is a non-empty proper list of symbols.
+	• Converts '(a b c) → "a/b/c.scm" and resolves via (search-path %load-path rel) (returning (err <kernel-error GM_ENOENT ...>) if source file is not found).
+	• Snapshots previous-exports if module is already loaded (resolve-module mod-name #f).
+	• Evaluates the file via image-load-file (verified live: re-evaluating (define-module mod-name ...) reuses the exact same eq? module object, updates bindings in place for all existing importers, and
+	exposes newly added exports!).
+	• Snapshots current-exports, computes added-exports / removed-exports, builds <reload-report>, stores it in (live-image-reloads img), and returns (ok report).
+
+  ──────
+  4. Verification Plan (tests/test-image.scm)
+
+  Run under both Cell 1 (Guile 3.0.11 BDW-GC) and Cell 2 (Guile 4.0 Whippet), booted from bundled core.go:
+
+  1. Basic eval & multi-values: Arithmetic, (values 1 2 3), empty/comment-only input, stdout/stderr/warning capture, (capture-output? #f).
+  2. Error taxonomy: Read error ((+ 1 2), compile/syntax error ((let ((x)) x)), runtime error ((+ 1 "nope")) — verify eval-error-kind, formatted message (no unformatted ~A/~S), non-empty narrowed frames with
+  real filename:line:col and captured local bindings resolvable via image-object-ref.
+  3. Live eval region source fidelity: Evaluate a function definition via image-eval-region at filename="virtual/test.scm", line=40, col=2 → verify program-source reports "virtual/test.scm" line 40 col 2,
+  docstring preserved, and image-eval-file-region slices exact lines from a temp file with exact line numbers.
+  4. Object table & safety: Register live objects, verify #f stored value round-trips distinctly from missing ID (GM_ENOENT), verify bounded FIFO eviction at object-limit=4, verify cyclic list and 100 KB
+  bytevector produce bounded object-ref-repr without hanging.
+  5. Fibers continuation-barrier freedom: Inside run-fibers, run image-eval-region on code that suspends via (sleep 0.01), Fibers channels, <io-pool> (io-read-file), and <pty> (pty-spawn) — zero continuation-
+  barrier errors, AND verify throwing after a Fiber suspend still captures full backtrace + locals!
+  6. Per-Fiber module isolation: Two concurrent image-eval-async fibers in different modules defining conflicting x with interleaved (sleep 0.01) see zero crosstalk.
+  7. Interruptibility:
+      • Start image-eval-async on (let loop () (loop)) under #:parallelism 2 #:hz 100, call eval-handle-interrupt! → eval-handle-await returns (err <eval-error 'interrupted>) within 100 ms and CPU spin stops.
+      • Start image-eval-async on (sleep 60), call eval-handle-interrupt! → returns 'interrupted immediately (<50 ms).
+	• Cooperative (current-eval-cancel-operation) inside choice-operation wakes immediately on interrupt.
+  8. Live module hot-reload: Write temp module (gm-test-hot-reload mod) v1 to a temp dir on %load-path, import it into a caller module, verify (fn 5) → 6; overwrite file with v2 (updated fn + new export fn2),
+  call image-reload-module!, verify eq? module identity, (fn 5) → 500, fn2 in added-exports, and caller sees fn2 immediately!
+  9. Static & cold-boot gates: make check-invariants (INV-B5 zero eager Fibers/REPL imports) and make bench-boot remain green.
+  ──────
+  5. Pitfalls & "Re-plan If:" Checklist
+
+  • Pitfall 1 (fluid restore vs dynamic-wind): Do NOT wrap image-eval-region in save-module-excursion if it creates unnecessary dynamic-wind traffic; save/restore current-module directly with with-exception-handler #:unwind? #t (since Fibers isolates current-module per Fiber anyway!).
+  • Pitfall 2 (*unspecified* & #f in object table): Use a private sentinel (list 'not-found) in hashv-ref so storing #f as a live $id object works cleanly.
+  • Pitfall 3 (Guile 4.0 Whippet program-source / frame-bindings): Check on Cell 2 (guix shell -L guix -D guixmacs-whippet) that (system vm frame) and truncated-print have identical exports/signatures on
+  Guile 4.0.
+  • Pitfall 4 (File path encoding): For image-load-file on arbitrary <os-path>, ensure raw byte reading doesn't choke on locale settings or NUL bytes.
+
+  Re-plan if:
+
+  • Guile 4.0 Whippet changes (system base compile) / (system vm loader) / (system vm frame) APIs or raises a continuation barrier on load-thunk-from-memory thunks.
+  • The preemption-interrupt dynamic-wind guard behaves differently under guile-fibers-whippet (SIGXCPU preemption) than under guile-fibers-3.0.11.
+  • M0 Component 5 (being finalized by the other agent) introduces any changes to Makefile, SPEC.md, or test-static-invariants.sh that conflict with adding scm/guixmacs/image.scm.
+*** Implementation
+What Changed
+
+  • **scm/guixmacs/image.scm** — Implemented the transport-agnostic live Lisp image spine:
+      • <live-image> & bounded FIFO object table (<object-ref>): make-live-image, image-register-object!, image-object-ref (private sentinel so #f resolves as (ok #f) distinct from GM_ENOENT), image-recent-
+      objects, and cycle-/size-safe truncated-print summaries.
+      • Fibers-safe live eval & eval-region (image-eval-region, image-eval-string): Uses read-syntax (preserving exact filename:line:col source locations) + compile #:to 'bytecode + load-thunk-from-memory +
+      (thunk) inside per-Fiber current-module fluids (zero (eval ...) C-stack continuation barriers). Captures stdout, stderr, and compiler warnings via parameterize, narrows backtraces with (make-stack #t 1
+      escape-tag) into <stack-frame> records with live captured local bindings registered in the image, classifies 'read-error / 'compile-error / 'runtime-error, and invokes debugger-hook on runtime errors.
+      • Concurrent interruptible eval (image-eval-async, <eval-handle>): Exposes (current-eval-cancel-operation) for cooperative CML cancellation, enforces a 25 ms cooperative grace window before preemption-
+      based abort on CPU infinite loops, and races done-cond against cancel-cond so blocked evals unblock immediately without losing already-completed results.
+      • File loading, file-region slicing, & live module hot-reload (image-load-file, image-eval-file-region, image-reload-module!): Accepts string or <os-path>, decodes via (guixmacs utf8) utf8->string-
+      strict (with optional #:pool), preserves module identity (eq?) while updating live bindings and computing added-exports / removed-exports in <reload-report>.
+      • Zero eager cold-boot imports (INV-B5): Uses #:autoload for (fibers ...), (guixmacs kernel pool), (system base compile), (system vm loader), (system vm frame), and (ice-9 pretty-print).
+  • **scm/manifest.scm** — Added "guixmacs/image.scm" immediately before "guixmacs/boot.scm" so it bundles into build/core.go.
+  • **Makefile** — Added check-image target and wired it into check.
+  • **tests/test-image.scm** — Added 9 SRFI-64 test groups (118 assertions) covering basic eval/validation, error taxonomy & captured frame locals, region/file-region source fidelity, bounded object table &
+  cyclic/huge-bytevector safety, Fibers continuation-barrier freedom (sleep, channels, <io-pool>, <pty>, post-suspend backtraces), per-Fiber module isolation, CPU/sleep/cooperative interruption, live module
+  hot-reload, and debugger-hook.
+
+  Verification Results
+
+  • Cell 1 (guix shell -L guix -D guixmacs — Guile 3.0.11 / BDW-GC):
+      • Clean build + core.go (10 modules bundled): 0 warnings
+	• make check-invariants: 8 passed, 0 failed
+	• make check-image: 118 passed, 0 failed, 0 xpass, 0 skipped
+	• make check-unit: 207 passed, 0 failed, 0 xpass, 0 skipped
+	• make bench-boot: min=18.69ms median=27.86ms p95=44.15ms (budget <= 150.0ms)
+	• Live INV-B5 probe (zero eager (fibers) / (system repl repl)): OK
+  • Cell 2 (guix shell -L guix -D guixmacs-whippet — Guile 4.0 / Whippet):
+      • Clean build + core.go (10 modules bundled): 0 warnings
+	• make check-invariants: 8 passed, 0 failed
+	• make check-image: 118 passed, 0 failed, 0 xpass, 0 skipped
+	• make check-unit: 207 passed, 0 failed, 0 xpass, 0 skipped
+      • make bench-boot: min=16.39ms median=25.04ms p95=34.18ms (budget <= 150.0ms)
+	• Live INV-B5 probe (zero eager (fibers) / (system repl repl)): OK
+*** Adversarial Review
+**** Critical Findings
+  1. Cancellation grace-window race: "interrupted" eval still executes side effects & flips result to (ok ...)
+  • Where: scm/guixmacs/image.scm:703-729, scm/guixmacs/image.scm:790-836
+  • Live probe (PROBE-D): Evaluating (sleep 0.005) (define side-effect 'BOOM) 999, calling eval-handle-interrupt! at 1 ms, and awaiting twice produced:
+  first=interrupted second=(999) side-effect=BOOM.
+  • Root cause:
+      1. eval-handle-operation returns (make-interrupted-error started-ns) immediately when cancel-cond fires, without sealing done-box.
+      2. Meanwhile, the worker fiber's dynamic-wind in-thunk refuses to abort for 25 ms (%cancel-preempt-grace-ns) to give cooperative (current-eval-cancel-operation) handlers a chance to run.
+      3. Any non-cooperative fiber waking up inside that 25 ms window continues executing side effects and writes (ok ...) into done-box, flipping subsequent eval-handle-await calls from 'interrupted to (ok .
+      ..).
+  • Fix:
+      • Make done-box strictly write-once (atomic-box-compare-and-swap!): once eval-handle-operation commits to 'interrupted, atomically seal done-box with the interrupted error and remove the handle from
+      active-evals immediately.
+      • Instead of an unconditional 25 ms grace window for all evals, only grant the grace window if user code actually read (current-eval-cancel-operation) (e.g., flip a coop-flag atomic box inside a
+      wrapper/getter or track cooperative registration); otherwise abort immediately on first in-thunk resume after cancel-box is set.
+
+  2. Cancelled blocking evals leak permanently in image-active-evals and never mark eval-handle-done?
+
+  • Where: scm/guixmacs/image.scm:703-707, scm/guixmacs/image.scm:786-795
+  • Live probe (PROBE-E): Cancelling (sleep 60) and awaiting eval-handle-await returned 'interrupted, then 50 ms later:
+  done?=#f active-count=1.
+  • Root cause: Removal from live-image-active-evals-table and setting done-box only happen in finish! when the spawned fiber exits. If user code is blocked on (sleep 60) or an abandoned (get-message ch), the
+  handle remains in image-active-evals (and ,evals / eval/list over RPC) for 60 s or forever in a long-running daemon.
+  • Fix: Remove the handle from active-evals on interrupt (or track state 'running / 'cancelling / 'done explicitly and prune cancelled handles from active-evals as soon as the caller's cancellation commits,
+  while keeping finish! idempotent).
+  ──────
+  High Findings
+  3. Path traversal in image-reload-module! escapes %load-path
+  • Where: scm/guixmacs/image.scm:978-986, scm/guixmacs/image.scm:1014-1028
+  • Live probe (PROBE-J): With %load-path containing only /tmp/gm-adv-trav/sub, calling (image-reload-module! img (list (string->symbol "..") 'escape)) resolved /tmp/gm-adv-trav/sub/../escape.scm and executed
+  arbitrary Scheme code outside %load-path (traversal-result=#t). A symbol containing #\nul also bypasses validation and throws an unexpected error in string->os-path.
+  • Impact: (guixmacs repl) exposes module/reload directly over RPC, turning this into arbitrary file loading outside %load-path.
+  • Fix: Validate every symbol in mod-name inside module-name->rel-path: reject empty names, ".", "..", any segment containing / or \x00.
+
+  4. Unbounded exception messages & stdout/stderr capture cause OOM and break the 4 MiB RPC wire limit
+  • Where: scm/guixmacs/image.scm:428-444, scm/guixmacs/image.scm:574-576
+  • Live probe (PROBE-A2): Evaluating (+ (make-string 1000000 #\Z) 1) produced a 1,000,053-byte eval-error-message.
+  • Root cause:
+      1. format-guile-exception calls (apply format #f msg irrs) directly on raw irritants without bounding irritant reprs or final message length. A 5 MB string/vector irritant explodes eval-error-message
+      past (guixmacs wire)'s 4 MiB frame cap, forcing RPC eval/region to fail with -32603.
+      2. out-port, err-port, and warn-port are unbounded (open-output-string) ports. A runaway (let loop () (display "AAAA") (loop)) can exhaust heap before cancellation fires.
+  • Fix:
+      • Pre-sanitize/truncate irritants (or bound the formatted message to e.g. 4 KiB using a bounded output port / truncated safe-value-repr).
+      • Back out-port / err-port / warn-port with a soft bounded capture port (e.g., 1 MiB default cap, configurable via #:max-output-bytes, appending "\n...[output truncated]" once full).
+  5. image-reload-module! never removes dropped exports (removed-exports is always '()) and accepts mismatched files
+
+  • Where: scm/guixmacs/image.scm:988-1048
+  • Live probes (PROBE-F, PROBE-M):
+      • PROBE-F: Reloading (adv-rm) after removing drop from #:export returned prev=(drop keep) cur=(drop keep) removed=() — drop remained permanently exported! Guile's define-module only adds exports to an
+      existing module-public-interface, never removing stale ones.
+      • PROBE-M: Reloading (claimed-mod) when claimed-mod.scm contained only (define just-a-script 42) (no define-module) returned (ok <reload-report>) and recorded (claimed-mod) in live-image-reloads even
+      though (resolve-module '(claimed-mod) #f #:ensure #f) was still #f.
+  • Fix:
+      • Verify the file declares/targets mod-name (check (equal? (eval-outcome-module-name outcome) mod-name) or pre-scan for define-module matching mod-name).
+      • To genuinely reconcile removed exports (and make reload-report-removed-exports real), compute the new file's declared exports (or clear/re-sync module-public-interface against the reloaded declaration
+      while preserving eq? identity of the module and its public interface — noting module-remove! on the public interface removes stale exports cleanly without breaking existing importers' module object
+      references).
+      • Also serialize concurrent reloads of the same mod-name (per-module lock or reload-in-progress guard) so two fibers don't interleave form evaluation inside the same module.
+  6. Closing captured string ports crashes background fibers spawned during eval
+
+  • Where: scm/guixmacs/image.scm:587-591, scm/guixmacs/image.scm:664
+  • Live probe (PROBE-I): Evaluating (spawn-fiber (lambda () (sleep 0.02) (display "late"))) caused the spawned fiber to crash 20 ms later with Wrong type argument in position ~A: ~S because it inherited out-
+  port as (current-output-port) and image-eval-region called (close-port out-port) on return!
+  • Impact: Huge Lisp Machine footgun — spawning background Fibers services from the REPL/eval-region is a core workflow, and any (display ...)/(format #t ...) in a spawned fiber crashes as soon as the
+  spawning eval finishes.
+  • Fix: Use a soft output port (which also solves the byte-cap issue in #4!) with an atomic active? flag: while the eval is active, writes go to the capture buffer; once the eval finishes, flip active? to #f
+  and forward subsequent writes from escaped background fibers to the outer orig-out-port/orig-err-port (never closing the soft port!).
+
+  7. Stack-frame leakage & object-table eviction storm on errors
+
+  • Where: scm/guixmacs/image.scm:471-515
+  • Live probes (PROBE-A, PROBE-L):
+      • Even a 1-line eval (+ c 1) leaked frame 1 (guixmacs/image.scm:642) with 14 internal bindings (#:from, #:to, #:env, #:opts, closure, tmp, ...) AND frame 2 (ice-9/boot-9.scm with-exception-handler) into
+      eval-error-frames and registered all 14 internal objects into the user's <live-image> object table.
+      • Because capture-stack-frames only skips internal-handler-frame? at the top (skipping?) and eagerly registers up to 64 × 32 = 2,048 locals per exception, just 2 deep stack errors evict the user's
+      entire 4,096-entry live object table.
+  • Fix:
+      • Stop walking frames once capture-stack-frames hits the bottom boundary frame in guixmacs/image.scm (i.e., after skipping? becomes #f, terminate the loop as soon as a frame has filename ending in
+      "guixmacs/image.scm" — or use a dedicated inner prompt/marker right around (call-with-values thunk ...)!).
+      • Cap total objects registered per exception (e.g. only register bindings for the top N user frames or keep a per-error budget like 128 bindings, or store raw values inside <stack-frame> and register
+      lazily on inspection!).
+
+  ──────
+  Medium Findings
+
+  8. image-eval-region leaks target-mod into (current-module) on prompt abort (including preemptive cancel)
+
+  • Where: scm/guixmacs/image.scm:648-665
+  • Live probe (PROBE-C2): User code calling (abort-to-prompt outer-tag 'escaped) bypassed with-exception-handler and left (current-module) permanently mutated to m-target (module-leaked-in-same-fiber?=#t).
+  The same happens when image-eval-async preemptively aborts to cancel-tag.
+  • Fix: Bind the module via Guile's module fluid / save-module-excursion or an inner dynamic-wind / call-with-prompt cleanup (note: in Guile, dynamic-wind does not create a C continuation barrier in Fibers —
+  image-eval-async already uses dynamic-wind with Fibers — or bind the %current-module fluid via with-fluid*, which unwinds cleanly on abort-to-prompt with zero thunk overhead on fiber yields).
+
+  9. resolve-target-module creates broken empty modules without (guile) imports
+
+  • Where: scm/guixmacs/image.scm:519-523
+  • Live probe (PROBE-H): (image-eval-string img "(+ 1 2)" #:module '(gm-adv-fresh-empty)) created a bare module with empty module-uses and failed with "Unbound variable: +", while permanently leaving that
+  broken empty module registered in Guile's global module tree.
+  • Fix: Match the fix we applied in repl.scm: if mod is a symbol list that doesn't yet exist (resolve-module mod #f #:ensure #f returns #f), either populate (module-use! m (resolve-interface '(guile))) when
+  creating it, or require #:create-module? / return GM_ENOENT if nonexistent.
+
+  10. debugger-hook runs with captured ports still active
+
+  • Where: scm/guixmacs/image.scm:604-607
+  • Issue: (hook img ex frames) executes inside (parameterize ((current-output-port out-port) ...)), so anything a debugger hook prints to stdout/stderr gets swallowed into eval-error-stdout/eval-error-stderr
+  instead of reaching the real terminal/logger.
+  • Fix: Restore (current-output-port orig-out) / (current-error-port orig-err) around invoking hook.
+
+  11. Unbounded line/col bignums & unbounded synchronous file reads
+
+  • Where: scm/guixmacs/image.scm:557-564, scm/guixmacs/image.scm:867-880
+  • Issues:
+      • Passing a bignum like (expt 10 20) for #:line or #:col passes exact-nonneg-int? and then throws an unhandled out-of-range error in set-port-line! instead of &assertion.
+      • Without #:pool, read-utf8-source-file calls get-bytevector-all with no file-size cap (reading e.g. /dev/zero or a multi-GB file will OOM or hang).
+      • slice-file-lines (scm/guixmacs/image.scm:888-911) silently clamps end-line past EOF rather than erroring or explicitly documenting clamping.
+
+  ──────
+  What Held Up Well Under Adversarial Probing
+
+  • Per-fiber (current-module) isolation (PROBE-B, PROBE-B2, PROBE-B3): Even under #:parallelism 1 with overlapping sleeps, Guile Fibers isolates dynamic state across sibling fibers cleanly.
+  • safe-value-repr (PROBE-G, PROBE-K): truncated-print safely bounded a 50 KB string (to 120 chars), cyclic vector, cyclic hash table, depth-3000 nested list (119 chars), and a hostile 500 KB custom SRFI-9
+  record printer (len=1), without infinite recursion or stack overflow.
+  • Cyclic irritants (PROBE-A), non-exception throws (PROBE-H (raise-exception 42)), and 0-value returns (PROBE-H (values)): All handled cleanly without crashing.
+  • Bounded FIFO object table math (image-register-object! / image-recent-objects): Two-list queue eviction and newest-first ordering are exact.
+  
+** 2. (guixmacs inspect) — scm/guixmacs/inspect.scm (~380 LOC)
+  First-class, data-first, extensible introspection & describe-* engine. Returns pure Scheme records (which the CLI formats cleanly now, and M2's Compose UI will render directly as clickable interactive
+  presentations later).
+  Core Introspection Records
+
+  • <source-loc>: filename, line (1-based for display), col, resolved-path (resolved on %load-path when available).
+  • <description>:
+      • kind ('procedure | 'macro | 'module | 'record | 'contract | 'implementation | 'wire-schema | 'image | 'eval-handle | 'os-path | 'pty | 'io-pool | 'managed-fd | 'value | …)
+	• name (symbol/string or #f)
+	• summary (one-line human summary)
+	• doc (docstring or #f)
+	• signature (structured arglist / arities for procedures, fields for records, ops for contracts, tags for wire schemas, or #f)
+	• source (<source-loc> or #f)
+	• module-name (defining/resolved module or #f)
+	• slots (ordered alist of (label . <object-ref>) — every child value is registered in <live-image> so you can recursively drill into any slot of any object!)
+	• meta (extra structured metadata alist)
+
+  Public describe-* & Introspection API
+
+  • (describe img val) — Dispatches through an extensible describer table (register-describer! pred handler) so every type gives rich structured output, falling back to generic SRFI-9 record / procedure /
+  macro / module / collection / primitive describers.
+  • (describe-symbol img sym #:key (module '(guile-user))) — Resolves sym in module, tells you whether it's exported/imported/local, its defining module, and describes its bound value (procedure, macro,
+  contract, record, variable).
+  • (describe-procedure img proc) — Extracts name, docstring (procedure-documentation), structured arguments (program-arguments-alist + find-program-arities), free variables, and exact <source-loc> (program-
+  source).
+  • (describe-macro img mac) — Extracts macro-name, macro-type, and transformer source location (program-source on macro-transformer).
+  • (describe-module img mod-or-name) — Lists module name, source file, used/imported modules, exported bindings vs. internal bindings (categorized by procedures/macros/contracts/values), and live reload
+  status.
+  • (describe-record img rec) — Uses record-type-descriptor, record-type-name, record-type-fields, and record-accessor to expose every field name + live <object-ref> value!
+  • (describe-object img obj-id) — Looks up $id in <live-image> and returns (describe img val) (drill-down inspection!).
+  • (describe-image img) — Introspects the live Lisp Machine itself: Guile/GC/ABI/platform (env.scm), uptime, active Fibers evals, loaded guixmacs modules, reloaded modules, and recent $id object handles.
+  • (find-source img target #:key (module '(guile-user))) — Resolves <source-loc> for any symbol, procedure, macro, module name, or $id handle (including procedures defined via core.go or image-eval-region!).
+  • (apropos img pattern #:key (module #f) (exported-only? #f) (limit 100)) — Walks either a single module or all loaded modules (via (resolve-module '() #f) + module-submodules), returning structured
+  <apropos-hit> records (module, symbol, kind, exported?, summary, doc-first-line).
+  • Built-in custom describers registered at load time:
+      • M0 types: <gm-contract>, <gm-implementation>, <wire-schema>, <os-path>, <utf8-decoder>, <io-pool>, <pty>, <managed-fd>, <event-signal>, <monotonic-timer>, <signal-watcher>, <fd-multiplexer>, <runtime-
+      env>.
+      • M0.5 types: <live-image>, <eval-handle>, <eval-outcome>, <eval-error>, <stack-frame>.
+  • Extensible protocol for M1 & M2: (register-describer! name pred handler) so M1's SumTree/Tree-sitter CST nodes and M2's Compose SlotTables/Snapshots plug in with 10 lines of code.
+  • Renderer: (format-description desc) and (description->wire desc) (converts <description> to pure S-exp alist for RPC transport over the Unix socket!).
+  
+  ──────
+*** Planning
+Here is the implementation plan for (guixmacs inspect) — the data-first, extensible introspection, describe-*, apropos, and find-source spine sitting directly on top of (guixmacs image).
+
+  (Live-verified on both Guile 3.0.11 and Guile 4.0 Whippet against compiled build/core.go: program-source, program-arguments-alist, procedure-documentation, find-program-arities, program-free-variable-ref,
+  macro-transformer source lookup, and module-local-variable/module-submodules/module-uses all work identically across both cells—even returning exact guixmacs/kernel/reactor.scm:112 and
+  guixmacs/contracts.scm:332 locations straight out of bundled core.go!)
+  ──────
+  1. Scope & Hard Invariants
+
+  Files to create / modify:
+
+  1. [NEW] scm/guixmacs/inspect.scm (~450–520 LOC)
+  2. [MODIFY] scm/manifest.scm — insert "guixmacs/inspect.scm" immediately after "guixmacs/image.scm" and before "guixmacs/boot.scm"
+  3. [NEW] tests/test-inspect.scm — SRFI-64 unit & introspection test suite
+  4. [MODIFY] Makefile — add check-inspect target and wire into check:
+
+  Invariants preserved:
+  • Zero C changes.
+  • INV-B3 (Dual-Guile Parity): Zero warnings under compile-go.scm and bundle-go.scm (-Warity-mismatch -Wunbound-variable -Wunused-variable -Wshadowed-toplevel) on both Cell 1 (Guile 3.0.11) and Cell 2 (Guile
+  4.0 Whippet). All private helpers use inspect-* prefixes to avoid cross-module -Wshadowed-toplevel collisions in core.go.
+  • INV-B5 (Zero Eager Cold-Boot Imports): Zero (fibers ...) or (system repl ...) imports at all; strictly #:autoload for (system vm program), (system vm debug), and (ice-9 pretty-print) so --boot-probe cold
+  boot stays fast.
+  • INV-E1 / INV-E2: Expected lookup misses (unbound symbol, unknown $id, missing source file, unloaded module) return (err <kernel-error>) (GM_ENOENT / GM_EINVAL); invalid caller arguments raise compound
+  &assertion via raise-assertion-error.
+  ──────
+  2. Core Data Model (scm/guixmacs/inspect.scm)
+  1. <source-loc>
+      • Fields: filename (string), line (1-based exact positive integer or #f), col (0-based exact non-negative integer or #f), resolved-path (resolved on-disk path string via %load-path or direct path, or
+      #f).
+      • API: make-source-loc, source-loc?, accessors, format-source-loc ("file:line:col"), source-loc->wire, source-loc-excerpt.
+  2. <description>
+      • Fields:
+          • kind — symbol ('procedure, 'macro, 'module, 'record, 'contract, 'implementation, 'wire-schema, 'image, 'eval-handle, 'eval-outcome, 'eval-error, 'stack-frame, 'reload-report, 'os-path, 'pty, 'io-
+	  pool, 'managed-fd, 'pair, 'vector, 'bytevector, 'hash-table, 'value, …)
+	  • name — symbol/string or #f
+	  • summary — single-line human summary string
+	  • doc — docstring or #f
+	  • signature — structured signature (arglist/arities for procedures, fields for records, op specs for contracts, tags for wire schemas, or #f)
+	  • source — <source-loc> or #f
+	  • module-name — defining/resolved module name list or #f
+	  • object-ref — <object-ref> for the described value itself (or #f for non-value descriptions like a synthetic summary), so M2 Compose presentations know its $id
+	  • slots — ordered alist of (label . <object-ref>) where every child value is registered in <live-image> for recursive drill-down
+	  • meta — extra structured metadata alist (e.g., binding-scope, exported?, truncated?, total-length)
+	• API: make-description, description?, accessors, format-description, description->wire.
+  3. <apropos-hit>
+      • Fields: module (module-name list), symbol, kind ('procedure | 'macro | 'contract | 'value), exported? (boolean), summary (string), doc-line (first line of docstring or #f).
+	• API: apropos-hit?, accessors, format-apropos-hits, apropos-hit->wire.
+  ──────
+  3. Public APIs & Internal Behavior
+  A. Extensible Describer Registry (Designed for M0/M0.5 Now, M1/M2 Later)
+
+  • (register-describer! name pred handler #:key (priority 0)) — Guarded by an ice-9 threads mutex; replaces any existing entry with the same name (idempotent on hot-reload!) and maintains descending priority
+  order. handler has signature (lambda (img val obj-ref) -> <description>).
+  • (unregister-describer! name)
+  • (registered-describers) → ordered list of describer names.
+  • Built-in custom describers registered at load time:
+      • M0 Contracts/Wire: <gm-contract> (lists all ops + arity specs), <gm-implementation> (contract ref + vtable op slots), <wire-schema> (version + tags + required/optional fields), <wire-unknown>
+      • M0 Results/UTF-8: <gm-ok>, <gm-err>, <kernel-error>, <utf8-error>, <os-path> (byte length, utf8?, display string, raw bytes slot), <utf8-decoder> (mode, pending count)
+      • M0 Env & Kernel Resources: <runtime-env>, <managed-fd> (fd or 'closed), <event-signal>, <monotonic-timer>, <signal-watcher>, <fd-multiplexer>, <io-pool>, <pty> (pid, master fd)
+      • M0.5 Image: <live-image> (delegates to describe-image), <eval-handle> (id, module, filename:line, done?, interrupted?), <eval-outcome>, <eval-error> (kind, message, frames registered as drill-down
+      slots!), <stack-frame> (proc, <source-loc>, captured local bindings directly as drill-down slots!), <reload-report>
+
+
+  B. describe-* Suite
+  • (describe img val)
+      • Registers val via image-register-object! (unless *unspecified*, which gets #f id).
+	• Checks custom describers in priority order; falls back to generic describers:
+	  • procedure? → describe-procedure
+	  • macro? → describe-macro
+	  • module? → describe-module
+	  • record? → describe-record
+          • Collections (pair?, vector?, bytevector?, hash-table?): registers up to %max-collection-slots (32) entries/elements as drill-down slots, records (total-length . N) and (truncated? . #t/#f) in meta.
+		  Cycle-safe list traversal (bounded step count + tortoise/hare cycle check) so cyclic and improper lists terminate in O(1) without hanging!
+	  • exception?, port?, atomic-box?, primitives (number?, string?, symbol?, boolean?, etc.)
+
+  • (describe-symbol img sym #:key (module '(guile-user)))
+      • Resolves sym in module. Returns (err <kernel-error GM_ENOENT>) if unbound.
+	• Determines exact binding origin by checking (module-local-variable mod sym) first ('local), else walking (module-uses mod) recursively (with a hashq visited set) matching the Guile variable box by eq?
+	— accurately identifying the true defining module even across re-exports and renames!
+	• Checks (module-public-interface defining-mod) for exported?, describes the bound value, and enriches the returned <description> with name = sym, module-name = defining-mod-name, and meta (binding-
+	scope, exported?, queried-module).
+  • (describe-procedure img proc)
+      • Extracts procedure-name, procedure-documentation, structured arglist via program-arguments-alist (falling back to find-program-arities / procedure-minimum-arity for C primitives and case-lambda),
+      <source-loc> via (program-source proc 0), and closure free variables via program-num-free-variables + program-free-variable-ref (capped at 32 slots, registered in img).
+  • (describe-macro img mac)
+      • Extracts macro-name, macro-type, <source-loc> from (program-source (macro-transformer mac) 0), and exposes transformer as an inspectable <object-ref> slot.
+  • (describe-module img mod-or-name)
+      • Accepts a module object or non-empty symbol list; returns (err GM_ENOENT) if the named module isn't loaded (resolve-module name #f #:ensure #f).
+	• Resolves module source file on %load-path (foo/bar.scm), lists uses (imported module names), categorizes exported bindings vs. internal-only bindings (procedures, macros, contracts, values), includes
+	reload status from (live-image-reloads img), and exposes exported bindings as drill-down slots (capped at 64 with full sorted export list in meta).
+  • (describe-record img rec)
+      • Introspects any SRFI-9 record via record-type-descriptor, record-type-name, record-type-fields, and record-accessor, exposing every field name paired with its live <object-ref> value.
+  • (describe-object img obj-id)
+      • Resolves $obj-id via (image-object-ref img obj-id) and returns (ok (describe img val)) (or propagates (err GM_ENOENT)).
+  • (describe-image img)
+      • Summarizes the running Lisp Machine: detect-runtime-env (Guile version, GC backend, kernel ABI, platform), uptime, active <eval-handle> count & slots, loaded guixmacs modules, reloaded modules, and
+      recent $id objects.
+
+
+  C. Drill-Down Inspection, Source Lookup, & apropos
+
+  • (inspect-slot img obj-id key) & (inspect-path img obj-id keys)
+      • Resolves $obj-id, describes it, and selects a slot by exact label (symbol/string) or 0-based numeric index, returning (ok <description>) of the target slot's live object (or (err GM_ENOENT) / (err
+      GM_EINVAL)). Enables effortless drill-down like (inspect-path img err-id '(frames 0 bindings 0))!
+  • (find-source img target #:key (module '(guile-user)))
+      • Polymorphic source resolver accepting:
+  	  • symbol? (resolves in module → procedure/macro/module source)
+	  • procedure? (program-source proc 0)
+	  • macro? (program-source (macro-transformer mac) 0)
+	  • module? or module-name list (resolves a/b/c.scm on %load-path)
+			• <stack-frame> (reconstructs <source-loc> from frame file/line/col)
+	  • <reload-report> (uses reload-report-path)
+	  • positive exact integer $id (looks up in img and resolves its value)
+	• Returns (ok <source-loc>) or (err <kernel-error GM_ENOENT>).
+  • (source-loc-excerpt loc #:key (before 2) (after 8))
+      • Reads (source-loc-resolved-path loc) via (guixmacs utf8) utf8->string-strict, returning (ok (list (cons line-no text) ...)) for lines (max 1 (- line before)) .. (+ line after) (or lines 1..(+ 1 after)
+      when line is #f), or (err <kernel-error>|<utf8-error>).
+  • (apropos img pattern #:key (module #f) (exported-only? #f) (include-docs? #t) (limit 100))
+      • Literal case-insensitive substring search (immune to regex metacharacters like ?, *, ->, +, [).
+		• Walks either module or the entire loaded module tree from (resolve-module '() #f) via module-submodules (using a hashq visited set).
+	• Ranks hits: exact symbol match → prefix match → symbol substring → docstring match (then alphabetically), capped at limit.
+
+
+  D. Text Formatters & Pure S-Exp Wire Projection
+
+  • (format-description desc #:key (max-slots 32)) — Clean human-readable multi-line text representation (for the upcoming concurrent REPL ,d / ,i commands).
+  • (format-apropos-hits hits) — Clean tabular summary of module :: symbol [kind] — doc.
+  • (description->wire desc), (apropos-hit->wire hit), (source-loc->wire loc) — Convert records to pure canonical S-expression alists containing only symbols, strings, numbers, booleans, lists, and object-ref
+  alists	(guaranteed write/read round-trippable over the upcoming (guixmacs repl) Unix socket!).
+  ──────
+  4. Verification Plan (tests/test-inspect.scm)
+
+  Run on both Cell 1 (Guile 3.0.11 / BDW-GC) and Cell 2 (Guile 4.0 / Whippet), booted from build/core.go:
+
+  1. Procedures (describe-procedure): compiled core.go proc (close-fd! — doc + guixmacs/kernel/reactor.scm:112 + named args), live image-eval-region proc (exact virtual file/line/col), C primitive (car —
+  arity, #f source), and closure (captured free-variable slots).
+  2. Macros (describe-macro): define-contract from core.go (guixmacs/contracts.scm) + live-eval'd define-syntax macro.
+  3. Symbols (describe-symbol): local, exported, imported (verifying defining module resolution by variable-box eq?), and unbound (GM_ENOENT).
+  4. Modules (describe-module): (guixmacs kernel reactor) and (guixmacs image) (uses, categorized exports, source path, reload report integration) + unloaded module (GM_ENOENT).
+  5. Records & Built-in Custom Describers: generic SRFI-9 record field drill-down + <gm-contract>, <wire-schema>, <os-path>, <eval-error>, <stack-frame>, <live-image>, <io-pool>, <pty>, <managed-fd>.
+  6. Drill-down (describe-object, inspect-slot, inspect-path): step from a runtime <eval-error> $id → frame 0 → captured local variable $id → value.
+  7. Extensibility (register-describer!, priority ordering, unregister-describer!): verify custom describer overrides generic record describer and restores cleanly on unregister.
+  8. Source lookup & excerpts (find-source, source-loc-excerpt): resolve core.go procedure, macro, <stack-frame>, $id, and read real source lines from a temp file and from scm/guixmacs/kernel/reactor.scm.
+  9. apropos: single-module and all-module searches, docstring matching, special characters (->, ?, *), exported-only?, ranking & limit cap.
+  10. Hostile data, wire round-trip, & invariants: cyclic list, improper list, 100 KB bytevector, 500-element vector/hash-table truncation, write→read round-trip of description->wire/apropos-hit->wire/source-
+  loc->wire, format-description, invalid-argument &assertion checks, make check-invariants (INV-B5), and make bench-boot.
+*** Implementation
+What Changed
+
+  • **scm/guixmacs/inspect.scm** — Implemented the data-first, extensible introspection spine:
+      • Core records: <source-loc> (make-source-loc, format-source-loc, source-loc->wire, source-loc-excerpt), <description> (make-description, format-description, description->wire), and <apropos-hit>
+      (format-apropos-hits, apropos-hit->wire).
+      • Extensible describer registry: register-describer!, unregister-describer!, registered-describers (backed by atomic boxes + mutex so hot-reloading and lookups are safe and lock-free), pre-populated
+      with custom describers for all M0 & M0.5 types (<gm-contract>, <gm-implementation>, <wire-schema>, <wire-unknown>, <gm-ok>, <gm-err>, <kernel-error>, <utf8-error>, <os-path>, <utf8-decoder>, <runtime-
+      env>, <managed-fd>, <event-signal>, <monotonic-timer>, <signal-watcher>, <fd-multiplexer>, <io-pool>, <pty>, <live-image>, <eval-handle>, <eval-outcome>, <eval-error>, <stack-frame>, <reload-report>).
+      • describe-* & drill-down API: describe, describe-symbol (variable-box eq? traversal over module-uses to find exact defining module & export status), describe-procedure (docstring, structured
+      arglist/arities, core.go & region file:line:col source locations, compiled closure free-variable slots), describe-macro, describe-module, describe-record (plus first-class record-type handling),
+      describe-object, describe-image, inspect-slot, inspect-path, find-source, and apropos (literal case-insensitive search with ranking and limit).
+      • Safety & cold-boot hygiene: Cycle-safe tortoise-and-hare list scanning + bounded collection slots (32), canonical write/read round-trippable wire projections, and #:autoload for (system vm program) /
+      (system vm debug) with zero (fibers ...) or (system repl ...) imports (INV-B5).
+  • **scm/guixmacs/image.scm** — Guarded value-type-tag so (record-type? val) is checked before (false-if-exception (exception? val)), preventing Guile 3.0.11's exception? from throwing not-a-record-type on
+  <record-type> descriptors.
+  • **scm/manifest.scm** — Added "guixmacs/inspect.scm" after "guixmacs/image.scm" and before "guixmacs/boot.scm".
+  • **Makefile** — Added check-inspect target and wired it into check.
+  • **tests/test-inspect.scm** — Added 10 SRFI-64 test groups (144 assertions) covering compiled core.go + live-eval + primitive + closure procedures, macros, local/exported/imported/unbound symbols, modules,
+  generic records & M0/M0.5 custom describers, inspect-slot/inspect-path drill-down into captured crash locals, describer extensibility/priority, find-source & source-loc-excerpt, apropos, hostile
+  cyclic/large inputs, wire round-trips, and &assertion checks.
+
+  Verification Results
+
+  • Cell 1 (guix shell -L guix -D guixmacs — Guile 3.0.11 / BDW-GC):
+      • Build + core.go (11 modules bundled): 0 warnings
+      • make check-invariants: 8 passed, 0 failed
+      • make check-inspect: 144 passed, 0 failed, 0 xpass, 0 skipped
+      • make check-image: 118 passed, 0 failed, 0 xpass, 0 skipped
+      • make check-unit: 207 passed, 0 failed, 0 xpass, 0 skipped
+      • make bench-boot: min=18.53ms median=29.37ms p95=45.07ms (budget <= 150.0ms)
+      • Live INV-B5 probe: OK
+  • Cell 2 (guix shell -L guix -D guixmacs-whippet — Guile 4.0 / Whippet):
+      • Clean build + core.go (11 modules bundled): 0 warnings
+      • make check-invariants: 8 passed, 0 failed
+      • make check-inspect: 144 passed, 0 failed, 0 xpass, 0 skipped
+      • make check-image: 118 passed, 0 failed, 0 xpass, 0 skipped
+      • make check-unit: 207 passed, 0 failed, 0 xpass, 0 skipped
+      • make bench-boot: min=16.96ms median=24.45ms p95=44.52ms (budget <= 150.0ms)
+      • Live INV-B5 probe: OK
+*** Adversarial review
+** 3. (guixmacs repl) — scm/guixmacs/repl.scm (~450 LOC)
+  Versioned S-exp RPC wire protocol, Fibers Unix-socket server, upgraded concurrent default --repl, --daemon, and --connect.
+  Wire Schema (%repl-wire-schema v1 via (guixmacs contracts) define-wire-schema)
+  • Framing: <byte-length>\n<utf8-sexp-bytes> with a 16 MiB cap and audited (guixmacs utf8) decoding.
+  • Client → Server messages:
+      • hello (client, version)
+	• eval (id, code, module, filename, line, col) — handles both single expressions and multi-form live eval regions!
+	• eval-file-region (id, path, start-line, end-line, module)
+	• interrupt (id)
+	• reload (id, module, path)
+	• set-module (id, module)
+	• describe (id, target-kind, target, module) — target-kind ∈ 'symbol | 'object | 'module | 'image | 'expr
+	• apropos (id, pattern, module, limit)
+	• find-source (id, target-kind, target, module)
+		• list-evals (id) / ping (id) / shutdown (id)
+  • Server → Client messages:
+      • hello-ok, eval-ok, eval-err, reload-ok, reload-err, describe-ok, apropos-ok, source-ok, evals-ok, pong, error.
+
+
+  Unix Socket & Stdin Transport Hygiene
+
+  • Default socket path: $XDG_RUNTIME_DIR/guixmacs/default.sock (fallback /tmp/guixmacs-<uid>/default.sock), overridable via GUIXMACS_SOCKET or --socket PATH. Directory 0700, socket 0600.
+  • Stale vs. live socket check: Before unlinking an existing path, probe with non-blocking connect; fail cleanly with EADDRINUSE if live, unlink only on ECONNREFUSED.
+  • Signals: Installs (sigaction SIGPIPE SIG_IGN) on server/client start; uses M0 <signal-watcher> for SIGINT (interrupt active eval without killing REPL/daemon) and SIGTERM/SIGHUP (clean shutdown + socket
+  unlink).
+  • Stdin edge cases handled properly:
+      • Detects (stat:type (stat 0)): regular redirected files (guixmacs --repl < file.scm) read directly without triggering Linux epoll EPERM; TTYs/pipes/sockets save original F_GETFL, enable O_NONBLOCK,
+      read via Fibers make-managed-fd-operation (unguarded so GC never closes FD 0!) + streaming <utf8-decoder>, and restore F_GETFL on unwind/exit.
+      • Multi-line input accumulation on interactive TTYs (...  continuation prompt until balanced S-expression).
+
+
+  Interactive REPL Meta-Commands (identical in both --repl and --connect!)
+
+  • ,d <sym|$id> / ,describe <sym|$id> — Structured describe-symbol / describe-object
+  • ,dm <mod> / ,describe-module <mod> — Full module breakdown (exports, internals, uses, source path)
+  • ,di / ,describe-image — Live image status (Guile/GC, uptime, active evals, modules)
+  • ,i <$id|expr> / ,inspect <$id|expr> — Evaluate or resolve $id and display numbered drill-down slots ($N)
+  • ,a <pattern> / ,apropos <pattern> — Search symbols & docstrings across loaded modules
+  • ,src <sym|$id> / ,source <sym|$id> — Resolve file:line:col and display surrounding source context
+  • ,m <mod> / ,module <mod> — Switch session module (isolated per-Fiber / per-client)
+  • ,reload <mod> / ,load <file> — Live hot-reload module or load file into running image
+  • ,region <file> <start> <end> — Live eval region from <file> lines start..end with authentic line numbers
+  • ,bt / ,locals <frame> — Print last structured backtrace and inspect captured live local bindings ($id)!
+  • ,evals / ,cancel <id> — List or interrupt concurrent background evals
+  • ,help / ,q — Help / detach or exit
+
+  Upgraded CLI in scm/guixmacs/boot.scm
+
+  • guixmacs --repl [--socket PATH | --no-socket] — Upgraded default! Boots run-fibers with a <live-image> + concurrent interactive REPL (optionally also listening on a Unix socket if --socket PATH is passed,
+  so another terminal can attach to your running REPL!).
+  • guixmacs --daemon [--socket PATH] — Boots headless <live-image> + Unix-socket server (defaults to $XDG_RUNTIME_DIR/guixmacs/default.sock).
+  • guixmacs --connect [PATH] — Attaches interactive REPL client to a live daemon/image over the Unix socket.
+
+*** Plan
+1. Scope & Files
+  1. [NEW] scm/guixmacs/repl.scm (~550–650 LOC) — Versioned S-exp RPC wire schema, Fibers Unix-socket server & client actors, stdin/multi-line reader, meta-command engine, and run-interactive-repl / run-repl-
+  daemon / run-repl-client.
+  2. [MODIFY] scm/manifest.scm — Insert "guixmacs/repl.scm" after "guixmacs/inspect.scm" and before "guixmacs/boot.scm".
+  3. [MODIFY] scm/guixmacs/boot.scm — Replace #:autoload (system repl repl) (start-repl) with #:autoload (guixmacs repl) (run-interactive-repl run-repl-daemon run-repl-client); upgrade --repl to the
+  concurrent Fibers REPL by default; add --daemon and --connect.
+  4. [NEW] tests/test-repl.scm — SRFI-64 unit, concurrency, socket hygiene, and end-to-end CLI test suite.
+  5. [MODIFY] Makefile — Add check-repl target and wire into check:. (make repl automatically inherits the upgraded concurrent --repl!)
+  Invariants preserved:
+
+  • Zero C changes: c/launcher/main.c already blocks SIGINT/SIGTERM/SIGHUP and starts the C11 signal watchdog for all non-oneshot modes (including --repl, --daemon, --connect), so (make-signal-watcher (list
+  GM_SIGINT GM_SIGTERM GM_SIGHUP)) works out of the box (INV-F5).
+  • INV-B5: (guixmacs repl) uses #:autoload for all (fibers ...) modules (and zero (system repl ...) imports), and boot.scm uses #:autoload (guixmacs repl), keeping --boot-probe cold boot untouched.
+  • INV-B3: All private helpers use repl-* prefixes, mutable module state uses atomic boxes (never top-level set!), zero warnings on both Guile 3.0.11 and Guile 4.0 Whippet.
+  ──────
+  2. Wire Protocol (%repl-wire-schema v1)
+
+  Built directly on (guixmacs contracts) define-wire-schema with length-prefixed UTF-8 framing (<decimal-byte-length>\n<utf8-sexp-bytes>, max 16 MiB frame, 32-byte header cap, strict UTF-8 decoding via
+  (guixmacs utf8) utf8->string-strict):
+
+  • Client → Server:
+      • hello (client, version)
+	• eval (id, code, module, filename, line, col, capture-output?) — supports single expressions and multi-form live eval regions
+      • eval-file-region (id, path, start-line, end-line, module)
+	• interrupt (id, target-id) — cancels an in-flight eval on the same connection
+	• reload (id, module, path) — live hot-reload module or load file
+	• set-module (id, module) — switches per-session isolated module
+	• describe (id, target-kind ∈ 'symbol | 'object | 'module | 'image | 'expr, target, module)
+	• inspect-slot (id, object-id, path) — recursive drill-down via inspect-path
+	• apropos (id, pattern, module, exported-only?, include-docs?, limit)
+	• find-source (id, target-kind, target, module, excerpt?, before, after)
+	• list-evals (id) / ping (id) / shutdown (id)
+  • Server → Client:
+      • hello-ok (version, guixmacs-version, guile, gc, pid, session-id, module)
+	• eval-ok (id, values [wire <object-ref> alists], forms-count, stdout, stderr, warnings, module, elapsed-ns)
+      • eval-err (id, error-object-id [registered <eval-error> $id for instant ,i / ,locals drill-down!], kind, message, frames, stdout, stderr, warnings, elapsed-ns)
+	• reload-ok (id, module, path, forms-count, added-exports, removed-exports, warnings, elapsed-ns)
+	• describe-ok (id, description [from description->wire])
+	• apropos-ok (id, hits [from apropos-hit->wire])
+	• source-ok (id, source [from source-loc->wire], excerpt)
+	• evals-ok, module-ok, pong, error
+
+  ──────
+  3. Unix-Socket Server (<repl-server>) & Client (<repl-client>)
+  • Default socket path (default-repl-socket-path):
+      1. GUIXMACS_SOCKET env var if non-empty
+      2. Else $XDG_RUNTIME_DIR/guixmacs/default.sock if XDG_RUNTIME_DIR is set
+      3. Else /tmp/guixmacs-<uid>/default.sock
+  • Security & hygiene:
+      • Creates parent directory with mode 0700, binds PF_UNIX SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, chmod 0600 on socket file, listen.
+	• Stale vs. live socket detection: Probes existing socket path with non-blocking connect; refuses cleanly with EADDRINUSE if live (or if path is not a socket), unlinks only on ECONNREFUSED.
+	• Sets (sigaction SIGPIPE SIG_IGN) on server/client start so disconnected peers yield EPIPE instead of terminating the image (safe: pty.c resets SIGPIPE to SIG_DFL in children).
+	• Wraps listener and client sockets in M0 <managed-fd> with #:before-close calling core (@ (guile) close-port) and returning -1 (INV-F2 Fibers fdes-finalizers hygiene).
+  • Fibers actor topology:
+      • Server (start-repl-server, stop-repl-server!, call-with-repl-server):
+          • Accept fiber runs (choice-operation stop-op accept-op).
+          • Per connection: dedicated Writer fiber (draining a writer-ch via non-blocking send + make-managed-fd-operation 'write, preventing interleaved frames) + Reader fiber (decoding framed UTF-8 messages
+	  via recv! + make-managed-fd-operation 'read).
+	  • eval / eval-file-region / reload / describe 'expr execute asynchronously via image-eval-async (tracked in the session's req-id -> <eval-handle> map) so the Reader fiber stays responsive to
+	  immediate interrupt, ping, or parallel eval requests on the same socket.
+	  • Clean teardown cancels all session evals, closes <managed-fd>s, and unlinks the socket file on server stop.
+	• Client (repl-connect, repl-client-close!, call-with-repl-client + typed RPC helpers):
+	  • Matching Reader + Writer fibers with a pending-request table (req-id -> reply-cell), supporting concurrent requests and same-connection repl-client-interrupt!.
+
+
+  ──────
+  4. Upgraded Concurrent Interactive REPL & CLI (boot.scm)
+
+  Both local --repl and remote --connect run the same interactive loop over a tiny backend adapter (local vs remote):
+
+  • Stdin handling (TTY, pipe, & redirected regular files):
+      • Checks (stat:type (stat 0)):
+          • 'regular: reads directly with periodic yield-current-task (avoids Linux epoll EPERM on redirected regular files!).
+	  • 'char-special / 'fifo / 'socket: saves original F_GETFL, sets O_NONBLOCK, ensures (install-suspendable-ports!), wraps FD 0 in an unguarded <managed-fd> (#:guarded? #f so GC never closes stdin!),
+	  reads via make-managed-fd-operation 'read + current-read-waiter 'would-block abort + <utf8-decoder>, and restores F_GETFL on unwind/exit.
+
+  • Multi-line input & Ctrl-C (SIGINT):
+      • On interactive TTYs: displays guixmacs@(mod)>  (and ...  while accumulating an unclosed S-expression).
+		• Watches SIGINT/SIGTERM/SIGHUP via M0 <signal-watcher>:
+  	  • SIGINT while an eval is running interrupts ONLY that eval (eval-handle-interrupt! locally / repl-client-interrupt! remotely) and returns to the prompt.
+			• SIGINT while idle clears any partial input buffer; SIGTERM/SIGHUP exits cleanly (without stopping a remote daemon on --connect).
+
+  • Meta-commands (identical in --repl and --connect):
+      • ,d <sym|$id> / ,describe <sym|$id>
+      • ,dm <mod> / ,describe-module <mod>
+  	• ,di / ,describe-image
+      • ,i <$id|expr> [path...] / ,inspect <$id|expr> [path...]
+      • ,a <pattern> / ,apropos <pattern>
+      • ,src <sym|$id> / ,source <sym|$id> (resolves <source-loc> and prints numbered source excerpt!)
+      • ,m <mod> / ,module <mod>
+      • ,reload <mod> / ,load <file>
+      • ,region <file> <start> <end>
+  	• ,bt / ,locals <frame-idx> (uses the captured <eval-error> $id and frame locals!)
+  	• ,evals / ,cancel <id>
+	• ,help / ,q
+  • Upgraded CLI in scm/guixmacs/boot.scm:
+      • guixmacs --repl [--socket PATH] — Concurrent Fibers <live-image> REPL by default; passing --socket PATH also exposes the Unix-socket server on PATH so another terminal can --connect to your running
+      REPL!
+      • guixmacs --daemon [--socket PATH] — Headless Fibers <live-image> + Unix-socket server (defaults to (default-repl-socket-path)), prints listening socket path, exits cleanly on SIGINT/SIGTERM/SIGHUP or
+      RPC shutdown.
+	• guixmacs --connect [--socket PATH | PATH] — Attaches interactive REPL client to a live daemon (defaults to (default-repl-socket-path)).
+
+  ──────
+  5. Verification Plan (tests/test-repl.scm)
+
+  Run on both Cell 1 (Guile 3.0.11 / BDW-GC) and	Cell 2 (Guile 4.0 / Whippet), booted from build/core.go:
+
+	1. Wire schema	& framing: round-trip of all tags, <wire-unknown> tolerance, oversized frame & invalid UTF-8 rejection.
+	2. Socket security & lifecycle: 0700 dir / 0600 socket perms, live socket EADDRINUSE refusal, stale socket ECONNREFUSED cleanup, clean socket unlink on stop, abrupt client disconnect (EPIPE, zero SIGPIPE
+  crash).
+  3. Concurrent multi-client RPC & Fibers safety: two clients in isolated modules running concurrent evals with sleep / channels / <io-pool> / <pty> (0 continuation barriers); live $id object handles +
+  describe + inspect-slot drill-down into an eval-err's captured frame locals.
+  4. Live eval-region, apropos, find-source + excerpt, & hot reload over Unix socket.
+  5. Same-connection interruption: interrupt (let loop () (loop)) (<200 ms) and (sleep 60) (<100 ms) on the same socket, then verify the connection stays healthy for subsequent evals.
+  6. End-to-end upgraded CLI subprocess tests (build/guixmacs):
+      • build/guixmacs --repl with piped stdin AND redirected regular-file stdin (< tmp.scm) exercising eval, ,d close-fd!, ,a os-path->, ,src close-fd!, ,q.
+      • build/guixmacs --daemon --socket <tmp> + two build/guixmacs --connect <tmp> sessions sharing live state + clean SIGTERM shutdown & socket unlink.
+      • make check-invariants, make check-unit, make check-image, make check-inspect, make check-repl, make bench-boot, and live INV-B5 probe on both Guile 3.0.11 and Guile 4.0 Whippet.
+  ──────
+
+*** EBP & Jetpacs
+ What We Reuse Directly from EBP 3.1 & ebp.el
+  1. Pure Wire Layer Separation (ebp-wire.el → new (guixmacs wire)):
+      • Just like ebp-wire.el owns framing/limits/envelope with zero sockets, timers, or actors, we split out scm/guixmacs/wire.scm (~220 LOC).
+	• Standard Content-Length framing (EBP SPEC §6.1–6.2) instead of a one-off <len>\n format:
+        Content-Length: <decimal-octet-count>\r\n
+	\r\n
+	<UTF-8 body>
+  	  • Reuses every strict receiver rule from ebp-wire.el: raw bytevector octet accounting before UTF-8 decoding (prevents frame smuggling), 8,192-byte header cap, 4 MiB default body cap, case-
+	  insensitive header names, strict unsigned decimal Content-Length (0 or [1-9][0-9]*, no leading zeros, no signs, no embedded LF/control bytes), duplicate/missing/malformed header → immediate close,
+	  oversized declaration → optional log.error (1400 frame-too-large) + immediate close (never drain an unbounded body), mid-frame EOF → clean termination without resync, and stream synchronization
+          preserved across body parse faults (delivering pipelined frames that follow!).
+      • Pre-parse linear nesting-depth guard (ebp--exceeds-depth-p, EBP SPEC §4.5):
+	  • Linear O(n) scan over S-expression ( / [ depth (skipping strings and ; / #|...|# comments, capped at 128) before calling Guile's recursive read, so a hostile ((((... frame cannot exhaust the stack.
+
+  2. Hardened emacs-unix Socket Hygiene (ebp-unix.el, EBP SPEC §5.6):
+      • Directory safety (ensure-safe-socket-dir, mirroring server-ensure-safe-dir): lstat verifies the socket directory is a real directory (not a symlink), owned by (getuid), with zero group/other
+      permissions (#o077 mask clear).
+      • Socket path preparation (prepare-socket-path): Refuses non-socket files and sockets owned by another UID; probes existing own sockets with non-blocking connect (ECONNREFUSED → stale, safe to unlink;
+      connectable → live daemon, fail closed with EADDRINUSE); creates socket 0600; never uses abstract-namespace sockets.
+      • Dialer owner verification (EBP SPEC §5.6): repl-connect checks lstat ownership (uid == (getuid)) before dialing, refusing sockets owned by another user.
+      • Safe unlink on close: Only unlinks socket-path if it still belongs to (getuid) and matches the bound (dev . ino) so we never unlink a replacement daemon's socket.
+  3. EBP Message Classes, Dotted Method Registry, & rpc.cancel (EBP SPEC §7.1–7.5):
+      • Exact 3 message classes via (guixmacs contracts) define-wire-schema:
+	  • request (id, method, params) → always gets exactly one response-ok or response-err (even serialization failures answer -32603 internal-error, never leaving a request hanging!).
+	  • notification (method, params, no id) → never answered (used for rpc.cancel and log.error).
+	  • response-ok (id, result) / response-err (id, code, message, kind, data).
+      • rpc.cancel notification (SPEC §7.5): Instead of a custom interrupt request/response, cancelling an in-flight eval sends (notification 1 ((method . rpc.cancel) (params . ((id . <target-id>))))). If
+      cancellation takes effect, the original request finishes with error code 1301 (request-cancelled); if already completed or unknown, rpc.cancel is cleanly ignored (zero reply race!).
+      • Dotted EBP-style method names: session.hello, eval.region, eval.file-region, eval.list, module.set, module.reload, file.load, inspect.describe, inspect.slot, inspect.apropos, inspect.source, rpc.ping,
+      rpc.shutdown, plus notifications rpc.cancel and log.error.
+  4. EBP Error Code Taxonomy (EBP SPEC §8 & contract.json):
+      • Reuse exact JSON-RPC / EBP codes: -32700 parse-error, -32600 invalid-request, -32601 method-not-found, -32602 invalid-params, -32603 internal-error, 1301 request-cancelled, 1400 frame-too-large
+      (diagnostic-only on log.error), 1401 overloaded.
+      • Reserve 2000+ cleanly for REPL/image domain errors (2001 eval-read-error, 2002 eval-compile-error, 2003 eval-runtime-error, 2004 not-found, 2005 reload-failed) so there is zero collision if EBP 3.1
+      methods run on the same wire framing later.
+  5. Single-Conclusion Transport Teardown (ebp--strict-conclude) & Adversarial Framing Goldens (SPEC §24.6):
+      • On transport loss/close, atomically clear and fail every pending client continuation once with a transport-closed error, and cancel all active server session evals.
+      • Include byte-exact adversarial framing tests ported directly from EBP's framing test vectors (case-insensitive header, leading-zero Content-Length, bare-LF header injection, duplicate/missing Content-
+      Length, oversized header/body close + 1400 diagnostic, deep-nesting pre-parse rejection, pipelined frame recovery after body parse fault).
+
+
+  What We Intentionally Keep Out of M0.5 (Right Boundary)
+
+  • No JSON codec, HMAC-SHA256 pairing, SQLite/Room durable outbox, or EBP UI surface vocabulary in M0.5: Those exist for untrusted/mobile declarative Companions (where EBP explicitly forbids executable code).
+  Our M0.5 REPL runs over a local owner-verified 0700/0600 Unix socket carrying canonical S-expressions (zero external JSON dependency). When M5 (LSP) or M6 (EBP Companion) arrives, both sit right on top of
+  the exact same (guixmacs wire) Content-Length framing and emacs-unix socket hygiene!
+  ──────
+  Revised File & Module Plan
+
+  1. [NEW] scm/guixmacs/wire.scm (~220 LOC) — Pure Content-Length streaming framing decoder/encoder (EBP §6), S-exp linear nesting-depth guard (sexp-exceeds-depth?), %rpc-envelope-schema (request /
+  notification / response-ok / response-err), EBP §8 error code constants & structured error helpers. Zero Fibers/socket imports.
+  2. [NEW] scm/guixmacs/repl.scm (~520 LOC) —
+      • EBP §5.6 hardened Unix socket directory/file setup (default-repl-socket-path: GUIXMACS_SOCKET → $XDG_RUNTIME_DIR/guixmacs/default.sock → /tmp/guixmacs-<uid>/default.sock, 0700 dir / 0600 sock / UID
+      check on bind & dial / stale ECONNREFUSED vs live EADDRINUSE / (dev . ino)-checked unlink).
+      • Fibers <repl-server> (accept fiber + per-connection reader/writer fibers using (guixmacs wire) + <managed-fd>, SIGPIPE ignored, concurrent image-eval-async execution, rpc.cancel handling, 1400 frame-
+      too-large diagnostic before close).
+      • Fibers <repl-client> (reader/writer fibers + pending reply table + single-conclusion ebp--strict-conclude teardown + typed RPC helpers).
+      • Shared concurrent interactive REPL loop (run-interactive-repl, run-repl-daemon, run-repl-client) with TTY/pipe/regular-file stdin handling (current-read-waiter 'would-block abort on non-blocking FDs,
+      direct read on regular files), multi-line S-exp accumulation, <signal-watcher> SIGINT → rpc.cancel, and all meta-commands (,d, ,dm, ,di, ,i, ,a, ,src, ,m, ,reload, ,load, ,region, ,bt, ,locals, ,evals,
+      ,cancel, ,help, ,q).
+	3. **[MODIFY] scm/manifest.scm** — Insert "guixmacs/wire.scm" and "guixmacs/repl.scm" after "guixmacs/inspect.scm" and before "guixmacs/boot.scm".
+	4. **[MODIFY] scm/guixmacs/boot.scm** — Replace #:autoload (system repl repl) (start-repl) with #:autoload (guixmacs repl) (run-interactive-repl run-repl-daemon run-repl-client); upgrade --repl [--socket
+  PATH] to concurrent Fibers REPL by default; add --daemon [--socket PATH] and --connect [--socket PATH | PATH]; update --help.
+  5. **[NEW] tests/test-repl.scm & [MODIFY] Makefile** — Add check-repl wired into check:, covering:
+      • Pure (guixmacs wire) adversarial framing goldens (all EBP §6.2 header/length/bare-LF/depth/pipelined-recovery rules)
+      • EBP §5.6 socket security (symlink dir refusal, 0700/0600 perms, live EADDRINUSE refusal, stale ECONNREFUSED cleanup, EPIPE disconnect without SIGPIPE crash)
+      • Multi-client concurrent RPC over Unix socket (Fibers suspension inside eval, module isolation, rpc.cancel → 1301 request-cancelled on both (let loop () (loop)) and (sleep 60), describe / inspect-slot
+      drill-down into crash locals, apropos, find-source + excerpt, live module.reload)
+      • End-to-end upgraded CLI subprocess tests (build/guixmacs --repl piped & regular-file stdin, --daemon + --connect shared live state + SIGTERM clean shutdown)
+ What We Reuse Directly from EBP 3.1 & ebp.el
+  1. Pure Wire Layer Separation (ebp-wire.el → new (guixmacs wire)):
+      • Just like ebp-wire.el owns framing/limits/envelope with zero sockets, timers, or actors, we split out scm/guixmacs/wire.scm (~220 LOC).
+	• Standard Content-Length framing (EBP SPEC §6.1–6.2) instead of a one-off <len>\n format:
+        Content-Length: <decimal-octet-count>\r\n
+	\r\n
+	<UTF-8 body>
+  	  • Reuses every strict receiver rule from ebp-wire.el: raw bytevector octet accounting before UTF-8 decoding (prevents frame smuggling), 8,192-byte header cap, 4 MiB default body cap, case-
+	  insensitive header names, strict unsigned decimal Content-Length (0 or [1-9][0-9]*, no leading zeros, no signs, no embedded LF/control bytes), duplicate/missing/malformed header → immediate close,
+	  oversized declaration → optional log.error (1400 frame-too-large) + immediate close (never drain an unbounded body), mid-frame EOF → clean termination without resync, and stream synchronization
+          preserved across body parse faults (delivering pipelined frames that follow!).
+      • Pre-parse linear nesting-depth guard (ebp--exceeds-depth-p, EBP SPEC §4.5):
+	  • Linear O(n) scan over S-expression ( / [ depth (skipping strings and ; / #|...|# comments, capped at 128) before calling Guile's recursive read, so a hostile ((((... frame cannot exhaust the stack.
+
+  2. Hardened emacs-unix Socket Hygiene (ebp-unix.el, EBP SPEC §5.6):
+      • Directory safety (ensure-safe-socket-dir, mirroring server-ensure-safe-dir): lstat verifies the socket directory is a real directory (not a symlink), owned by (getuid), with zero group/other
+      permissions (#o077 mask clear).
+      • Socket path preparation (prepare-socket-path): Refuses non-socket files and sockets owned by another UID; probes existing own sockets with non-blocking connect (ECONNREFUSED → stale, safe to unlink;
+      connectable → live daemon, fail closed with EADDRINUSE); creates socket 0600; never uses abstract-namespace sockets.
+      • Dialer owner verification (EBP SPEC §5.6): repl-connect checks lstat ownership (uid == (getuid)) before dialing, refusing sockets owned by another user.
+      • Safe unlink on close: Only unlinks socket-path if it still belongs to (getuid) and matches the bound (dev . ino) so we never unlink a replacement daemon's socket.
+  3. EBP Message Classes, Dotted Method Registry, & rpc.cancel (EBP SPEC §7.1–7.5):
+      • Exact 3 message classes via (guixmacs contracts) define-wire-schema:
+	  • request (id, method, params) → always gets exactly one response-ok or response-err (even serialization failures answer -32603 internal-error, never leaving a request hanging!).
+	  • notification (method, params, no id) → never answered (used for rpc.cancel and log.error).
+	  • response-ok (id, result) / response-err (id, code, message, kind, data).
+      • rpc.cancel notification (SPEC §7.5): Instead of a custom interrupt request/response, cancelling an in-flight eval sends (notification 1 ((method . rpc.cancel) (params . ((id . <target-id>))))). If
+      cancellation takes effect, the original request finishes with error code 1301 (request-cancelled); if already completed or unknown, rpc.cancel is cleanly ignored (zero reply race!).
+      • Dotted EBP-style method names: session.hello, eval.region, eval.file-region, eval.list, module.set, module.reload, file.load, inspect.describe, inspect.slot, inspect.apropos, inspect.source, rpc.ping,
+      rpc.shutdown, plus notifications rpc.cancel and log.error.
+  4. EBP Error Code Taxonomy (EBP SPEC §8 & contract.json):
+      • Reuse exact JSON-RPC / EBP codes: -32700 parse-error, -32600 invalid-request, -32601 method-not-found, -32602 invalid-params, -32603 internal-error, 1301 request-cancelled, 1400 frame-too-large
+      (diagnostic-only on log.error), 1401 overloaded.
+      • Reserve 2000+ cleanly for REPL/image domain errors (2001 eval-read-error, 2002 eval-compile-error, 2003 eval-runtime-error, 2004 not-found, 2005 reload-failed) so there is zero collision if EBP 3.1
+      methods run on the same wire framing later.
+  5. Single-Conclusion Transport Teardown (ebp--strict-conclude) & Adversarial Framing Goldens (SPEC §24.6):
+      • On transport loss/close, atomically clear and fail every pending client continuation once with a transport-closed error, and cancel all active server session evals.
+      • Include byte-exact adversarial framing tests ported directly from EBP's framing test vectors (case-insensitive header, leading-zero Content-Length, bare-LF header injection, duplicate/missing Content-
+      Length, oversized header/body close + 1400 diagnostic, deep-nesting pre-parse rejection, pipelined frame recovery after body parse fault).
+
+
+  What We Intentionally Keep Out of M0.5 (Right Boundary)
+
+  • No JSON codec, HMAC-SHA256 pairing, SQLite/Room durable outbox, or EBP UI surface vocabulary in M0.5: Those exist for untrusted/mobile declarative Companions (where EBP explicitly forbids executable code).
+  Our M0.5 REPL runs over a local owner-verified 0700/0600 Unix socket carrying canonical S-expressions (zero external JSON dependency). When M5 (LSP) or M6 (EBP Companion) arrives, both sit right on top of
+  the exact same (guixmacs wire) Content-Length framing and emacs-unix socket hygiene!
+  ──────
+  Revised File & Module Plan
+
+  1. [NEW] scm/guixmacs/wire.scm (~220 LOC) — Pure Content-Length streaming framing decoder/encoder (EBP §6), S-exp linear nesting-depth guard (sexp-exceeds-depth?), %rpc-envelope-schema (request /
+  notification / response-ok / response-err), EBP §8 error code constants & structured error helpers. Zero Fibers/socket imports.
+  2. [NEW] scm/guixmacs/repl.scm (~520 LOC) —
+      • EBP §5.6 hardened Unix socket directory/file setup (default-repl-socket-path: GUIXMACS_SOCKET → $XDG_RUNTIME_DIR/guixmacs/default.sock → /tmp/guixmacs-<uid>/default.sock, 0700 dir / 0600 sock / UID
+      check on bind & dial / stale ECONNREFUSED vs live EADDRINUSE / (dev . ino)-checked unlink).
+      • Fibers <repl-server> (accept fiber + per-connection reader/writer fibers using (guixmacs wire) + <managed-fd>, SIGPIPE ignored, concurrent image-eval-async execution, rpc.cancel handling, 1400 frame-
+      too-large diagnostic before close).
+      • Fibers <repl-client> (reader/writer fibers + pending reply table + single-conclusion ebp--strict-conclude teardown + typed RPC helpers).
+      • Shared concurrent interactive REPL loop (run-interactive-repl, run-repl-daemon, run-repl-client) with TTY/pipe/regular-file stdin handling (current-read-waiter 'would-block abort on non-blocking FDs,
+      direct read on regular files), multi-line S-exp accumulation, <signal-watcher> SIGINT → rpc.cancel, and all meta-commands (,d, ,dm, ,di, ,i, ,a, ,src, ,m, ,reload, ,load, ,region, ,bt, ,locals, ,evals,
+      ,cancel, ,help, ,q).
+	3. **[MODIFY] scm/manifest.scm** — Insert "guixmacs/wire.scm" and "guixmacs/repl.scm" after "guixmacs/inspect.scm" and before "guixmacs/boot.scm".
+	4. **[MODIFY] scm/guixmacs/boot.scm** — Replace #:autoload (system repl repl) (start-repl) with #:autoload (guixmacs repl) (run-interactive-repl run-repl-daemon run-repl-client); upgrade --repl [--socket
+  PATH] to concurrent Fibers REPL by default; add --daemon [--socket PATH] and --connect [--socket PATH | PATH]; update --help.
+  5. **[NEW] tests/test-repl.scm & [MODIFY] Makefile** — Add check-repl wired into check:, covering:
+      • Pure (guixmacs wire) adversarial framing goldens (all EBP §6.2 header/length/bare-LF/depth/pipelined-recovery rules)
+      • EBP §5.6 socket security (symlink dir refusal, 0700/0600 perms, live EADDRINUSE refusal, stale ECONNREFUSED cleanup, EPIPE disconnect without SIGPIPE crash)
+      • Multi-client concurrent RPC over Unix socket (Fibers suspension inside eval, module isolation, rpc.cancel → 1301 request-cancelled on both (let loop () (loop)) and (sleep 60), describe / inspect-slot
+      drill-down into crash locals, apropos, find-source + excerpt, live module.reload)
+      • End-to-end upgraded CLI subprocess tests (build/guixmacs --repl piped & regular-file stdin, --daemon + --connect shared live state + SIGTERM clean shutdown)
+	• Full dual-Guile verification on Cell 1 (Guile 3.0.11) and Cell 2	(Guile 4.0 Whippet) + make check-invariants (INV-B5 green) + make bench-boot.	• Full dual-Guile verification on Cell 1 (Guile 3.0.11) and Cell 2	(Guile 4.0 Whippet) + make check-invariants (INV-B5 green) + make bench-boot.
+
+*** Implementation
+What Was Built
+
+  1. **Pure Wire Framing & S-Expression RPC Codec — scm/guixmacs/wire.scm**
+      • EBP §6.1 / §6.2 byte-exact Content-Length: <octets>\r\n\r\n<body> framing (<frame-decoder>, encode-frame) with 8 KiB header cap, 4 MiB body cap, strict ASCII header validation, case-insensitive
+      Content-Length with strict unsigned decimal parsing (rejecting leading zeros, signs, duplicates, bare LF), partial-frame buffering, and 'frame-incomplete EOF detection.
+      • Linear pre-parse nesting depth guard (sexp-exceeds-depth? skipping strings, comments, and character literals), strict UTF-8 S-exp body codec (decode-sexp-body / encode-sexp-body), EBP §8 + REPL error
+      code constants (-32700..-32603, 1301, 1400, 1401, 2001..2005), and tolerant %rpc-envelope-schema v1 enforcing slash-namespaced wire method symbols while preserving unknown tags via <wire-unknown>.
+      • Zero Fibers, socket, or (system repl ...) imports.
+  2. **Fibers-Safe Unix-Socket RPC Server, Client & Concurrent REPL — scm/guixmacs/repl.scm**
+      • EBP §5.6 hardened Unix socket layer: default-repl-socket-path (GUIXMACS_SOCKET → $XDG_RUNTIME_DIR/guixmacs/default.sock → /tmp/guixmacs-<uid>/default.sock), 0700 non-symlink owner-verified parent dir,
+      0600 socket perms, stale ECONNREFUSED cleanup vs. live EADDRINUSE refusal, UID-verified dial, (dev . ino)-checked unlink on close, idempotent SIGPIPE ignore, and <repl-socket> with INV-F2-safe <managed-
+      fd> + suspendable-port current-read-waiter / current-write-waiter non-blocking guards.
+      • <repl-server> with concurrent per-connection sessions, slash-namespaced RPC dispatch (session/hello, eval/region, eval/file-region, eval/list, module/set, module/reload, file/load, inspect/describe,
+      inspect/slot, inspect/apropos, inspect/source, rpc/ping, rpc/cancel, rpc/shutdown, log/error), same-connection rpc/cancel (1301 request-cancelled), error-object-id registration for live error/frame
+      drill-down, 1400 log/error + close on oversized frames, and synchronized recovery on body parse errors (-32700).
+      • <repl-client> with single-conclusion teardown (repl-client-conclude!) and typed request wrappers.
+	• Shared interactive REPL & CLI runners (run-interactive-repl, run-repl-daemon, run-repl-client) supporting TTY, piped stdin, and redirected regular-file stdin, <signal-watcher> for
+      SIGINT/SIGTERM/SIGHUP, and identical meta-commands (,d, ,dm, ,di, ,i, ,a, ,src, ,m, ,reload, ,load, ,region, ,bt, ,locals, ,evals, ,cancel, ,help, ,q) in --repl and --connect.
+      • Strictly #:autoload for all (fibers ...) and (ice-9 suspendable-ports) modules (INV-B5).
+  3. CLI Upgrade & Build Integration
+	• scm/guixmacs/boot.scm: replaced stock synchronous --repl with concurrent --repl [--socket PATH], added --daemon [--socket PATH] and --connect [--socket PATH | PATH], autoloading (guixmacs repl).
+	• scm/manifest.scm: added guixmacs/wire.scm and guixmacs/repl.scm (13 modules bundled into build/core.go).
+	• Makefile & tests/test-repl.scm: added check-repl target and 7-group SRFI-64 suite (145 assertions).
+
+
+  Dual-Matrix Verification Results
+
+   Check                                                              │ Cell 1 — Guile 3.0.11 (BDW-GC)                                     │ Cell 2 — Guile 4.0 Whippet (MMC)
+  ────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────
+   Clean build (make all + core.go)                                   │ 0 warnings (13 modules bundled)                                    │ 0 warnings (13 modules bundled)
+   make check-invariants                                              │ 8 passed, 0 failed                                                 │ 8 passed, 0 failed
+   make check-repl (test-repl.scm)                                    │ 145 passed, 0 failed                                               │ 145 passed, 0 failed
+   make check-inspect (test-inspect.scm)                              │ 144 passed, 0 failed                                               │ 144 passed, 0 failed
+   make check-image (test-image.scm)                                  │ 118 passed, 0 failed                                               │ 118 passed, 0 failed
+   make check-unit (test-kernel.scm)                                  │ 207 passed, 0 failed                                               │ 207 passed, 0 failed
+	make bench-boot (budget <=150.0ms)                                 │ min 18.61 ms / median 31.88 ms / p95 49.51 ms                      │ min 16.86 ms / median 23.22 ms / p95 33.42 ms
+   INV-B5 live probe (0 eager Fibers/REPL)                            │ OK                                                                 │ OK
+*** Adversarial Review
+
+** 4. Verification Plan (Dual-Guile Cell 1: 3.0.11 + Cell 2: 4.0 Whippet)
+
+  Add tests/test-repl.scm (wired into Makefile as check-repl / part of check) covering:
+
+  1. Live eval + Fibers suspension: Evaluating code using sleep, channels, <io-pool>, and <pty> inside image-eval-region and over Unix socket completes with 0 continuation-barrier errors.
+  2. Live eval region source fidelity: image-eval-region at (filename="virtual/mod.scm", line=40, col=2) produces procedures whose describe-procedure / find-source report exact virtual/mod.scm:41:3, docstring, and named arglist.
+  3. First-class describe-* & drill-down inspection: describe-symbol, describe-procedure, describe-macro, describe-module, describe-record, describe-object on $id handles, custom M0 describers (<gm-contract>, <wire-schema>, <os-path>, <io-pool>, <pty>), apropos, cyclic data & huge bytevector safety.
+  4. Captured frame locals on error: Trigger an error after a Fiber suspension → verify <eval-error> frames contain authentic source location AND live inspectable local bindings registered in <live-image>.
+  5. Concurrent sessions & interruption:	Two socket clients isolated in different modules; interrupting (let loop () (loop)) on the same socket returns 'interrupted in <100 ms; interrupting (sleep 60) unblocks immediately.
+  6. Live hot-reload: Load a temp module, edit it on disk, image-reload-module! updates live bindings while preserving module identity (tested when booted from core.go).
+  7. Socket & stdin hygiene: 0600 perms, live vs. stale socket detection, invalid UTF-8 / oversized frame rejection, EPIPE disconnect without SIGPIPE crash, redirected regular-file stdin (--repl < file.scm), and make check-invariants (INV-B5 green!).
+
 * M1: Persistent SumTree Rope & Tree-Sitter Engine
 
 * M2: Macro Compose Runtime & Mosaic TTY Applier (-nw)
@@ -3932,3 +4949,5 @@ Recommended Fix Order Before Component 5
 * M6: Optional Targets (Gradle-Free Android & Bare-Metal Slug GPU)
 
 ** 
+
+Schemax

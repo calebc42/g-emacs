@@ -9,4 +9,8 @@
  "guixmacs/kernel/reactor.scm"
  "guixmacs/kernel/pool.scm"
  "guixmacs/kernel/pty.scm"
+ "guixmacs/image.scm"
+ "guixmacs/inspect.scm"
+ "guixmacs/wire.scm"
+ "guixmacs/repl.scm"
  "guixmacs/boot.scm")

@@ -83,7 +83,7 @@ GUILD_FLAGS := -O2 \
                -Wshadowed-toplevel
 
 # --- Primary Targets ---
-.PHONY: all check check-invariants check-unit check-treesitter check-stress \
+.PHONY: all check check-invariants check-unit check-image check-inspect check-repl check-treesitter check-stress \
         bench-boot repl install clean print-config check-toolchain
 
 all: check-toolchain $(KERNEL_LIB) $(LAUNCHER_BIN) $(SCM_GOS) $(CORE_GO)
@@ -175,13 +175,22 @@ DEV_ENV = GUILE_AUTO_COMPILE=0 \
 repl: check-toolchain $(LAUNCHER_BIN)
 	$(DEV_ENV) $(LAUNCHER_BIN) --repl
 
-check: check-invariants check-unit check-treesitter check-stress
+check: check-invariants check-unit check-image check-inspect check-repl check-treesitter check-stress
 
 check-invariants: $(KERNEL_LIB) $(LAUNCHER_BIN)
 	bash tests/test-static-invariants.sh $(KERNEL_LIB) $(LAUNCHER_BIN)
 
 check-unit: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-kernel.scm
+
+check-image: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-image.scm
+
+check-inspect: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-inspect.scm
+
+check-repl: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-repl.scm
 
 check-treesitter: $(TS_SMOKE_BIN)
 	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(TS_SMOKE_BIN)

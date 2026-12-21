@@ -4,7 +4,9 @@
 (define-module (guixmacs boot)
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs env)
-  #:autoload (system repl repl) (start-repl)
+  #:autoload (guixmacs repl) (run-interactive-repl
+                              run-repl-daemon
+                              run-repl-client)
   #:export (%expected-kernel-abi
             guixmacs-main))
 
@@ -29,7 +31,11 @@
     "  --info                  Print full runtime & platform capability summary\n"
     "  --eval EXPR             Evaluate Scheme expression(s) in (guile-user)\n"
     "  --run-script FILE ...   Execute Scheme script in (guile-user)\n"
-    "  --repl                  Start interactive Guile REPL in (guile-user)\n"
+    "  --repl [--socket PATH]  Start concurrent Fibers REPL (optional Unix socket)\n"
+    "  --daemon [--socket PATH]\n"
+    "                          Start headless Unix-socket S-exp RPC REPL daemon\n"
+    "  --connect [--socket PATH | PATH]\n"
+    "                          Attach interactive client to a running daemon\n"
     "  -h, --help              Display this help message\n")))
 
 (define (eval-all-in-user-module expr-str)
@@ -51,11 +57,23 @@
      (set-program-arguments (cons file rest-args))
      (primitive-load file))))
 
-(define (run-repl-in-user-module)
-  (save-module-excursion
-   (lambda ()
-     (set-current-module (resolve-module '(guile-user)))
-     (start-repl))))
+(define (parse-optional-socket-flag tail allow-positional?)
+  ;; Returns (values #t socket-path-or-#f) or (values #f #f) on malformed args.
+  (cond
+   ((null? tail)
+    (values #t #f))
+   ((and (string=? (car tail) "--socket")
+         (pair? (cdr tail))
+         (null? (cddr tail))
+         (> (string-length (cadr tail)) 0))
+    (values #t (cadr tail)))
+   ((and allow-positional?
+         (null? (cdr tail))
+         (> (string-length (car tail)) 0)
+         (not (char=? (string-ref (car tail) 0) #\-)))
+    (values #t (car tail)))
+   (else
+    (values #f #f))))
 
 (define (guixmacs-main args)
   (let ((abi (gm-kernel-abi-version)))
@@ -100,9 +118,33 @@
            (pair? (cdr rest)))
       (run-script-in-user-module (cadr rest) (cddr rest))
       0)
-     ((and (null? (cdr rest)) (string=? (car rest) "--repl"))
-      (run-repl-in-user-module)
-      0)
+     ((string=? (car rest) "--repl")
+      (call-with-values (lambda () (parse-optional-socket-flag (cdr rest) #f))
+        (lambda (valid? sock)
+          (if valid?
+              (run-interactive-repl #:socket-path sock)
+              (begin
+                (format (current-error-port)
+                        "guixmacs: malformed --repl arguments: ~s~%" rest)
+                2)))))
+     ((string=? (car rest) "--daemon")
+      (call-with-values (lambda () (parse-optional-socket-flag (cdr rest) #f))
+        (lambda (valid? sock)
+          (if valid?
+              (run-repl-daemon #:socket-path sock)
+              (begin
+                (format (current-error-port)
+                        "guixmacs: malformed --daemon arguments: ~s~%" rest)
+                2)))))
+     ((string=? (car rest) "--connect")
+      (call-with-values (lambda () (parse-optional-socket-flag (cdr rest) #t))
+        (lambda (valid? sock)
+          (if valid?
+              (run-repl-client #:socket-path sock)
+              (begin
+                (format (current-error-port)
+                        "guixmacs: malformed --connect arguments: ~s~%" rest)
+                2)))))
      (else
       (format (current-error-port)
               "guixmacs: unrecognized or malformed arguments: ~s~%"
