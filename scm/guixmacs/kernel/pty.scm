@@ -10,6 +10,7 @@
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
   #:use-module (guixmacs kernel reactor)
+  #:autoload (fibers scheduler) (current-scheduler)
   #:autoload (fibers operations) (make-base-operation/internal
                                   choice-operation
                                   wrap-operation
@@ -54,9 +55,13 @@
   (code pty-status-code))
 
 (define (pty-fd pty)
+  (unless (pty? pty)
+    (raise-assertion-error 'pty-fd (format #f "expected pty, got ~s" pty)))
   (managed-fd-fd (pty-mfd pty)))
 
 (define (pty-pid pty)
+  (unless (pty? pty)
+    (raise-assertion-error 'pty-pid (format #f "expected pty, got ~s" pty)))
   (gm-pty-pid (pty-raw pty)))
 
 (define (bv-has-nul? bv)
@@ -263,6 +268,8 @@ START and COUNT are byte offsets into the encoded bytevector."
               ((ok n) (loop (+ pos n)))))))))
 
 (define* (pty-resize! pty rows cols #:key (xpixels 0) (ypixels 0))
+  (unless (pty? pty)
+    (raise-assertion-error 'pty-resize! (format #f "expected pty, got ~s" pty)))
   (with-managed-fd
    (pty-mfd pty)
    (lambda () (err (errno->kernel-error 'pty-resize %pty-ebadf)))
@@ -273,6 +280,8 @@ START and COUNT are byte offsets into the encoded bytevector."
            (ok #t))))))
 
 (define* (pty-kill! pty sig #:key (group? #t))
+  (unless (pty? pty)
+    (raise-assertion-error 'pty-kill! (format #f "expected pty, got ~s" pty)))
   (let ((rc (gm-pty-kill! (pty-raw pty) sig group?)))
     (if (< rc 0)
         (err (errno->kernel-error 'pty-kill rc))
@@ -289,6 +298,8 @@ START and COUNT are byte offsets into the encoded bytevector."
        (else 'would-block)))))
 
 (define (pty-waitpid-now pty)
+  (unless (pty? pty)
+    (raise-assertion-error 'pty-waitpid-now (format #f "expected pty, got ~s" pty)))
   (let ((pidfd-mfd (pty-pidfd-mfd pty)))
     (call-with-values (lambda () (gm-pty-waitpid (pty-raw pty)))
       (lambda (state code)
@@ -321,9 +332,15 @@ sleep-polling)."
           (try-waitpid raw 'pty-wait)))
        (lambda (res)
          ;; Close pidfd outside managed-fd-lock once the child has been reaped.
-         (when (ok? res)
-           (managed-fd-close! pidfd-mfd 'pty-pidfd-close))
-         res)))
+         ;; If pidfd was closed concurrently because another fiber already reaped
+         ;; the child, return the cached reaped status instead of EBADF.
+         (cond
+          ((ok? res)
+           (managed-fd-close! pidfd-mfd 'pty-pidfd-close)
+           res)
+          (else
+           (let ((cached (try-waitpid raw 'pty-wait)))
+             (if (ok? cached) cached res)))))))
      (else
       ;; Already reaped (pidfd closed) or platform without pidfd_open.
       (make-base-operation/internal
@@ -387,21 +404,48 @@ sleep-polling)."
         (pty-wait-fallback pty timeout-ms))))
 
 (define (pty-close! pty)
-  (managed-fd-close! (pty-mfd pty)
-                     'pty-close
-                     #:before-close
-                     (lambda (_fd)
-                       (gm-pty-detach-fd! (pty-raw pty)))))
+  (unless (pty? pty)
+    (raise-assertion-error 'pty-close! (format #f "expected pty, got ~s" pty)))
+  (let ((res (managed-fd-close! (pty-mfd pty)
+                                'pty-close
+                                #:before-close
+                                (lambda (_fd)
+                                  (gm-pty-detach-fd! (pty-raw pty))))))
+    ;; Non-blocking reap check: immediately collects already-exited children and
+    ;; closes pidfd while caching exit status for any subsequent pty-wait call.
+    (pty-waitpid-now pty)
+    res))
 
-(define* (call-with-pty argv proc #:key (env #f) (cwd #f) (rows 24) (cols 80))
+(define (reap-pty-for-scope! pty reap-timeout-ms)
+  (let ((st-res (pty-waitpid-now pty)))
+    (when (and (ok? st-res)
+               (eq? (pty-status-state (ok-value st-res)) 'running))
+      (if (current-scheduler)
+          (let ((r1 (pty-wait pty #:timeout-ms reap-timeout-ms)))
+            (when (and (ok? r1) (eq? (pty-status-state (ok-value r1)) 'timeout))
+              (pty-kill! pty GM_SIGTERM #:group? #t)
+              (let ((r2 (pty-wait pty #:timeout-ms reap-timeout-ms)))
+                (when (and (ok? r2) (eq? (pty-status-state (ok-value r2)) 'timeout))
+                  (pty-kill! pty SIGKILL #:group? #t)
+                  (pty-wait pty #:timeout-ms 500)))))
+          (gm-pty-reap-terminate! (pty-raw pty) reap-timeout-ms))))
+  (when (pty-pidfd-mfd pty)
+    (managed-fd-close! (pty-pidfd-mfd pty) 'pty-pidfd-close)))
+
+(define* (call-with-pty argv proc #:key (env #f) (cwd #f) (rows 24) (cols 80)
+                        (reap-timeout-ms 250))
+  (unless (procedure? proc)
+    (raise-assertion-error 'call-with-pty
+                           (format #f "expected procedure, got ~s" proc)))
   (result-match (pty-spawn argv #:env env #:cwd cwd #:rows rows #:cols cols)
     ((err e) (err e))
     ((ok pty)
-     (let ((closed? #f))
+     (let ((cleaned? #f))
        (define (cleanup!)
-         (unless closed?
-           (set! closed? #t)
-           (pty-close! pty)))
+         (unless cleaned?
+           (set! cleaned? #t)
+           (pty-close! pty)
+           (reap-pty-for-scope! pty reap-timeout-ms)))
        (let ((res (with-exception-handler
                     (lambda (ex)
                       (cleanup!)

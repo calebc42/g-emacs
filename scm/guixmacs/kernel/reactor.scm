@@ -533,16 +533,45 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
   signal-watcher?
   (mfd signal-watcher-mfd))
 
+(define (validate-signal-list who signals)
+  (unless (list? signals)
+    (raise-assertion-error
+     who
+     (format #f "signals must be a proper list, got ~s" signals)))
+  (let loop ((cur signals))
+    (unless (null? cur)
+      (let ((s (car cur)))
+        (unless (and (integer? s) (exact? s))
+          (raise-assertion-error
+           who
+           (format #f "signal must be an exact integer, got ~s" s))))
+      (loop (cdr cur)))))
+
+(define (assert-signal-watcher who watcher)
+  (unless (signal-watcher? watcher)
+    (raise-assertion-error
+     who
+     (format #f "expected signal-watcher, got ~s" watcher))))
+
 (define (signal-watcher-fd watcher)
+  (assert-signal-watcher 'signal-watcher-fd watcher)
   (managed-fd-fd (signal-watcher-mfd watcher)))
 
 (define (make-signal-watcher signals)
+  (validate-signal-list 'make-signal-watcher signals)
   (let ((fd (gm-signalfd-create signals)))
     (if (< fd 0)
         (err (errno->kernel-error 'signalfd-create fd))
-        (ok (%make-signal-watcher (make-managed-fd fd))))))
+        (ok (%make-signal-watcher
+             (make-managed-fd
+              fd
+              #:before-close
+              (lambda (raw-fd)
+                (gm-signalfd-release-fd! raw-fd)
+                raw-fd)))))))
 
 (define (signal-watcher-read! watcher)
+  (assert-signal-watcher 'signal-watcher-read! watcher)
   (with-managed-fd
    (signal-watcher-mfd watcher)
    (lambda () (err (errno->kernel-error 'signalfd-read %ebadf)))
@@ -555,6 +584,7 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
           (else (ok (%make-signal-info signo pid status)))))))))
 
 (define (signal-watcher-operation watcher)
+  (assert-signal-watcher 'signal-watcher-operation watcher)
   (make-managed-fd-operation
    (signal-watcher-mfd watcher)
    'read
@@ -568,12 +598,19 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
           (else (ok (%make-signal-info signo pid status)))))))))
 
 (define (await-signal watcher)
+  (assert-signal-watcher 'await-signal watcher)
   (perform-operation (signal-watcher-operation watcher)))
 
 (define (close-signal-watcher! watcher)
+  (assert-signal-watcher 'close-signal-watcher! watcher)
   (managed-fd-close! (signal-watcher-mfd watcher) 'close-signal-watcher))
 
 (define (call-with-signal-watcher signals proc)
+  (validate-signal-list 'call-with-signal-watcher signals)
+  (unless (procedure? proc)
+    (raise-assertion-error
+     'call-with-signal-watcher
+     (format #f "expected procedure, got ~s" proc)))
   (call-with-managed-resource
    (lambda () (make-signal-watcher signals))
    close-signal-watcher!

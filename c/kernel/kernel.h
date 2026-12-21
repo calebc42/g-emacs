@@ -85,6 +85,7 @@ void gm_init_pty (void);
 void gm_init_pool (void);
 
 GM_API void gm_kernel_set_raw_argv (int argc, char *const *argv);
+GM_API int gm_signal_watchdog_start (void);
 GM_API void scm_init_guixmacs_kernel (void);
 
 #endif /* GUIXMACS_KERNEL_H */

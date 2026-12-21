@@ -158,14 +158,11 @@ inner_main (void *closure, int argc, char **argv)
 }
 
 static int
-is_batch_cli_mode (int argc, char **argv)
+is_oneshot_cli_mode (int argc, char **argv)
 {
-  if (argc < 2)
+  if (argc != 2)
     return 0;
-  return (strcmp (argv[1], "--run-script") == 0
-          || strcmp (argv[1], "--eval") == 0
-          || strcmp (argv[1], "--repl") == 0
-          || strcmp (argv[1], "--version") == 0
+  return (strcmp (argv[1], "--version") == 0
           || strcmp (argv[1], "--info") == 0
           || strcmp (argv[1], "--help") == 0
           || strcmp (argv[1], "-h") == 0
@@ -185,7 +182,7 @@ block_process_signals (int argc, char **argv)
   sigaddset (&mask, SIGCHLD);
   sigaddset (&mask, SIGUSR1);
   sigaddset (&mask, SIGUSR2);
-  if (!is_batch_cli_mode (argc, argv))
+  if (!is_oneshot_cli_mode (argc, argv))
     {
       sigaddset (&mask, SIGINT);
       sigaddset (&mask, SIGTERM);
@@ -213,6 +210,8 @@ main (int argc, char **argv)
 {
   init_process_locale ();
   block_process_signals (argc, argv);
+  if (!is_oneshot_cli_mode (argc, argv))
+    (void) gm_signal_watchdog_start ();
   gm_kernel_set_raw_argv (argc, argv);
 
   setenv ("GUILE_AUTO_COMPILE", "0", 0);

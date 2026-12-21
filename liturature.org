@@ -1,94 +1,92 @@
 * Planning
-** Milestone 0 Implementation Plan: Guix Bootstrap & Non-Reentrant Kernel Spine
-*** 1. Goal & Scope
-  Establish the full-source-bootstrappable GNU Guix build foundation and strictly non-reentrant C11/Guile concurrency spine (~1,200 SLOC pure Guile Scheme + ~650 SLOC C11) for Milestones M1–M6:
+* Milestone 0 Implementation Plan: Guix Bootstrap & Non-Reentrant Kernel Spine
+** 1. Goal & Scope
+Establish the full-source-bootstrappable GNU Guix build foundation and strictly non-reentrant C11/Guile concurrency spine (~1,200 SLOC pure Guile Scheme + ~650 SLOC C11) for Milestones M1–M6:
 
-  1. GNU Guix Channel (guix.scm, .guix-channel) with zero Rust, zero Node, and zero Kotlin/Gradle anywhere in guix graph -t bag-emerged.
-  2. Split pure-C11 libtree-sitter-runtime & GCC parser.c grammar builder (c-tree-sitter-grammar) validated on starter grammars (c, scheme).
-  3. Dual-runtime Guile build matrix: stock guile-3.0-latest (3.0.11, BDW-GC) + guile-whippet (wip-whippet generational MMC, default GUILE_GC_OPTIONS=heap-size=32M,heap-size-multiplier=2.5), each paired with ABI-matched guile-fibers 2.0.2.
-  4. Non-reentrant C11 leaf microkernel (libgemacs-kernel.so, ~650 SLOC): eventfd, non-blocking epoll, signalfd, timerfd, async-signal-safe PTY, and a pure-C11 pthread blocking-I/O worker pool (noop, read-file, write-file, stat, readdir, getaddrinfo) with zero scm_call_* callbacks and zero SCM values stored in C
-  heap structs.
-  5. Pure-Guile kernel spine (~1,200 SLOC): Fibers Concurrent ML reactor operations ((fibers io-wakeup)), actor-isolated I/O pool dispatcher, PTY process actor, runtime/GC introspection, compile-time expect/actual contract macros, and boot supervisor.
-  6. Fast cold-start packaging (bin/g-emacs + core.go + etc/ld.so.cache): Native C11 ELF launcher linking libguile, libgemacs-kernel.so, and libtree-sitter-runtime.so so Guix automatically builds <out>/etc/ld.so.cache, paired with a consolidated multi-module core.go ELF bytecode bundle to hit <20 ms cold VM boot.
+1. GNU Guix Channel (guix.scm, .guix-channel) with zero Rust, zero Node, and zero Kotlin/Gradle anywhere in guix graph -t bag-emerged.
+2. Split pure-C11 libtree-sitter-runtime & GCC parser.c grammar builder (c-tree-sitter-grammar) validated on starter grammars (c, scheme).
+3. Dual-runtime Guile build matrix: stock guile-3.0-latest (3.0.11, BDW-GC) + guile-whippet (wip-whippet generational MMC, default GUILE_GC_OPTIONS=heap-size=32M,heap-size-multiplier=2.5), each paired with ABI-matched guile-fibers 2.0.2.
+4. Non-reentrant C11 leaf microkernel (libgemacs-kernel.so, ~650 SLOC): eventfd, non-blocking epoll, signalfd, timerfd, async-signal-safe PTY, and a pure-C11 pthread blocking-I/O worker pool (noop, read-file, write-file, stat, readdir, getaddrinfo) with zero scm_call_* callbacks and zero SCM values stored in C heap structs.
+5. Pure-Guile kernel spine (~1,200 SLOC): Fibers Concurrent ML reactor operations ((fibers io-wakeup)), actor-isolated I/O pool dispatcher, PTY process actor, runtime/GC introspection, compile-time expect/actual contract macros, and boot supervisor.
+6. Fast cold-start packaging (bin/g-emacs + core.go + etc/ld.so.cache): Native C11 ELF launcher linking libguile, libgemacs-kernel.so, and libtree-sitter-runtime.so so Guix automatically builds <out>/etc/ld.so.cache, paired with a consolidated multi-module core.go ELF bytecode bundle to hit <20 ms cold VM boot.
   ──────
-*** 2. Live Environment Findings & Pitfalls Addressed
-  Auditing this Guix host and upstream sources surfaced five critical constraints baked directly into the plan:
-  1. Upstream Guix (gnu packages tree-sitter) circular import & Rust/Node/ICU coupling:
-      • In this host's Guix commit (440ad81a), importing (gnu packages tree-sitter) throws gnu/packages/emacs.scm:954:30: error: tree-sitter: unbound variable.
-	• Upstream tree-sitter-build-system deletes committed src/parser.c and pulls in tree-sitter-cli (Rust) + node-lts; upstream tree-sitter strips lib/src/unicode/ and adds icu4c (pulling in python-minimal + C++).
-	• Fix: Our channel module never imports (gnu packages tree-sitter). It builds libtree-sitter-runtime directly from tree-sitter v0.25.3 (AMALGAMATED=1 over lib/src/lib.c, retaining its header-only lib/src/unicode/ — zero external library inputs) and compiles grammars directly from their committed src/parser.
-	c (+ optional src/scanner.c) with gcc -std=c11 -O2 -shared -fPIC.
-  2. wip-whippet uses GUILE_EFFECTIVE_VERSION=4.0 and vendors Whippet in-tree:
-      • https://codeberg.org/guile/guile.git branch wip-whippet (HEAD 6e45a6e52aaca7ee830af90acbdcb45bb952f190) includes libguile/whippet/ directly (no .gitmodules), accepts --with-gc=stack-conservative-parallel-generational-mmc, and installs guile-4.0.pc / libguile-4.0.so / 4.0 module paths.
-      • guile-fibers v2.0.2's configure.ac:106 checks GUILE_PKG([3.0 2.2]) only.
-      • Fix: guile-whippet declares 4.0 search paths; guile-fibers-whippet patches configure.ac to GUILE_PKG([4.0 3.0 2.2]); Makefile auto-detects guile-4.0 vs guile-3.0 via pkg-config.
-  3. Guix per-application etc/ld.so.cache requires an ELF binary in bin/:
-      • Confirmed in glibc-2.40-dl-cache.patch and guix/build/gnu-build-system.scm:802: make-dynamic-linker-cache only scans ELF executables in bin/, sbin/, libexec/, and patched glibc resolves $ORIGIN/../etc/ld.so.cache relative to the ELF executable's store item. A Guile shebang/shell wrapper would point
-      $ORIGIN at Guile's store directory and bypass our etc/ld.so.cache.
-      • Fix: Ship a ~95-SLOC C11 ELF launcher bin/g-emacs with baked store GUILE_LOAD_PATH / GUILE_LOAD_COMPILED_PATH defines (no outer shell wrapper).
-  4. Multi-module consolidated .go bundling verified in Guile 3.0.11:
-      • Confirmed empirically: compiling a single top-level (begin (define-module ...) ...) unit into one ELF .go file registers every module cleanly on a single ((load-thunk-from-file ...)) call with zero per-module stat() probes. Bare guile --no-auto-compile -c '(exit 0)' measured 9.05–16.29 ms on this host.
-  5. signalfd + PTY child hygiene:
-      • Blocking signals with pthread_sigmask(SIG_BLOCK, ...) for signalfd requires: (a) creating signalfd before spawning the pthread pool so workers inherit the blocked mask, and (b) explicitly resetting the signal mask (SIG_SETMASK empty) in the PTY child between fork() and execvpe() using only async-signal-safe calls.
+** 2. Live Environment Findings & Pitfalls Addressed
+Auditing this Guix host and upstream sources surfaced five critical constraints baked directly into the plan:
+1. Upstream Guix (gnu packages tree-sitter) circular import & Rust/Node/ICU coupling:
+   - In this host's Guix commit (440ad81a), importing (gnu packages tree-sitter) throws gnu/packages/emacs.scm:954:30: error: tree-sitter: unbound variable.
+   - Upstream tree-sitter-build-system deletes committed src/parser.c and pulls in tree-sitter-cli (Rust) + node-lts; upstream tree-sitter strips lib/src/unicode/ and adds icu4c (pulling in python-minimal + C++).
+     - Fix: Our channel module never imports (gnu packages tree-sitter). It builds libtree-sitter-runtime directly from tree-sitter v0.25.3 (AMALGAMATED=1 over lib/src/lib.c, retaining its header-only lib/src/unicode/ — zero external library inputs) and compiles grammars directly from their committed src/parser.c (+ optional src/scanner.c) with gcc -std=c11 -O2 -shared -fPIC.
+2. wip-whippet uses GUILE_EFFECTIVE_VERSION=4.0 and vendors Whippet in-tree:
+   -  https://codeberg.org/guile/guile.git branch wip-whippet (HEAD 6e45a6e52aaca7ee830af90acbdcb45bb952f190) includes libguile/whippet/ directly (no .gitmodules), accepts --with-gc=stack-conservative-parallel-generational-mmc, and installs guile-4.0.pc / libguile-4.0.so / 4.0 module paths.
+   - guile-fibers v2.0.2's configure.ac:106 checks GUILE_PKG([3.0 2.2]) only.
+     - Fix: guile-whippet declares 4.0 search paths; guile-fibers-whippet patches configure.ac to GUILE_PKG([4.0 3.0 2.2]); Makefile auto-detects guile-4.0 vs guile-3.0 via pkg-config.
+3. Guix per-application etc/ld.so.cache requires an ELF binary in bin/:
+   - Confirmed in glibc-2.40-dl-cache.patch and guix/build/gnu-build-system.scm:802: make-dynamic-linker-cache only scans ELF executables in bin/, sbin/, libexec/, and patched glibc resolves $ORIGIN/../etc/ld.so.cache relative to the ELF executable's store item. A Guile shebang/shell wrapper would point $ORIGIN at Guile's store directory and bypass our etc/ld.so.cache.
+     - Fix: Ship a ~95-SLOC C11 ELF launcher bin/g-emacs with baked store GUILE_LOAD_PATH / GUILE_LOAD_COMPILED_PATH defines (no outer shell wrapper).
+4. Multi-module consolidated .go bundling verified in Guile 3.0.11:
+   - Confirmed empirically: compiling a single top-level (begin (define-module ...) ...) unit into one ELF .go file registers every module cleanly on a single ((load-thunk-from-file ...)) call with zero per-module stat() probes. Bare guile --no-auto-compile -c '(exit 0)' measured 9.05–16.29 ms on this host.
+5. signalfd + PTY child hygiene:
+   - Blocking signals with pthread_sigmask(SIG_BLOCK, ...) for signalfd requires: (a) creating signalfd before spawning the pthread pool so workers inherit the blocked mask, and (b) explicitly resetting the signal mask (SIG_SETMASK empty) in the PTY child between fork() and execvpe() using only async-signal-safe calls.
 
-*** 3. Architecture Overview
+** 3. Architecture Overview
 
-      flowchart TB
-          subgraph Boot["Fast-Start ELF & Guix Layer"]
-	      BIN["bin/g-emacs (C11 ELF Launcher ~95 SLOC)"]
-	      CACHE["etc/ld.so.cache (Guix make-dynamic-linker-cache)"]
-              COREGO["lib/g-emacs/core.go (Consolidated Multi-Module ELF .go)"]
-              BIN -.->|"$ORIGIN/../etc/ld.so.cache"| CACHE
-              BIN -->|"single mmap load-thunk-from-file"| COREGO
-	  end
+#+begin_example
+flowchart TB
+    subgraph Boot["Fast-Start ELF & Guix Layer"]
+        BIN["bin/g-emacs (C11 ELF Launcher ~95 SLOC)"]
+        CACHE["etc/ld.so.cache (Guix make-dynamic-linker-cache)"]
+        COREGO["lib/g-emacs/core.go (Consolidated Multi-Module ELF .go)"]
+        BIN -.->|"$ORIGIN/../etc/ld.so.cache"| CACHE
+        BIN -->|"single mmap load-thunk-from-file"| COREGO
+    end
 
-          subgraph Scheme["Pure Guile Scheme Kernel Spine (~1,200 SLOC)"]
-	      BOOT["(g-emacs boot) — CLI & run-fibers Supervisor"]
-	      REACTOR["(g-emacs kernel reactor) — CML Ops over Fibers epoll"]
-              POOL_SCM["(g-emacs kernel pool) — Actor Dispatcher Fiber"]
-              PTY_SCM["(g-emacs kernel pty) — Non-blocking PTY Actor"]
-              CONTRACTS["(g-emacs kernel contracts) — Compile-Time expect/actual"]
-              ENV["(g-emacs kernel env) — GC / WSLg / Clock Introspection"]
-              RAW["(g-emacs kernel raw) — C11 Leaf Bindings"]
-              BOOT --> REACTOR & POOL_SCM & PTY_SCM & ENV
-              POOL_SCM --> REACTOR
-              PTY_SCM --> REACTOR
-              REACTOR & POOL_SCM & PTY_SCM & ENV --> RAW
-	  end
+    subgraph Scheme["Pure Guile Scheme Kernel Spine (~1,200 SLOC)"]
+        BOOT["(g-emacs boot) — CLI & run-fibers Supervisor"]
+        REACTOR["(g-emacs kernel reactor) — CML Ops over Fibers epoll"]
+        POOL_SCM["(g-emacs kernel pool) — Actor Dispatcher Fiber"]
+        PTY_SCM["(g-emacs kernel pty) — Non-blocking PTY Actor"]
+        CONTRACTS["(g-emacs kernel contracts) — Compile-Time expect/actual"]
+        ENV["(g-emacs kernel env) — GC / WSLg / Clock Introspection"]
+        RAW["(g-emacs kernel raw) — C11 Leaf Bindings"]
+        BOOT --> REACTOR & POOL_SCM & PTY_SCM & ENV
+        POOL_SCM --> REACTOR
+        PTY_SCM --> REACTOR
+        REACTOR & POOL_SCM & PTY_SCM & ENV --> RAW
+    end
 
-          subgraph Boundary["Unidirectional Non-Reentrant Boundary"]
-	      DOWN["Downward: scm_c_define_gsubr (0 scm_call_*, 0 C-held SCM)"]
-	      UP["Upward: O_NONBLOCK | O_CLOEXEC FDs -> Fibers epoll reactor"]
-	  end
+    subgraph Boundary["Unidirectional Non-Reentrant Boundary"]
+        DOWN["Downward: scm_c_define_gsubr (0 scm_call_*, 0 C-held SCM)"]
+        UP["Upward: O_NONBLOCK | O_CLOEXEC FDs -> Fibers epoll reactor"]
+    end
 
-          subgraph C11["C11 Leaf Microkernel (~650 SLOC) — libgemacs-kernel.so"]
-	      EFD["kern_eventfd.c + clock_gettime"]
-	      EPOLL["kern_epoll.c (timeout=0 non-blocking poll)"]
-              SIG["kern_signalfd.c (pthread_sigmask + SFD_NONBLOCK)"]
-              TMR["kern_timerfd.c (CLOCK_MONOTONIC)"]
-              PTY_C["kern_pty.c (openpt + async-signal-safe fork/execvpe)"]
-              POOL_C["kern_pool.c (C11 pthread pool: fs/stat/readdir/getaddrinfo/noop)"]
-              TS["libtree-sitter-runtime.so (Pure C11, linked for M1 readiness)"]
-	  end
+    subgraph C11["C11 Leaf Microkernel (~650 SLOC) — libgemacs-kernel.so"]
+        EFD["kern_eventfd.c + clock_gettime"]
+        EPOLL["kern_epoll.c (timeout=0 non-blocking poll)"]
+        SIG["kern_signalfd.c (pthread_sigmask + SFD_NONBLOCK)"]
+        TMR["kern_timerfd.c (CLOCK_MONOTONIC)"]
+        PTY_C["kern_pty.c (openpt + async-signal-safe fork/execvpe)"]
+        POOL_C["kern_pool.c (C11 pthread pool: fs/stat/readdir/getaddrinfo/noop)"]
+        TS["libtree-sitter-runtime.so (Pure C11, linked for M1 readiness)"]
+    end
 
-          COREGO --> BOOT
-	  RAW --> DOWN --> C11
-	  C11 --> UP --> REACTOR
+    COREGO --> BOOT
+    RAW --> DOWN --> C11
+    C11 --> UP --> REACTOR
+#+end_example
 
-*** 4. Proposed Changes (Component by Component)
+** 4. Proposed Changes (Component by Component)
 
-**** Component 1: Repository & Build System
+*** Component 1: Repository & Build System
+- [NEW] .gitignore, [NEW] COPYING (GPLv3+)
+- [NEW] Makefile:
+  - Auto-detects GUILE_PKG (guile-4.0 if present, else guile-3.0) and tree-sitter via pkg-config.
+  - Compiles c/kernel/*.c with -std=c11 -O2 -g -fPIC -Wall -Wextra -Werror -Wpedantic -Wshadow -D_GNU_SOURCE into build/libgemacs-kernel.so.
+  - Compiles c/launcher/main.c into build/g-emacs linked directly to libgemacs-kernel.so, libguile, libtree-sitter.so, -lpthread (with -DGEMACS_WHIPPET=1 when GUILE_PKG=guile-4.0).
+  - Runs tools/bundle-go.scm to emit build/core.go AND compiles per-module .go files for REPL/dev use.
+  - install populates bin/g-emacs, lib/libgemacs-kernel.so, lib/g-emacs/core.go, Guile extension symlink, and site .scm/.go trees.
+  - check runs static invariant checks, SRFI-64 unit tests, Tree-sitter pure-C11 smoke test, and the 100,000-turn Fibers stress test.
 
-  • [NEW] .gitignore, [NEW] COPYING (GPLv3+)
-  • [NEW] Makefile:
-      • Auto-detects GUILE_PKG (guile-4.0 if present, else guile-3.0) and tree-sitter via pkg-config.
-      • Compiles c/kernel/*.c with -std=c11 -O2 -g -fPIC -Wall -Wextra -Werror -Wpedantic -Wshadow -D_GNU_SOURCE into build/libgemacs-kernel.so.
-      • Compiles c/launcher/main.c into build/g-emacs linked directly to libgemacs-kernel.so, libguile, libtree-sitter.so, -lpthread (with -DGEMACS_WHIPPET=1 when GUILE_PKG=guile-4.0).
-      • Runs tools/bundle-go.scm to emit build/core.go AND compiles per-module .go files for REPL/dev use.
-      • install populates bin/g-emacs, lib/libgemacs-kernel.so, lib/g-emacs/core.go, Guile extension symlink, and site .scm/.go trees.
-      • check runs static invariant checks, SRFI-64 unit tests, Tree-sitter pure-C11 smoke test, and the 100,000-turn Fibers stress test.
-
-**** Component 2: GNU Guix Channel, Split Tree-Sitter, & Dual-Guile Matrix
+*** Component 2: GNU Guix Channel, Split Tree-Sitter, & Dual-Guile Matrix
 
   • [NEW] .guix-channel: Points (directory "guix") for guix pull / guix time-machine.
   • [NEW] guix/g-emacs/packages/tree-sitter.scm:
@@ -104,11 +102,11 @@
       • Exports g-emacs (guile-3.0.11) and g-emacs-whippet (guile-whippet, default GUILE_GC_OPTIONS=heap-size=32M,heap-size-multiplier=2.5).
   • [NEW] guix.scm: Top-level entry point exporting g-emacs for guix build -f guix.scm / guix shell -D -f guix.scm.
 
-**** Component 3: Non-Reentrant C11 Leaf Microkernel (c/kernel/, ~650 SLOC) & ELF Launcher (c/launcher/)
+*** Component 3: Non-Reentrant C11 Leaf Microkernel (c/kernel/, ~650 SLOC) & ELF Launcher (c/launcher/)
   All C11 kernel primitives obey: 0 scm_call_*, 0 SCM fields in C structs, all mutexes unlocked before any Guile allocation/exception, all FDs created O_NONBLOCK | O_CLOEXEC.
 
-  • [NEW] c/kernel/gemacs_kernel.h (~75 SLOC): Internal init prototypes, scm_init_gemacs_kernel(void), non-blocking/EINTR helpers.
-  • [NEW] c/kernel/kern_eventfd.c (~75 SLOC): %kern-eventfd-create, %kern-eventfd-signal!, %kern-eventfd-drain!, %kern-fd-close!, %kern-fd-set-nonblock!, %kern-monotonic-ns.
+  - [NEW] c/kernel/gemacs_kernel.h (~75 SLOC): Internal init prototypes, scm_init_gemacs_kernel(void), non-blocking/EINTR helpers.
+  - [NEW] c/kernel/kern_eventfd.c (~75 SLOC): %kern-eventfd-create, %kern-eventfd-signal!, %kern-eventfd-drain!, %kern-fd-close!, %kern-fd-set-nonblock!, %kern-monotonic-ns.
   • [NEW] c/kernel/kern_epoll.c (~105 SLOC): %kern-epoll-create, %kern-epoll-ctl!, strictly non-blocking (timeout=0) %kern-epoll-poll-nb! packing 16-byte [u32 events, u32 pad, u64 tag] records into caller's reusable bytevector + EPOLL* constants.
   • [NEW] c/kernel/kern_signalfd.c (~90 SLOC): %kern-signalfd-create (pthread_sigmask(SIG_BLOCK) + SFD_NONBLOCK|SFD_CLOEXEC), %kern-signalfd-read! returning #(signo pid uid status) or #f, %kern-signalfd-unblock!.
   • [NEW] c/kernel/kern_timerfd.c (~80 SLOC): %kern-timerfd-create, %kern-timerfd-arm! (ns initial/interval), %kern-timerfd-disarm!, %kern-timerfd-drain!.
@@ -117,7 +115,7 @@
   • [NEW] c/kernel/kern_init.c (~60 SLOC): Idempotent scm_init_gemacs_kernel(void) registering (g-emacs kernel raw).
   • [NEW] c/launcher/main.c (~95 SLOC): Sets GUILE_AUTO_COMPILE=0, default Whippet GUILE_GC_OPTIONS when built with -DGEMACS_WHIPPET=1, baked GUILE_LOAD_PATH / GUILE_LOAD_COMPILED_PATH, calls scm_init_gemacs_kernel(), loads ../lib/g-emacs/core.go in one mmap via load-thunk-from-file, and dispatches to ((@ (g-emacs boot) main) argv).
 
-**** Component 4: Pure-Guile Scheme Kernel Spine (scm/g-emacs/, ~1,200 SLOC) & Bundler
+*** Component 4: Pure-Guile Scheme Kernel Spine (scm/g-emacs/, ~1,200 SLOC) & Bundler
   • [NEW] scm/manifest.scm: Topological module order for single-file .go bundling.
   • [NEW] scm/g-emacs/kernel/raw.scm (~80 SLOC): Binds/loads libgemacs-kernel and exports %kern-*.
   • [NEW] scm/g-emacs/kernel/env.scm (~120 SLOC): Version, GC backend/Whippet detection, WSL2/WSLg probe (/dev/dxg, /mnt/wslg), monotonic clock helpers, continuation-barrier error predicate.
@@ -128,14 +126,12 @@
   • [NEW] scm/g-emacs/boot.scm (~140 SLOC): CLI flags (--version, --bench-boot, --self-test, --run-script, --eval) and run-fibers supervisor (#:hz 100 #:parallelism 1 #:drain? #t).
   • [NEW] tools/bundle-go.scm (~95 SLOC): Bundles scm/manifest.scm into one consolidated build/core.go via compile-file -O2 -Warity-mismatch -Wunbound-variable -Wunused-variable -Wshadowed-toplevel.
 
-**** Component 5: Verification & Exit-Gate Harness
-• [NEW] tests/test-static-invariants.sh: Greps c/kernel/ for 0 scm_call_*/scm_apply callbacks and 0 SCM struct fields; checks shared-library DT_NEEDED purity.
-  • [NEW] tests/test-kernel.scm: SRFI-64 unit suite covering eventfd, timerfd, epoll, signalfd (SIGUSR1), pty (stty size + resize + echo + exit status), pool (all 6 ops), contracts, and env.
+*** Component 5: Verification & Exit-Gate Harness
+- [NEW] tests/test-static-invariants.sh: Greps c/kernel/ for 0 scm_call_*/scm_apply callbacks and 0 SCM struct fields; checks shared-library DT_NEEDED purity.
+  - [NEW] tests/test-kernel.scm: SRFI-64 unit suite covering eventfd, timerfd, epoll, signalfd (SIGUSR1), pty (stty size + resize + echo + exit status), pool (all 6 ops), contracts, and env.
   • [NEW] tests/test-fibers-stress.scm: 100,000+ concurrent Fiber turns (#:hz 100) mixing channels, eventfd, timerfd, epoll, pty, and pthread-pool async I/O; fails on any continuation-barrier exception.
   • [NEW] tests/test-treesitter-smoke.c: Verifies libtree-sitter-runtime.so + libtree-sitter-scheme.so + libtree-sitter-c.so parse Scheme and C inputs cleanly.
   • [NEW] tools/verify-m0.sh: Runs all M0 exit gates end-to-end.
-
-*** 5. Verification Plan & Exit Gates
 
 ** Component 1 Planning: guixmacs Repository & Build System
 *** 1. Confirmed Project Conventions (Applied Across M0–M6)
@@ -455,7 +451,6 @@
       • make print-config prints GUILE_PKG = guile-3.0, GUILE_EFF_VER = 3.0, WHIPPET_FLAG = -DGUIXMACS_WHIPPET=0, and install paths under $(PREFIX).
       • make clean succeeds cleanly outside guix shell (even with pkg-config absent).
       • make check-toolchain fails with the clear hint message when run without tree-sitter.pc (before Component 2 exists).
-
 
 ** Component 2 Detailed Implementation Plan: Guix Channel, Split Tree-Sitter, & Dual-Guile Matrix
 *** 1. Goal & Scope
@@ -847,7 +842,6 @@ Build the native C11 bottom layer of guixmacs (~650–750 SLOC microkernel + ~11
   • Pre-boot signal masking in main.c: Because scm_boot_guile spawns GC/background threads before Scheme runs, blocking signalfd-managed signals (SIGWINCH, SIGCHLD, SIGUSR1, SIGUSR2, and SIGINT/SIGTERM/SIGHUP
   in interactive mode) in main() before scm_boot_guile ensures process-directed signals never hit an unblocked GC thread (while pty.c cleanly resets the signal mask and handlers in spawned children after
   fork()).
-
 
 ** Component 4: Pure-Guile Kernel Spine & core.go ELF Bytecode Bundler.
 *** Goal & Scope
@@ -2803,15 +2797,339 @@ Changes Made
       5. TOCTOU fd = -1 crash in pty-read-chunk / pty-write-all: Reading (gm-pty-fd pty) after gm-pty-read! returns #f passes -1 to await-fd-readable if another fiber closed pty in between, raising raw EBADF.
       6. Silent negative-length return in pty-write-all (reproduced live): (pty-write-all pty "hello" #:start 100) computes len = -95, sees (>= 100 5), and returns (ok -95). Same for negative #:count.
 
+***** 1. Audit of Current State vs. Finding #8
+  Items (5) and (6) were already fixed in scm/guixmacs/kernel/pty.scm during Pass #6 (via <managed-fd> CML operations and raise-assertion-error slice bounds checks), while items (1)–(4)—plus two related edge
+  cases—are still live in c/kernel/pty.c and scm/guixmacs/kernel/pty.scm:
+  1. Relative executable + #:cwd & resolve_executable bugs (STILL LIVE) (c/kernel/pty.c:104-179, c/kernel/pty.c:272):
+      • resolve_executable checks access(cmd, X_OK) in the parent's CWD before chdir(c_cwd) — so (pty-spawn '("./hello.sh") #:cwd dir) fails with ENOENT.
+      • while (*cur != '\0') skips a trailing : in PATH (e.g., PATH="/nonexistent:").
+      • Any EACCES (non-executable file or directory matching cmd in PATH) is overwritten with errno = ENOENT.
+      • find_path_in_envp falls back to parent getenv("PATH") when #:env '() is explicitly passed, instead of POSIX's default "/bin:/usr/bin" (and doesn't distinguish explicit empty PATH="" → ENOENT).
+      • resolve_executable (plus posix_openpt/grantpt/fork) runs blocking filesystem syscalls on the active Guile mutator thread without scm_without_guile (INV-C2 hazard on WSL2 9p /mnt/c PATH entries).
+  2. dup2 clobbers err_pipe[1] & inherited FD leaks (STILL LIVE) (c/kernel/pty.c:337-381):
+      • If FDs 0, 1, or 2 are closed in the parent, err_pipe[1] can land on 0..2 and get overwritten by dup2(slave_fd, 0/1/2).
+      • Non-O_CLOEXEC FDs inherited from the parent leak into the child process.
+  3. Zombie leak (STILL LIVE) (c/kernel/pty.c:88-102, c/kernel/pty.c:684-696, scm/guixmacs/kernel/pty.scm:389-412):
+      • Neither call-with-pty, pty-close!/gm-pty-close!, nor pty_finalizer reaps the child, leaving permanent Z zombies in /proc/<pid>/stat (and call-with-pty also leaves pidfd-mfd open until GC).
+  4. PID reuse hazard (STILL LIVE) (c/kernel/pty.c:24-31, c/kernel/pty.c:604-648):
+      • gm_pty_waitpid never marks p->pid as reaped or caches exit status. A second wait calls waitpid again (ECHILD or reaping a recycled child); a subsequent gm-pty-kill! calls kill(-pid, sig) on a
+      potentially recycled PID; and concurrent pty-wait fibers race when one closes pidfd-mfd (EBADF to the other).
+  5. TOCTOU fd = -1 in pty-read-chunk / pty-write-all (Fixed in Pass #6): Now backed by <managed-fd> CML ops — will add a concurrent close-vs-I/O regression test to lock it in.
+  6. Silent negative-length return in pty-write-all (Fixed in Pass #6): Now raises &assertion on out-of-range #:start / #:count — will add regression tests and complete missing (pty? pty) &assertion guards on
+  pty-fd, pty-pid, pty-resize!, pty-kill!, pty-waitpid-now, pty-close!.
+  ──────
+***** 2. Design Decisions (For Your Review)
+  1. PATH & #:cwd resolution via open(c_cwd, O_PATH | O_DIRECTORY | O_CLOEXEC) + fstatat/faccessat inside scm_without_guile (verified live on this kernel):
+      • All blocking spawn syscalls (open of c_cwd, resolve_executable_at, posix_openpt/grantpt/unlockpt/ptsname_r, fork, err_pipe read, failed-child waitpid, pidfd_open) run inside a single spawn_pty_noguile
+      helper via scm_without_guile (INV-C2).
+      • POSIX/glibc PATH semantics (verified live with env -i):
+          • #:env #f → inherit getenv("PATH") (or "/bin:/usr/bin" if unset).
+	  • Explicit #:env without PATH= (e.g. #:env '()) → "/bin:/usr/bin" (never leaks parent PATH).
+	  • Explicit PATH="" → searches nothing (ENOENT).
+	  • Leading :, middle ::, and trailing : → search . relative to base_fd (c_cwd).
+	  • Any matching entry failing with EACCES or S_ISDIR records saw_eacces and returns EACCES (not ENOENT) if no later entry succeeds.
+
+  2. Process-lifecycle state machine & zero-zombie reaping:
+      • Protect child process state on gm_pty_t with pthread_mutex_t proc_lock + proc_state (GM_PTY_RUNNING / GM_PTY_EXITED / GM_PTY_SIGNALED) + cached exit_code.
+	• gm-pty-waitpid caches the reaped status under proc_lock and returns it idempotently on repeat calls; gm-pty-kill! holds proc_lock around kill() and immediately returns -ESRCH once reaped (preventing
+      PID reuse races).
+      • pty-close! / gm-pty-close!: closes master_fd and performs a non-blocking reap check (WNOHANG), immediately reaping already-exited children while preserving cached exit status (and leaving pidfd-mfd
+      open if still running so (pty-close! pty) (pty-wait pty) continues to work).
+      • call-with-pty: deterministically closes master_fd and reaps the child before returning (on both normal return and exception unwind): pty-close! → immediate pty-waitpid-now → bounded Fibers pty-wait
+      (#:reap-timeout-ms 250) → SIGTERM (#:group? #t) + wait → SIGKILL (#:group? #t) + wait, closing pidfd-mfd. (For non-Fibers callers, falls back to a bounded C reap helper inside scm_without_guile.)
+      • pty_finalizer: closes any undetached master_fd/pidfd, tries immediate non-blocking waitpid(..., WNOHANG), and if the child is still exiting asynchronously after SIGHUP, appends p->pid to a small
+      private abandoned-PTY PID list in pty.c drained non-blockingly (WNOHANG) on future PTY lifecycle calls—zero GC-finalizer stalls and zero global waitpid(-1) interference with Guile system*.
+  ──────
+***** 3. Proposed File-by-File Changes
+
+  A. c/kernel/pty.c
+  1. Headers & gm_pty_t process state:
+      • Include <linux/close_range.h> (guarded #ifdef CLOSE_RANGE_CLOEXEC) and <sys/resource.h> (for RLIMIT_NOFILE fallback).
+	• Add pthread_mutex_t proc_lock; int proc_state; int exit_code; to gm_pty_t (initialized in gm_pty_spawn, destroyed in pty_unref).
+	• Add private reap_abandoned_pids_nb() / track_abandoned_pid(pid_t) (mutex-protected linked list of abandoned PTY PIDs only).
+	• Add pty_try_reap_locked(gm_pty_t *p) helper (updates proc_state/exit_code on WIFEXITED/WIFSIGNALED).
+  2. resolve_executable_at & spawn_pty_noguile:
+      • Rewrite find_path_in_envp and resolve_executable_at(int base_fd, const char *cmd, char *const *envp) as above.
+	• Move entire PTY creation + resolution + fork() + read_err_pipe + failed-child reap + pidfd_open into spawn_pty_noguile invoked via scm_without_guile (with all Scheme string/list extraction done
+	beforehand under scm_dynwind, zero SCM touch inside).
+	• Compute max_fd (from getrlimit(RLIMIT_NOFILE), clamped to [1024, 65536]) in parent before fork() for async-signal-safe fallback.
+	• In child:
+	  • Close master_fd, err_pipe[0].
+	  • If err_fd <= STDERR_FILENO, relocate via fcntl(err_fd, F_DUPFD_CLOEXEC, 3) and close old err_fd.
+          • Reset signal mask & handlers, setsid(), GM_RETRY_EINTR(slave_fd, open(slave_path, O_RDWR)), TIOCSCTTY, TIOCSWINSZ.
+          • GM_RETRY_EINTR on dup2(slave_fd, 0/1/2) and close slave_fd if > STDERR_FILENO.
+	  • Close/CLOEXEC all FDs >= 3 via close_range(3, ~0U, CLOSE_RANGE_CLOEXEC) (fallback: for (int fd = 3; fd < max_fd; fd++) if (fd != err_fd) close(fd);).
+	  • chdir(c_cwd) if non-NULL, then execve(exe_path, c_argv, exec_env).
+	  • Use GM_RETRY_EINTR in child_fail_and_exit.
+	• Fix OOM cleanup paths (calloc failure & pty_spawn_cleanup_unwind) so child is killed (SIGKILL) and reaped if object allocation fails after fork().
+  3. gm_pty_kill_x, gm_pty_waitpid, gm_pty_close_x, pty_finalizer, & gm_pty_reap_fallback_x:
+      • gm_pty_kill_x: lock proc_lock; if proc_state != GM_PTY_RUNNING, unlock and return -ESRCH; else call kill(target, sig) under proc_lock.
+      • gm_pty_waitpid: lock proc_lock; if cached, return cached status; else pty_try_reap_locked(p) and return status.
+      • gm_pty_close_x: detach & close master_fd, run pty_try_reap_locked(p) under proc_lock, and call reap_abandoned_pids_nb().
+	• pty_finalizer: close any undetached master_fd/pidfd, try pty_try_reap_locked(p), call track_abandoned_pid(p->pid) if still running, run reap_abandoned_pids_nb(), pty_unref(p).
+	• Add gm-pty-reap-terminate! (exported in scm/guixmacs/kernel/raw.scm) used strictly as the non-Fibers call-with-pty cleanup fallback (scm_without_guile: WNOHANG → SIGTERM + bounded poll → SIGKILL +
+		waitpid).
+
+
+  B. scm/guixmacs/kernel/pty.scm & scm/guixmacs/kernel/raw.scm
+
+  1. Export gm-pty-reap-terminate! from scm/guixmacs/kernel/raw.scm.
+  2. Add (unless (pty? pty) (raise-assertion-error ...)) to pty-fd, pty-pid, pty-resize!, pty-kill!, pty-waitpid-now, and pty-close!.
+  3. In pty-wait-operation, if make-managed-fd-operation returns (err ...) because another fiber concurrently reaped the child and closed pidfd-mfd, check (try-waitpid raw 'pty-wait) and return the cached (ok
+  <pty-status>) instead of EBADF.
+  4. In pty-close!, after closing (pty-mfd pty), perform non-blocking (pty-waitpid-now pty) (which reaps & closes pidfd-mfd immediately if already exited, while preserving cached status for any later pty-
+  wait).
+  5. In call-with-pty, accept #:key (env #f) (cwd #f) (rows 24) (cols 80) (reap-timeout-ms 250), validate (procedure? proc), and deterministically close master_fd + reap/escalate (SIGHUP/EOF → SIGTERM →
+  SIGKILL) + close pidfd-mfd on both normal return and exception unwind.
+
+  C. SPEC.md
+
+  • Update §7 to mark Finding #8 resolved (leaving High #9–11 open).
+  ──────
+***** 4. Verification Plan (Both Cell 1 Guile 3.0.11 & Cell 2 Guile 4.0 Whippet)
+
+  All tests will run in a scratch verification script (test_pty_fix8.scm, with (setvbuf (current-output-port) 'line) and NotificationTimeoutSeconds: 60) on both guix shell -L guix -D guixmacs and guix shell -
+  L guix -D guixmacs-whippet:
+
+  1. Build & Static Gate: make clean all CC=gcc (0 C/Guile warnings) + nm -u build/libguixmacs-kernel.so (INV-C1: 0 forbidden upcalls).
+  2. T1 — Relative Executable + #:cwd & PATH Semantics:
+      • (pty-spawn '("./hello.sh") #:cwd tmpdir) succeeds and outputs expected string.
+	• Trailing : in PATH (#:env '("PATH=/nonexistent:") #:cwd tmpdir with hello.sh in tmpdir) finds and runs hello.sh.
+	• Non-executable 0644 file in PATH returns (err ... EACCES) (NOT ENOENT).
+	• #:env '() resolves /bin/sh via default "/bin:/usr/bin" but rejects guile (does NOT inherit parent PATH), while #:env '("PATH=") returns ENOENT even for sh.
+	• Bad #:cwd (/nonexistent → ENOENT, /etc/hosts → ENOTDIR) returns exact errno cleanly.
+  3. T2 — Closed stdin/stdout/stderr (err_pipe[1] <= 2) & Non-CLOEXEC FD Leak:
+      • Spawn a helper subprocess that closes FDs 0, 1, 2 before calling (pty-spawn '("/nonexistent/bin")) and (pty-spawn '("/bin/sh" "-c" "echo ok")) → failed exec still reports exact ENOENT (not (ok pty)
+	with garbage bytes!), and successful exec produces "ok".
+	• Open an extra non-CLOEXEC FD in the parent before pty-spawn running sh -c 'ls /proc/self/fd' → verify the child ONLY sees FDs 0, 1, 2 (plus the transient ls dirfd), zero leaked parent FDs.
+  4. T3 — Zero Zombie Leaks:
+      • call-with-pty normal return (echo hi + pty-read-all) → immediately check /proc/<pid>/stat does NOT exist (0 zombies).
+      • call-with-pty exception unwind on sleep 60 → unwinds cleanly in < 600 ms, re-raises exception, and /proc/<pid>/stat does NOT exist (0 zombies, 0 orphan sleepers).
+      • Leaked <pty> (exit 0) dropped without pty-wait → after (gc)	cycles, /proc/<pid>/stat is reaped (0 zombies).
+	5. T4 — PID Reuse & Idempotent Reap / Concurrent pty-wait:
+	• After child exits and is reaped, calling pty-waitpid-now and pty-wait a second time returns the exact cached (ok <pty-status exited 42>) (NOT ECHILD).
+	• Calling (pty-kill! pty GM_SIGTERM) after reap returns (err <kernel-error 'pty-kill ESRCH ...>).
+      • Two fibers concurrently calling (pty-wait pty) on a running	child BOTH receive (ok <pty-status exited 7>) (zero EBADF).
+	6. T5 — Pass #6 Regression Locks (Issues #5 & #6) + Existing Regressions:
+      • Concurrent pty-close! while another fiber is awaiting pty-read-chunk / pty-write-all returns clean (err ... EBADF) with zero raw FD -1 crashes.
+	• (pty-write-all pty "hello" #:start 100) and (pty-write-all pty "hello" #:count -1) raise &assertion (INV-E2).
+      • Re-run test_pool_fix7.scm and verify_quick3.scm on both cells.
+
+***** Changes Made
+
+  1. C11 PTY Spawn, Child FD Hygiene, & Process State Machine — c/kernel/pty.c, scm/guixmacs/kernel/raw.scm
+      • Moved blocking spawn work (open(c_cwd, O_PATH | O_DIRECTORY | O_CLOEXEC), resolve_executable_at, posix_openpt/grantpt/unlockpt/ptsname_r, fork, err_pipe read, failed-child reap, pidfd_open) into
+      spawn_pty_noguile inside scm_without_guile (INV-C2).
+      • Replaced resolve_executable with resolve_executable_at(base_fd, cmd, envp) using fstatat/faccessat relative to #:cwd, handling leading/middle/trailing : in PATH, preserving EACCES (not masking as
+	ENOENT), defaulting explicit #:env without PATH= to "/bin:/usr/bin" (never leaking parent PATH), and returning ENOENT on explicit PATH="".
+	• Hardened the async-signal-safe child path: relocates err_pipe[1] above STDERR_FILENO via fcntl(err_fd, F_DUPFD_CLOEXEC, 3) before open(slave_path)/dup2, wraps open/dup2/write in GM_RETRY_EINTR, clears
+	FD_CLOEXEC on FDs 0..2, and closes/marks inherited FDs >= 3 via close_range(3U, ~0U, CLOSE_RANGE_CLOEXEC) with an RLIMIT_NOFILE fallback loop.
+	• Added proc_lock, proc_state (GM_PTY_RUNNING / GM_PTY_EXITED / GM_PTY_SIGNALED), and cached exit_code to gm_pty_t: gm-pty-waitpid caches and idempotently returns reaped status, gm-pty-kill! holds
+      proc_lock and immediately returns -ESRCH once reaped (eliminating PID reuse races), gm-pty-close! runs a non-blocking reap check, and pty_finalizer reaps zombies immediately or records still-exiting
+	children in a private abandoned-PTY reaper list drained non-blockingly (WNOHANG, never waitpid(-1)).
+      • Added gm-pty-reap-terminate! (exported from scm/guixmacs/kernel/raw.scm) as the scm_without_guile fallback for non-Fibers call-with-pty cleanup, and fixed OOM unwind paths to kill and reap child.
+  2. Scheme PTY Lifecycle & Concurrent Waiters — scm/guixmacs/kernel/pty.scm
+	• Updated call-with-pty (with optional #:reap-timeout-ms 250) to deterministically close master_fd, reap/escalate (SIGHUP/EOF → SIGTERM → SIGKILL via Fibers pty-wait or gm-pty-reap-terminate! outside
+	Fibers), and close pidfd-mfd on both normal return and exception unwind.
+      • Updated pty-close! to perform a non-blocking (pty-waitpid-now pty) check	(reaping already-exited children immediately while preserving cached status for later pty-wait).
+	• Updated pty-wait-operation so concurrent fibers racing pty-wait return the cached (ok <pty-status>) instead of EBADF when another fiber closes pidfd-mfd upon reap.
+      • Added INV-E2 &assertion (pty? pty) guards to pty-fd, pty-pid, pty-resize!, pty-kill!, pty-waitpid-now, and pty-close! (plus (procedure? proc) in call-with-pty).
+	3. Normative Spec Update — SPEC.md
+	• Marked Finding #8 resolved in §7.
+
+  ──────
+	Verification Results
+
+   Check                                                                                │ Cell 1: Guile 3.0.11 (BDW-GC)                   	    │ Cell 2: Guile 4.0 (Whippet)
+  ──────────────────────────────────────────────────────────────────────────────────────┼───────────────────────────────────────────────────────────┼───────────────────────────────────────────────────────────
+   make clean all CC=gcc + nm -u (INV-C1 zero upcalls)                                  │ PASS (0 warnings, NM_STATIC_INVARIANT_OK)                 │ PASS (0 warnings, NM_STATIC_INVARIANT_OK)
+   T1 Relative #:cwd, trailing :, EACCES, #:env '() vs PATH="", bad #:cwd               │ T1_CWD_AND_PATH_OK                                        │ T1_CWD_AND_PATH_OK
+   T2a Closed FDs 0, 1, 2 (err_pipe[1] <= 2) failed chdir + valid spawn                 │ T2A_CLOSED_STD_ERRPIPE_OK                                 │ T2A_CLOSED_STD_ERRPIPE_OK
+   T2b Inherited non-CLOEXEC FD absent from child /proc/self/fd                         │ T2B_NO_FD_LEAK_OK                                         │ T2B_NO_FD_LEAK_OK
+	T3 Zero zombies (normal call-with-pty, exception unwind on sleep 60, non-Fibers      │ T3C_NONFIBERS_REAP_OK, T3_ZERO_ZOMBIE_OK                  │ T3C_NONFIBERS_REAP_OK, T3_ZERO_ZOMBIE_OK
+   call-with-pty, GC-leaked <pty>)                                                      │                                                           │
+   T4 Idempotent cached reap, post-reap pty-kill! → ESRCH, 4 concurrent pty-wait fibers │ T4_PID_REUSE_AND_CONCURRENT_WAIT_OK                       │ T4_PID_REUSE_AND_CONCURRENT_WAIT_OK
+   T5 Pass #6 locks (TOCTOU close-vs-read, negative pty-write-all, &assertion guards) + │ T5_REGRESSIONS_OK, POOL_FIX7_ALL_PASS, VERIFY_QUICK3_PASS │ T5_REGRESSIONS_OK, POOL_FIX7_ALL_PASS, VERIFY_QUICK3_PASS
+   test_pool_fix7.scm + verify_quick3.scm                                               │                                                           │
+
 **** 9. signalfd Broken for SIGINT/SIGTERM/SIGHUP in --run-script / --eval (Reproduced Live)
 
-  • Where: c/launcher/main.c:139-169, c/kernel/fds.c:129-152
-  • Failure: block_process_signals skips blocking SIGINT, SIGTERM, SIGHUP in batch CLI modes (--run-script, --eval, --version, --boot-probe). Because scm_boot_guile then spawns GC/finalizer threads and Fibers
-  spawns worker threads with those signals unblocked, calling (make-signal-watcher (list GM_SIGINT)) only blocks SIGINT on the single calling thread.
-  • Live repro: Sending (kill (getpid) GM_SIGINT) inside ./build/guixmacs --eval ... under #:parallelism 4 terminated the process with signal -2 instead of waking await-signal.
-  • Related issues:
-      • is_batch_cli_mode misses --boot-probe=verbose, --info, --help, -h.
-      • gm_signalfd_create does not restore the signal mask if signalfd() fails, has no gm-signalfd-unblock!, and does not reject blocking SIGPWR/SIGXCPU/SIGKILL/SIGSTOP.
+- Where: c/launcher/main.c:139-169, c/kernel/fds.c:129-152
+- Failure: block_process_signals skips blocking SIGINT, SIGTERM, SIGHUP in batch CLI modes (--run-script, --eval, --version, --boot-probe). Because scm_boot_guile then spawns GC/finalizer threads and Fibers spawns worker threads with those signals unblocked, calling (make-signal-watcher (list GM_SIGINT)) only blocks SIGINT on the single calling thread.
+- Live repro: Sending (kill (getpid) GM_SIGINT) inside ./build/guixmacs --eval ... under #:parallelism 4 terminated the process with signal -2 instead of waking await-signal.
+- Related issues:
+  - is_batch_cli_mode misses --boot-probe=verbose, --info, --help, -h.
+  - gm_signalfd_create does not restore the signal mask if signalfd() fails, has no gm-signalfd-unblock!, and does not reject blocking SIGPWR/SIGXCPU/SIGKILL/SIGSTOP.
+
+***** 1. Audit of Current State vs. Finding #9
+Compared against current HEAD (commit 5fe0907 plus uncommitted Fix #8 changes):
+- Already fixed in 5fe0907:
+  - Pure-C11 worker pool threads in c/kernel/pool.c:732-764 (spawn_workers_noguile) already mask all asynchronous signals (leaving only synchronous faults SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT/SIGSYS deliverable) before pthread_create (INV-C4).
+    - is_batch_cli_mode in c/launcher/main.c:160-174 already added --repl, --info, --help, -h, and --boot-probe=verbose.
+  - Still live (reproduced on Cell 2 Whippet):
+    1. SIGINT/SIGTERM/SIGHUP unblocked in --eval / --run-script / --repl (c/launcher/main.c:160-195): block_process_signals skips blocking SIGINT, SIGTERM, and SIGHUP whenever is_batch_cli_mode returns true, so scm_boot_guile spawns GC/finalizer threads and run-fibers spawns worker threads with all three signals unblocked. Live repro on build/guixmacs confirmed (kill (getpid) GM_SIGINT) inside --eval under #:parallelism 4 with (call-with-signal-watcher (list GM_SIGINT) ...) terminated the process with exit code 130 (SIGINT) instead of waking await-signal.
+    2. Missing mask rollback on signalfd() failure (c/kernel/fds.c:130-153): gm_signalfd_create passes NULL as oldset to pthread_sigmask (SIG_BLOCK, &mask, NULL) and leaves the calling thread's signal mask mutated if signalfd(-1, ...) fails (e.g., EMFILE).
+    3. Missing forbidden-signal rejection (c/kernel/fds.c:136-143): gm_signalfd_create does not reject SIGPWR, SIGXCPU (violating INV-F5), SIGKILL, SIGSTOP, synchronous hardware faults (SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGSYS), or glibc/NPTL reserved signals (31 < sig < SIGRTMIN), and traverses s_sig_list without scm_ilength (vulnerable to circular lists).
+    4. Missing gm-signalfd-unblock! (c/kernel/fds.c:234-236, scm/guixmacs/kernel/raw.scm:28-29): no C leaf or export exists for explicit unblocking.
+    5. Missing &assertion validation on <signal-watcher> wrappers (scm/guixmacs/kernel/reactor.scm:536-580): make-signal-watcher and sibling functions do not validate inputs via raise-assertion-error (INV-E2).
+  ──────
+  2. Key Design Decisions (For Your Review)
+  1. Process-Wide Blocking + Pure-C11 Default-Signal Watchdog (Solving the Batch Ctrl-C / SIGTERM Dilemma)
+      • Problem: Simply blocking SIGINT/SIGTERM/SIGHUP unconditionally in --eval and --run-script fixes signalfd, but makes any --eval or --run-script without a signal-watcher completely ignore Ctrl-C,
+      SIGTERM (including timeout(1) / CI cancellation), and SIGHUP forever. Conversely, leaving them unblocked breaks make-signal-watcher under multi-threaded GC / #:parallelism 4.
+      • Design:
+          • Narrow is_batch_cli_mode in c/launcher/main.c:160-195 to is_oneshot_cli_mode(argc, argv) matching only the 6 fast-exit diagnostic/help invocations (argc == 2 with --version, --info, --help, -h, --
+	  boot-probe, --boot-probe=verbose). These never run user code or Fibers and pay zero thread/FD overhead (protecting the <20 ms --boot-probe cold-boot gate).
+	  • For all runtime modes (default no-args, --eval, --run-script, --repl):
+              1. block_process_signals blocks all 7 signalfd-managed signals (SIGWINCH, SIGCHLD, SIGUSR1, SIGUSR2, SIGINT, SIGTERM, SIGHUP) via pthread_sigmask(SIG_BLOCK, ...) before scm_boot_guile(), so
+              every GC thread (BDW-GC markers, Whippet parallel workers), finalizer thread, Fibers worker thread, and pool worker thread inherits all 7 blocked.
+              2. gm_signal_watchdog_start() spawns one detached pure-C11 daemon thread (zero libguile/SCM usage, INV-C1/INV-C4 compliant, masking all async signals except synchronous faults during
+              pthread_create just like c/kernel/pool.c:739-762) polling (g_default_sfd, g_wake_evfd) (SFD_NONBLOCK | SFD_CLOEXEC, EFD_NONBLOCK | EFD_CLOEXEC), with g_default_sfd initially watching {SIGINT,
+              SIGTERM, SIGHUP}.
+	  • Refcounted atomic handoff:
+              • c/kernel/fds.c tracks per-signal watcher refcounts g_default_refcount[3] (for SIGINT, SIGTERM, SIGHUP) and active (fd, watched_default_bits) entries under a single leaf mutex g_sig_lock.
+              • When gm_signalfd_create creates a watcher for any of {SIGINT, SIGTERM, SIGHUP}, it increments g_default_refcount and updates g_default_sfd's kernel mask in-place via signalfd(g_default_sfd,
+              &new_mask, 0) while holding g_sig_lock, before returning sfd. Because the watchdog also holds g_sig_lock around its non-blocking read(g_default_sfd, ...), the watchdog can never steal a signal
+              from a newly created signal-watcher.
+              • When a <signal-watcher> closes (explicit close-signal-watcher!, call-with-signal-watcher unwind, or GC guardian sweep), its <managed-fd> #:before-close hook calls gm-signalfd-release-fd!
+              before close-fd!. When a signal's refcount returns to 0, g_default_sfd re-adds that signal and writes 1 to g_wake_evfd so poll() immediately re-evaluates readiness.
+              • Why close-signal-watcher! must NEVER call pthread_sigmask(SIG_UNBLOCK): Unblocking SIGINT on a persistent Fibers worker thread would permanently poison that thread's signal mask and break
+              every subsequent make-signal-watcher in the process. Keeping all 7 signals blocked on worker threads and delegating unwatched default delivery to the watchdog avoids thread-mask poisoning
+              completely.
+	  • Default action, nohup (SIG_IGN), and Guile sigaction compatibility:
+              • When the watchdog reads an unwatched signo from g_default_sfd (g_default_refcount == 0), it releases g_sig_lock, inspects sigaction(signo, NULL, &cur):
+		  • If SIG_IGN (e.g., nohup or non-interactive shell ignoring SIGHUP): does nothing (respects SIG_IGN).
+		  • Otherwise (SIG_DFL or a user/REPL handler such as Guile's async-signal-safe take_signal): unblocks only signo on the watchdog thread, calls raise(signo) (pthread_kill(self, signo)), and
+		  immediately re-blocks signo. For SIG_DFL, the kernel terminates the process with authentic WIFSIGNALED status (-2/-15/-1, with a container PID-1 fallback _exit(128 + signo) if SIG_DFL
+		  somehow returns); for Guile (sigaction SIGINT ...), take_signal writes to Guile's signal_pipe and delivers the Scheme handler cleanly (preserving --repl Ctrl-C too!).
+  	  • fork() hygiene: Register a pthread_atfork triple (via pthread_once) locking g_sig_lock in prepare, unlocking in parent, and resetting watchdog state (g_watchdog_started = 0, g_default_sfd = -1,
+          g_wake_evfd = -1, refcounts/table cleared, mutex unlocked) in child. Combined with O_CLOEXEC and c/kernel/pty.c:511-525's child signal reset, forked children never deadlock or inherit stale watchdog
+          state.
+  2. Signal Validation, Mask Rollback, and gm-signalfd-unblock!
+      • Shared parse_signal_list validates the entire Scheme list before touching pthread_sigmask or g_sig_lock:
+          • Uses scm_ilength to reject non-lists, improper lists, and circular lists with scm_wrong_type_arg.
+	  • Rejects (-EINVAL): sig <= 0 || sig >= NSIG, SIGKILL, SIGSTOP, SIGPWR, SIGXCPU, synchronous fault signals (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGSYS), and glibc NPTL internal signals (#ifdef
+	  SIGRTMIN: sig > 31 && sig < SIGRTMIN).
+	  • Deduplicates default_bits via bitmask so (list GM_SIGINT GM_SIGINT) only increments refcount once.
+	• gm_signalfd_create captures prev_mask via pthread_sigmask(SIG_BLOCK, &mask, &prev_mask) and restores pthread_sigmask(SIG_SETMASK, &prev_mask, NULL) (and rolls back refcounts/g_default_sfd) on any
+      failure (signalfd error or overflow-table ENOMEM).
+      • gm-signalfd-unblock! validates s_sig_list with the exact same parse_signal_list and calls pthread_sigmask(SIG_UNBLOCK, &mask, NULL), returning 0 or -errno (for explicit low-level callers needing per-
+      thread unblocking of non-process-managed signals or single-threaded teardown).
+      • Note on inherited SIG_IGN: gm_signalfd_create will not silently override SIG_IGN to SIG_DFL (preserving nohup/POSIX semantics); tests that exercise GM_SIGHUP under non-interactive shells must
+      explicitly ensure (sigaction SIGHUP SIG_DFL) (verified live: our test runner starts with SIGHUP as SIG_IGN).
+
+  ──────
+  3. Proposed File-by-File Changes
+
+  1. **c/kernel/kernel.h**
+      • Declare GM_API int gm_signal_watchdog_start (void); alongside gm_kernel_set_raw_argv.
+  2. **c/kernel/fds.c**
+      • Add <poll.h>, <pthread.h>, <stdlib.h>.
+      • Add gm_is_forbidden_signal(int sig) and parse_signal_list(const char *fn, SCM s_sig_list, sigset_t *out_mask, uint8_t *out_default_bits).
+      • Add pure-C11 watchdog & refcount tracking (g_sig_lock, g_default_sfd, g_wake_evfd, g_default_refcount[3], 64-slot inline g_sfd_inline + heap overflow table, pthread_atfork handlers,
+      update_default_sfd_locked, sig_watchdog_main, GM_API int gm_signal_watchdog_start(void)).
+      • Harden gm_signalfd_create: validate first, save prev_mask, update refcounts & g_default_sfd under g_sig_lock, record entry if default_bits != 0 (replacing any stale reused-fd entry cleanly), and roll
+      back both g_default_sfd/refcounts and prev_mask on failure.
+      • Add gm_signalfd_unblock_x (gm-signalfd-unblock!) and gm_signalfd_release_fd_x (gm-signalfd-release-fd!), registering both in gm_init_fds().
+      • Keep GM_KERNEL_ABI_VERSION at 1 (purely additive leaf primitives, matching Passes #7–#8).
+  3. **c/launcher/main.c**
+      • Replace is_batch_cli_mode with is_oneshot_cli_mode(int argc, char **argv) matching argc == 2 for --version, --info, --help, -h, --boot-probe, and --boot-probe=verbose.
+      • In block_process_signals(argc, argv): always block SIGWINCH, SIGCHLD, SIGUSR1, SIGUSR2; also block SIGINT, SIGTERM, SIGHUP whenever !is_oneshot_cli_mode(argc, argv).
+      • In main(argc, argv): when !is_oneshot_cli_mode(argc, argv), call (void) gm_signal_watchdog_start (); right after block_process_signals and before scm_boot_guile.
+  4. **scm/guixmacs/kernel/raw.scm**
+      • Export gm-signalfd-unblock! and gm-signalfd-release-fd!.
+  5. **scm/guixmacs/kernel/reactor.scm**
+      • Add validate-signal-list (proper list of exact integers; raises &assertion via raise-assertion-error per INV-E2).
+      • Update make-signal-watcher to validate signals and attach #:before-close (lambda (raw-fd) (gm-signalfd-release-fd! raw-fd) raw-fd) to its <managed-fd>.
+      • Add (unless (signal-watcher? watcher) (raise-assertion-error ...)) guards to signal-watcher-fd, signal-watcher-read!, signal-watcher-operation, await-signal, close-signal-watcher!, and (unless
+      (procedure? proc) (raise-assertion-error ...)) to call-with-signal-watcher.
+  6. **SPEC.md**
+      • Update INV-F5 to describe the process-wide masking + pure-C11 default-signal watchdog handoff, forbidden-signal rejection, mask rollback, and gm-signalfd-unblock!.
+      • Update §7 to mark Finding #9 resolved (leaving High #10 and #11 open).
+
+  ──────
+  4. Verification Plan (Both Cell 1 Guile 3.0.11 & Cell 2 Guile 4.0 Whippet)
+
+  Run in both guix shell -L guix -D guixmacs (Cell 1) and guix shell -L guix -D guixmacs-whippet (Cell 2):
+
+  1. Build & Static Gates (INV-B3, INV-C1):
+      • make clean all CC=gcc — zero C11 or Guile warnings.
+      • nm -u build/libguixmacs-kernel.so — zero forbidden scm_call_*/scm_apply*/scm_eval*/scm_with_guile upcalls.
+  2. T1 — Live Repro & Multi-Threaded Delivery (--eval & --run-script, #:parallelism 4):
+      • Watch GM_SIGINT, GM_SIGTERM, and GM_SIGHUP (after (sigaction SIGHUP SIG_DFL)) inside run-fibers #:parallelism 4 alongside an active <io-pool> (#:threads 4), via both --eval and --run-script: verify
+      await-signal wakes and returns (ok <signal-info signo pid 0>) for all three across repeated iterations, with zero premature kills.
+      • Verify sequential call-with-signal-watcher calls on GM_SIGINT under #:parallelism 4 succeed repeatedly (proving close never poisons Fibers worker masks).
+      • Verify overlapping watchers (2 concurrent watchers for GM_SIGINT): closing watcher #1 does not re-arm fatal SIGINT while watcher #2 is still open; closing watcher #2 re-arms default SIGINT termination.
+  3. T2 — Unwatched Default Termination, nohup/SIG_IGN, and Guile sigaction:
+      • Subprocess ./build/guixmacs --eval '(sleep 10)' sent SIGINT -> exits promptly with signal -2 (WIFSIGNALED, WTERMSIG == SIGINT); same with SIGTERM -> -15; same with SIGHUP (when SIG_DFL) -> -1.
+      • Subprocess after closing a call-with-signal-watcher (list GM_SIGINT) sent a second SIGINT -> exits promptly with -2 (proving watchdog re-arm works).
+      • Subprocess started with SIGHUP set to SIG_IGN (nohup behavior) sent SIGHUP -> stays alive and exits 0.
+      • Subprocess running ./build/guixmacs --eval '(begin (sigaction SIGINT ...) (kill (getpid) SIGINT) ...)' (no signal-watcher) -> Guile sigaction handler fires cleanly on both Cell 1 and Cell 2.
+  4. T3 — Forbidden Signals, EMFILE Mask Rollback, gm-signalfd-unblock!, and &assertion:
+      • (make-signal-watcher (list s)) for SIGPWR, SIGXCPU, SIGKILL, SIGSTOP, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGSYS, 0, -1, 999, and 32 (NPTL) returns (err <kernel-error 'signalfd-create EINVAL ...>) and
+      leaves SigBlk in /proc/self/task/<tid>/status untouched (especially SIGPWR/SIGXCPU unblocked).
+      • (gm-signalfd-unblock! ...) rejects forbidden signals with -EINVAL, rejects improper/circular lists with wrong-type-arg, and cleanly unblocks a non-forbidden signal (SIGALRM) after gm-signalfd-create
+      blocked it (verified via /proc/self/task/<tid>/status SigBlk).
+      • Exhaust RLIMIT_NOFILE in a subprocess (ulimit -n), call (gm-signalfd-create (list SIGALRM)) -> returns -EMFILE AND SIGALRM is not left set in /proc/self/task/<tid>/status SigBlk (and calling with
+      GM_SIGINT does not break subsequent default SIGINT termination).
+      • Non-list / non-integer / wrong-record calls to make-signal-watcher, signal-watcher-*, close-signal-watcher!, call-with-signal-watcher raise compound &assertion (error?, assertion-failure?, exception-
+      with-message?).
+  5. T4 — One-Shot Zero-Overhead & PTY Hygiene Regression:
+      • Confirm --boot-probe, --boot-probe=verbose, --version, --info, --help, -h succeed cleanly (zero watchdog thread started, zero latency regression on --boot-probe).
+      • Spawn a PTY child from --eval and inspect /proc/self/status inside the child: SigBlk is 0000000000000000 and no watchdog FDs (O_CLOEXEC) leak into /proc/self/fd.
+
+  ──────
+  5. Pitfalls / Re-plan Triggers
+
+  • Guile sigaction on Cell 1 vs Cell 2: Verify during T2 that raise(SIGINT) from the pure-C watchdog thread invokes Guile's take_signal safely on both Guile 3.0.11 and Guile 4.0 Whippet (without touching
+  uninitialized Guile TLS). Re-plan if either cell's take_signal expects a Guile-registered thread.
+  • Inherited SIG_IGN on SIGHUP: Non-interactive shells ignore SIGHUP by default; signalfd tests for GM_SIGHUP must explicitly reset (sigaction SIGHUP SIG_DFL) in the test process, while separately testing
+	SIG_IGN preservation.
+  • Strict C11 flags: Keep c/kernel/fds.c -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow clean (watch local names like mask/sig/index and #ifdef guards on Linux-specific signal macros
+  SIGPWR/SIGSYS/SIGRTMIN).
+
+***** Changes Made
+
+  • **c/kernel/kernel.h:87-89**: Exported GM_API int gm_signal_watchdog_start (void);.
+  • **c/kernel/fds.c:129-630**:
+      • Added gm_is_forbidden_signal and shared parse_signal_list (using scm_ilength to reject non-lists/improper/circular lists) rejecting SIGKILL, SIGSTOP, SIGPWR, SIGXCPU, synchronous hardware faults
+      (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGSYS), glibc/NPTL reserved signals (31 < sig < SIGRTMIN), and out-of-range signal numbers with -EINVAL before modifying any signal mask.
+      • Implemented a detached pure-C11 default-signal watchdog (gm_signal_watchdog_start + sig_watchdog_main) polling (g_default_sfd, g_wake_evfd) with pthread_atfork hygiene and refcounted (fd,
+      default_bits) handoff under g_sig_lock. Unwatched SIGINT/SIGTERM/SIGHUP preserve SIG_DFL termination (WIFSIGNALED), SIG_IGN/nohup, and Guile sigaction handlers; active watchers atomically claim signals
+      from g_default_sfd and re-arm on release without ever unblocking signals on Fibers worker threads.
+      • Hardened gm_signalfd_create to restore prev_mask via pthread_sigmask(SIG_SETMASK, ...) and roll back watchdog refcounts/g_default_sfd if signalfd() or table allocation fails.
+      • Added gm-signalfd-unblock! (gm_signalfd_unblock_x) and gm-signalfd-release-fd! (gm_signalfd_release_fd_x).
+  • **c/launcher/main.c:160-221**: Replaced is_batch_cli_mode with is_oneshot_cli_mode (strictly argc == 2 for --version, --info, --help, -h, --boot-probe, --boot-probe=verbose). All other modes (default, --
+  eval, --run-script, --repl) now block all 7 signalfd-managed signals (SIGWINCH, SIGCHLD, SIGUSR1, SIGUSR2, SIGINT, SIGTERM, SIGHUP) and start gm_signal_watchdog_start() before scm_boot_guile(), keeping zero
+  watchdog overhead on one-shot/cold-boot modes.
+  • **scm/guixmacs/kernel/raw.scm:28-31**: Exported gm-signalfd-unblock! and gm-signalfd-release-fd!.
+  • **scm/guixmacs/kernel/reactor.scm:536-618**: Attached #:before-close (gm-signalfd-release-fd!) to <signal-watcher>'s <managed-fd> and added compound &assertion guards (INV-E2) to make-signal-watcher,
+  signal-watcher-fd, signal-watcher-read!, signal-watcher-operation, await-signal, close-signal-watcher!, and call-with-signal-watcher.
+  • **SPEC.md:41-73**: Updated INV-F5 and marked Finding #9 resolved in §7.
+
+  Verification Results
+
+  Executed make clean all CC=gcc, the INV-C1 nm -u symbol check, and ~/.gemini/antigravity-cli/brain/4b7bc1bb-f6ce-4c13-b834-497139fd0b01/scratch/test_signalfd_fix9.scm on both cells:
+
+  • Cell 1 (guix shell -L guix -D guixmacs, Guile 3.0.11 / BDW-GC):
+      • Build: 0 C11 / Guile warnings (build/core.go bundled 9 modules).
+      • Static gate: INV-C1 OK: 0 forbidden upcalls.
+      • Suite: 27/27 passed, 0 failed.
+  • Cell 2 (guix shell -L guix -D guixmacs-whippet, Guile 4.0 / Whippet):
+      • Build: 0 C11 / Guile warnings (build/core.go bundled 9 modules).
+      • Static gate: INV-C1 OK: 0 forbidden upcalls.
+      • Suite: 27/27 passed, 0 failed.
+
+
+  Covered checks across both cells:
+
+  • T1: Multi-threaded GM_SIGINT/GM_SIGTERM/GM_SIGHUP delivery under #:parallelism 4 + active 4-thread <io-pool> in both --run-script and --eval (live repro), sequential call-with-signal-watcher cycles, and
+  overlapping watcher refcount handoff.
+  • T2: Unwatched --eval termination by SIGINT (-2), SIGTERM (-15), SIGHUP (-1); post-close watchdog re-arm killing on 2nd SIGINT (-2); inherited SIG_IGN (nohup) surviving SIGHUP; Guile (sigaction SIGINT ...)
+  delivery via watchdog.
+  • T3: -EINVAL rejection for all forbidden/invalid signals (SIGPWR, SIGXCPU, SIGKILL, SIGSTOP, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGSYS, 0, -1, 999, 32) leaving SIGPWR/SIGXCPU unblocked; gm-signalfd-unblock!
+  on SIGALRM; RLIMIT_NOFILE EMFILE mask rollback (preserving unblocked SIGALRM and re-arming GM_SIGINT); improper/circular list rejection and &assertion guards.
+  • T4: All 6 one-shot CLI modes exit 0; PTY child spawned from --run-script sees SigBlk: 0000000000000000 and zero leaked watchdog FDs.
 
 **** 10. Makefile Parallel Build Race (make -j / guix build) on Per-Module .go Files
 
@@ -2900,16 +3218,16 @@ Changes Made
   2. P1 (Concurrency, PTY, Signals & Build): Add CML operations + atomic-box close to reactor.scm and simplify pool.scm shutdown (#6, #7), fix pty.c child FD hygiene / #:cwd resolution / reaping / PID reuse / pty-write-all bounds (#8), fix signalfd signal masking in main.c + worker pool threads (#9), and fix Makefile parallel .go deps + guixmacs.scm / tree-sitter.scm Guix edge cases (#10, #11).
   3. P2 (API Polish before Tests Lock In Behavior): Make all raised exceptions inherit &error/&assertion (#12), tighten contracts.scm / wire-encode / wire-decode (#13), harden pool.c I/O edge cases (#14), and preserve real file/line info in bundle-go.scm (#15).
 
-** M1: Persistent SumTree Rope & Tree-Sitter Engine
+* M1: Persistent SumTree Rope & Tree-Sitter Engine
 
-** M2: Macro Compose Runtime & Mosaic TTY Applier (-nw)
+* M2: Macro Compose Runtime & Mosaic TTY Applier (-nw)
 
-** M3: C11 Wayland wl_shm + Pixman & Typography Microkernel
+* M3: C11 Wayland wl_shm + Pixman & Typography Microkernel
 
-** M4: WSL2/WSLg Hardening & Pure-Scheme AT-SPI2 A11y
+* M4: WSL2/WSLg Hardening & Pure-Scheme AT-SPI2 A11y
 
-** M5: Seven-Pillar Daily-Driver Suite & Guix Channel
+* M5: Seven-Pillar Daily-Driver Suite & Guix Channel
 
-** M6: Optional Targets (Gradle-Free Android & Bare-Metal Slug GPU)
+* M6: Optional Targets (Gradle-Free Android & Bare-Metal Slug GPU)
 
 ** 

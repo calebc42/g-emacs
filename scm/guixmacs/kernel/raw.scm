@@ -27,6 +27,8 @@
             gm-epoll-poll!
             gm-signalfd-create
             gm-signalfd-read!
+            gm-signalfd-unblock!
+            gm-signalfd-release-fd!
             gm-timerfd-create
             gm-timerfd-arm!
             gm-timerfd-read!
@@ -59,6 +61,7 @@
             gm-pty-write!
             gm-pty-kill!
             gm-pty-waitpid
+            gm-pty-reap-terminate!
             gm-pty-pidfd
             gm-pty-detach-pidfd!
             gm-pty-detach-fd!
