@@ -95,26 +95,37 @@ inner_main (void *closure, int argc, char **argv)
                             "scm_init_guixmacs_kernel",
                             gm_ext_init, NULL);
 
-  char core_path[PATH_MAX];
-  if (resolve_core_go (core_path, sizeof (core_path)))
-    {
-      int core_fd = open (core_path, O_RDONLY | O_CLOEXEC);
-      if (core_fd >= 0)
-        {
-          char fd_path[64];
-          snprintf (fd_path, sizeof (fd_path), "/proc/self/fd/%d", core_fd);
-          SCM thunk = scm_load_thunk_from_file (scm_from_latin1_string (fd_path));
-          close (core_fd);
-          scm_call_0 (thunk);
+  const char *dev_mode = getenv ("GUIXMACS_DEV");
+  int skip_core_go = (dev_mode && dev_mode[0] != '\0' && strcmp (dev_mode, "0") != 0);
+  int loaded_boot = 0;
 
-          SCM mod = scm_c_resolve_module ("guixmacs boot");
-          SCM var = scm_module_variable (mod, scm_from_utf8_symbol ("guixmacs-main"));
-          if (scm_is_true (var) && scm_is_true (scm_variable_bound_p (var)))
+  if (!skip_core_go)
+    {
+      char core_path[PATH_MAX];
+      if (resolve_core_go (core_path, sizeof (core_path)))
+        {
+          int core_fd = open (core_path, O_RDONLY | O_CLOEXEC);
+          if (core_fd >= 0)
             {
-              SCM res = scm_call_1 (scm_variable_ref (var), scm_program_arguments ());
-              int status = scm_is_integer (res) ? scm_to_int (res) : 0;
-              exit (status);
+              char fd_path[64];
+              snprintf (fd_path, sizeof (fd_path), "/proc/self/fd/%d", core_fd);
+              SCM thunk = scm_load_thunk_from_file (scm_from_latin1_string (fd_path));
+              close (core_fd);
+              scm_call_0 (thunk);
+              loaded_boot = 1;
             }
+        }
+    }
+
+  if (loaded_boot || skip_core_go)
+    {
+      SCM mod = scm_c_resolve_module ("guixmacs boot");
+      SCM var = scm_module_variable (mod, scm_from_utf8_symbol ("guixmacs-main"));
+      if (scm_is_true (var) && scm_is_true (scm_variable_bound_p (var)))
+        {
+          SCM res = scm_call_1 (scm_variable_ref (var), scm_program_arguments ());
+          int status = scm_is_integer (res) ? scm_to_int (res) : 0;
+          exit (status);
         }
     }
 
@@ -153,8 +164,13 @@ is_batch_cli_mode (int argc, char **argv)
     return 0;
   return (strcmp (argv[1], "--run-script") == 0
           || strcmp (argv[1], "--eval") == 0
+          || strcmp (argv[1], "--repl") == 0
           || strcmp (argv[1], "--version") == 0
-          || strcmp (argv[1], "--boot-probe") == 0);
+          || strcmp (argv[1], "--info") == 0
+          || strcmp (argv[1], "--help") == 0
+          || strcmp (argv[1], "-h") == 0
+          || strcmp (argv[1], "--boot-probe") == 0
+          || strcmp (argv[1], "--boot-probe=verbose") == 0);
 }
 
 static void

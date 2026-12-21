@@ -4,7 +4,6 @@
 (define-module (guixmacs contracts)
   #:use-module ((srfi srfi-1) #:select (lset-difference))
   #:use-module (srfi srfi-9)
-  #:use-module (ice-9 exceptions)
   #:use-module (guixmacs result)
   #:export (<gm-contract>
             contract?
@@ -120,57 +119,57 @@
 
 (define (make-implementation name contract vtable)
   (unless (contract? contract)
-    (raise-exception
-     (make-exception-with-message
-      (format #f "make-implementation: expected contract, got ~s" contract))))
+    (raise-assertion-error
+     'make-implementation
+     (format #f "expected contract, got ~s" contract)))
   (let* ((specs (contract-specs contract))
          (dup (find-duplicate-symbols (map car vtable))))
     (when dup
-      (raise-exception
-       (make-exception-with-message
-        (format #f "implementation ~a: duplicate operation ~a" name dup))))
+      (raise-assertion-error
+       'make-implementation
+       (format #f "implementation ~a: duplicate operation ~a" name dup)))
     (let ((missing (contract-missing-ops contract vtable)))
       (unless (null? missing)
-        (raise-exception
-         (make-exception-with-message
-          (format #f "implementation ~a missing operations for ~a: ~s"
-                  name (contract-name contract) missing)))))
+        (raise-assertion-error
+         'make-implementation
+         (format #f "implementation ~a missing operations for ~a: ~s"
+                 name (contract-name contract) missing))))
     (for-each
      (lambda (entry)
        (let* ((op (car entry))
               (proc (cdr entry))
               (spec-entry (assq op specs)))
          (unless spec-entry
-           (raise-exception
-            (make-exception-with-message
-             (format #f "implementation ~a defines unknown operation ~a for contract ~a"
-                     name op (contract-name contract)))))
+           (raise-assertion-error
+            'make-implementation
+            (format #f "implementation ~a defines unknown operation ~a for contract ~a"
+                    name op (contract-name contract))))
          (unless (procedure? proc)
-           (raise-exception
-            (make-exception-with-message
-             (format #f "implementation ~a: operation ~a must be a procedure"
-                     name op))))
+           (raise-assertion-error
+            'make-implementation
+            (format #f "implementation ~a: operation ~a must be a procedure"
+                    name op)))
          (unless (proc-satisfies-arity? proc (cdr spec-entry))
-           (raise-exception
-            (make-exception-with-message
-             (format #f "implementation ~a: operation ~a arity does not match contract ~a (expected ~a)"
-                     name op (contract-name contract)
-                     (arity-spec->string (cdr spec-entry))))))))
+           (raise-assertion-error
+            'make-implementation
+            (format #f "implementation ~a: operation ~a arity does not match contract ~a (expected ~a)"
+                    name op (contract-name contract)
+                    (arity-spec->string (cdr spec-entry)))))))
      vtable)
     (%make-implementation name contract vtable)))
 
 (define (contract-ref impl op)
   (unless (implementation? impl)
-    (raise-exception
-     (make-exception-with-message
-      (format #f "contract-ref: expected implementation, got ~s" impl))))
+    (raise-assertion-error
+     'contract-ref
+     (format #f "expected implementation, got ~s" impl)))
   (let ((entry (assq op (implementation-vtable impl))))
     (if entry
         (cdr entry)
-        (raise-exception
-         (make-exception-with-message
-          (format #f "contract-ref: operation ~a not found in ~a"
-                  op (implementation-name impl)))))))
+        (raise-assertion-error
+         'contract-ref
+         (format #f "operation ~a not found in ~a"
+                 op (implementation-name impl))))))
 
 (define (contract-invoke impl op . args)
   (apply (contract-ref impl op) args))

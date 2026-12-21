@@ -83,7 +83,7 @@ GUILD_FLAGS := -O2 \
 
 # --- Primary Targets ---
 .PHONY: all check check-invariants check-unit check-treesitter check-stress \
-        bench-boot install clean print-config check-toolchain
+        bench-boot repl install clean print-config check-toolchain
 
 all: check-toolchain $(KERNEL_LIB) $(LAUNCHER_BIN) $(SCM_GOS) $(CORE_GO)
 
@@ -148,6 +148,16 @@ RUN_ENV = GUILE_AUTO_COMPILE=0 \
           GUIXMACS_CORE_GO="$(CURDIR)/$(CORE_GO)" \
           LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
           GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}"
+
+# Dev REPL environment (loads loose scm/ sources directly; omits build/ccache)
+DEV_ENV = GUILE_AUTO_COMPILE=0 \
+          GUIXMACS_DEV=1 \
+          GUILE_LOAD_PATH="$(CURDIR)/$(SCM_DIR)$${GUILE_LOAD_PATH:+:$$GUILE_LOAD_PATH}" \
+          LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
+          GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}"
+
+repl: check-toolchain $(LAUNCHER_BIN)
+	$(DEV_ENV) $(LAUNCHER_BIN) --repl
 
 check: check-invariants check-unit check-treesitter check-stress
 

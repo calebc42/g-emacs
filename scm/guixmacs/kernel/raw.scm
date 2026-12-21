@@ -76,6 +76,7 @@
             gm-pool-submit-fsync!
             gm-pool-submit-sleep-us!
             gm-pool-poll!
+            gm-pool-begin-shutdown!
             gm-pool-destroy!
             gm-pool-destroy-detach-fd!))
 

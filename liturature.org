@@ -2640,6 +2640,154 @@ Changes Made
       4. Unmasked signals on worker threads: gm_pool_create (c/kernel/pool.c:559-569) spawns pthreads without blocking all signals around pthread_create. If libguixmacs-kernel.so is used from standalone guile
       or --run-script, worker threads inherit unblocked signals and steal process-directed signals from signalfd.
 
+*****   1. Audit of Current State vs. Finding #7
+  Pass #6 already partially mitigated items (1) and (2) in scm/guixmacs/kernel/pool.scm, while items (3) and (4)—plus three subtle remaining concurrency edge cases—are still live in c/kernel/pool.c and
+  scm/guixmacs/kernel/pool.scm:
+  1. Caller vs. stop-io-pool! race (scm/guixmacs/kernel/pool.scm:195-214, scm/guixmacs/kernel/pool.scm:309-332):
+      • pool-request now uses choice-operation against stop-done-cond (so callers no longer hang permanently), but two subtler races remain:
+	  • pool-request waits on stop-done-cond rather than stop-req-cond, so during shutdown draining a racing caller can still win put-operation cmd-ch and submit a new job to C after stop-io-pool! has set
+	  closed-box.
+	  • Neither pool-request nor stop-io-pool! validates (current-scheduler) via raise-assertion-error (INV-E2).
+
+  2. Concurrent stop-io-pool! race (scm/guixmacs/kernel/pool.scm:260-285, c/kernel/pool.c:556-598):
+      • Pass #6 added atomic CAS on closed-box + destroyed-cond, but stop-io-pool! still runs gm-pool-destroy-detach-fd! (pthread_join) inside managed-fd-close!'s #:before-close callback while holding
+      managed-fd-lock on the Fibers scheduler thread—blocking the entire scheduler thread while workers finish queued work.
+  3. False ECANCELED on committed writes & dead queue-cancel code (STILL LIVE) (c/kernel/pool.c:462-511, c/kernel/pool.c:599-610, scm/guixmacs/kernel/pool.scm:179-201):
+      • pool_worker_main checks if (!pool->req_head && pool->shutdown), so workers keep executing every queued job (write-file, sleep-us, etc.) even after shutdown = 1—making shutdown_pool_noguile's req
+      cleanup loop dead code.
+      • Simultaneously, spawn-actor! immediately fires cancel-all-and-signal! with ECANCELED for every in-flight/completed waiter before gm-pool-destroy-detach-fd! runs. An io-write-file caller receives
+      ECANCELED even though its file was written and renamed on disk, and queued io-sleep-us jobs stall shutdown.
+      • pool->shutdown also conflates "stop accepting new submissions while draining completions" with "fully destroyed" (gm_pool_poll_x throws "pool has been destroyed" as soon as pool->shutdown is set).
+  4. Unmasked signals on worker threads (STILL LIVE) (c/kernel/pool.c:719-731):
+      • gm_pool_create calls pthread_create without masking signals (doesn't even include <signal.h>), so worker threads inherit unblocked signals and can steal process-directed signals from signalfd when
+      used from standalone guile, --run-script, --eval, or make repl.
+
+  ──────
+  2. Design Decisions (For Your Review)
+  Shutdown API & Truthfulness Contract:
+
+  • Extend stop-io-pool! backwards-compatibly to (stop-io-pool! pool #:key (drain? #f)):
+      • Default (#:drain? #f, fast truthful shutdown): Rejects new requests immediately; atomically removes unstarted queued jobs from req_head and completes them with truthful (err ECANCELED) (never touching
+      disk); wakes in-flight sleep-us immediately with (err ECANCELED); lets any already-executing OS I/O (such as an in-flight io-write-file) finish and deliver its true (ok ...) or (err errno) result
+      asynchronously through the actor Fiber before joining workers.
+      • Graceful drain (#:drain? #t): Rejects new requests immediately; lets all already-accepted queued and in-flight jobs finish and deliver their true results asynchronously through the actor Fiber before
+      joining workers.
+  • Invariant achieved: An io-write-file caller never receives ECANCELED if the write was started/committed; conversely, unstarted queued writes and sleeps never execute or stall default shutdown; and
+  pthread_join in stop-io-pool! runs only after all jobs have finished asynchronously on Fibers epoll (so it completes in microseconds without stalling the Fibers scheduler).
+  ──────
+  3. Proposed File-by-File Changes
+  A. C11 Worker Pool (c/kernel/pool.c) & Raw Bindings (scm/guixmacs/kernel/raw.scm)
+  1. Four-state pool lifecycle (GM_POOL_LIVE → GM_POOL_DRAINING → GM_POOL_STOPPING → GM_POOL_STOPPED):
+      • Replace single pool->shutdown flag with explicit draining, cancel_queued, destroying, and stopped fields under pool->lock.
+	• pool_enqueue_from_scm rejects when draining || destroying || stopped (and pool_assert_live requires state == GM_POOL_LIVE).
+	• gm_pool_poll_x rejects only when destroying || stopped—continuing to work during GM_POOL_DRAINING so the actor drains all remaining completions cleanly.
+	• shutdown_pool_noguile gates concurrent destroyers on pool->destroying (waiting on done_cond until pool->stopped), avoiding any deadlock when gm-pool-begin-shutdown! already set pool->draining = 1.
+  2. New non-blocking C leaf gm-pool-begin-shutdown! (exported in c/kernel/pool.c & scm/guixmacs/kernel/raw.scm):
+      • Signature: (gm-pool-begin-shutdown! pool [cancel-queued?]) (default #t).
+	• Under pool->lock: if destroying || stopped, returns #f. Otherwise sets draining = 1 (and cancel_queued = 1 if requested), transitions state GM_POOL_LIVE -> GM_POOL_DRAINING.
+	• When cancel_queued is true, atomically detaches all unstarted jobs from req_head, frees their input buffers, sets job->err = ECANCELED, appends them to done_head, and writes 1 to notify_fd (non-
+	blocking EFD_NONBLOCK write inside pool->lock, eliminating any notify_fd close-vs-write race).
+	• Broadcasts both pool->cond and pool->sleep_cond and returns #t.
+  3. Fix pool_worker_main exit condition & interruptible monotonic exec_sleep_us:
+      • Worker exit predicate becomes:
+      if (pool->destroying || (pool->draining && (pool->cancel_queued || !pool->req_head))) return NULL;
+      • Move pool_worker_main's non-blocking write(nfd, &one, 8) inside pool->lock (matching gm_pool_poll_x's read(nfd) under pool->lock), making notify_fd teardown 100% race-free even under concurrent raw
+      calls.
+      • Add pthread_cond_t sleep_cond initialized with CLOCK_MONOTONIC (pthread_condattr_setclock) and destroyed in pool_unref / error paths.
+	• Implement exec_sleep_us using pthread_cond_timedwait(&pool->sleep_cond, &pool->lock, &deadline) (with time_t overflow clamping) checking pool->cancel_queued: wakes immediately with job->err =
+	ECANCELED on fast shutdown/destroy, or sleeps cleanly to completion under #:drain? #t.
+  4. Mask all asynchronous signals on worker threads (spawn_workers_noguile):
+      • Include <signal.h>.
+	• Move the pthread_create loop in gm_pool_create into a spawn_workers_noguile helper invoked via scm_without_guile (so neither BDW-GC nor Whippet STW ever blocks on thread creation — INV-C2).
+	• Inside spawn_workers_noguile, construct worker_mask via sigfillset minus synchronous hardware fault signals (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGSYS), apply pthread_sigmask(SIG_SETMASK,
+	&worker_mask, &old_mask) around the pthread_create loop, and unconditionally restore old_mask before returning.
+
+
+  B. Scheme Pool Actor (scm/guixmacs/kernel/pool.scm)
+
+  1. Tighten pool-request & stop-io-pool! validation and racing:
+      • Validate (current-scheduler) via raise-assertion-error in both pool-request and stop-io-pool! (INV-E2).
+	• In pool-request, race (put-operation cmd-ch ...) against BOTH (wait-operation stop-req-cond) AND (wait-operation stop-done-cond) so new callers fail immediately with ECANCELED once shutdown begins
+	without ever reaching C.
+	• In stop-io-pool!, accept #:key (drain? #f) and CAS closed-box from #f to (if drain? 'drain 'cancel). Losing concurrent stop-io-pool! callers block on destroyed-cond so no caller returns until all
+      worker threads have joined and notify_fd is closed.
+  2. Two-phase truthful actor (spawn-actor!):
+      • Normal loop: Before submitting any cmd message, re-check (atomic-box-ref closed-box); if already set, reply immediately with (err ECANCELED) without calling (submit-thunk) and transition to the drain
+      loop.
+      • Drain loop (drain-loop! mode):
+          • Calls (gm-pool-begin-shutdown! raw (not (eq? mode 'drain))). If #f, falls back to cancel-all-and-signal!.
+          • Loops while (> (hash-count (const #t) waiters) 0) performing ONLY poll-op (suspending cleanly on Fibers epoll — zero scheduler-thread blocking) and delivering every waiter's exact truthful result
+	  (ok, real OS err, or truthful ECANCELED for unstarted/canceled jobs, preserving the job's real op symbol).
+		  • Signals stop-done-cond once waiters is empty; stop-io-pool! then joins the already-exiting workers via managed-fd-close! + gm-pool-destroy-detach-fd! and signals destroyed-cond.
+
+
+
+  C. Spec Update (SPEC.md)
+
+  • Tighten INV-C4 to record that pure-C11 worker threads inherit all asynchronous signals blocked (created inside scm_without_guile), and mark Finding #7 resolved in §7.
+  ──────
+  4. Verification Plan (Both Cell 1 Guile 3.0.11 & Cell 2 Guile 4.0 Whippet)
+
+  All tests will run in a scratch verification script on both guix shell -L guix -D guixmacs (Cell 1) and guix shell -L guix -D guixmacs-whippet (Cell 2):
+
+  1. Clean Dual-Matrix Build & Static Boundary Gate: make clean all CC=gcc (0 C/Guile warnings) + nm -u build/libguixmacs-kernel.so (INV-C1: 0 forbidden upcalls).
+  2. T1 — Caller vs. stop-io-pool! Race Storm (#:parallelism 4): Across 50 rounds, 20 concurrent fibers hammer io-stat / io-sleep-us while another fiber calls stop-io-pool!. Assert 0 hangs and every caller
+  receives either (ok ...) or (err ECANCELED).
+  3. T2 — Concurrent stop-io-pool! Storm: 8 concurrent fibers call stop-io-pool! simultaneously against an active pool. Assert all 8 return (ok #t) and none returns before worker teardown completes.
+  4. T3 — Truthful ECANCELED & Non-Stalling Shutdown:
+      • Queued writes & sleeps (#:threads 1, default #:drain? #f): Queue 100 ms sleep-us + 5 io-write-file to unique paths + 5 × 5s sleep-us, then call stop-io-pool!. Assert total shutdown elapsed time < 250
+  	ms	(proving neither the active sleep-us nor the 25s queued sleeps stalled shutdown), all 5 queued writes returned (err ECANCELED), and 0 of the 5 files exist on disk.
+      • In-flight write truthfulness: Across 50 randomized race rounds of io-write-file (#:atomic? #t and #f) vs. stop-io-pool!, assert strict equivalence: (file-exists? path) iff caller received (ok nbytes),
+  	and (err ECANCELED) iff file does NOT exist on disk (0 false ECANCELED).
+  	• Graceful drain (#:drain? #t): Queue 2 short sleep-us + 2 io-write-file on a 1-thread pool, call (stop-io-pool! pool #:drain? #t). Assert all 4 return (ok ...) and both files exist with exact expected
+      contents.
+  5. T4 — Worker Thread Signal Masking (Standalone guile + build/guixmacs):
+      • Spawn an 8-thread pool and read /proc/self/task/*/status for all non-main worker TIDs created by gm-pool-create: assert SigBlk blocks SIGHUP, SIGINT, SIGTERM, SIGUSR1, SIGUSR2, SIGCHLD, SIGWINCH,
+      SIGPWR, and SIGXCPU, while the calling Guile thread's SigBlk is unchanged.
+      • In standalone guile (without c/launcher/main.c), block SIGUSR1 on the main thread via make-signal-watcher, spawn an 8-thread pool, send 20 SIGUSR1 signals to (getpid), and assert all 20 arrive via
+      await-signal (0 stolen by worker threads).
+  6. T5 — Error Taxonomy & Regression: Verify calling io-stat / stop-io-pool! outside a Fibers scheduler raises &assertion (INV-E2), and re-run verify_quick3.scm on both cells.
+
+  Does this design (including default #:drain? #f fast truthful shutdown + optional #:drain? #t graceful drain) look good to proceed?
+***** Changes Made
+
+  1. C11 Worker Pool Lifecycle, Truthful Cancellation, & Signal Masking — c/kernel/pool.c, scm/guixmacs/kernel/raw.scm
+      • Split pool lifecycle cleanly into 4 states (GM_POOL_LIVE → GM_POOL_DRAINING → GM_POOL_STOPPING → GM_POOL_STOPPED) with separate draining, cancel_queued, destroying, and stopped flags so gm-pool-poll!
+      continues draining completions during GM_POOL_DRAINING while shutdown_pool_noguile serializes concurrent destroyers on destroying/done_cond.
+      • Added non-blocking gm-pool-begin-shutdown! (exported from scm/guixmacs/kernel/raw.scm): transitions to GM_POOL_DRAINING, atomically detaches unstarted req_head jobs to done_head with truthful
+      ECANCELED when cancel-queued? is #t, notifies notify_fd inside pool->lock, and broadcasts both cond and sleep_cond.
+      • Fixed pool_worker_main exit condition (destroying || (draining && (cancel_queued || !req_head))), moved its non-blocking notify_fd write inside pool->lock (eliminating close-vs-write races), and
+      switched exec_sleep_us to a CLOCK_MONOTONIC sleep_cond (pthread_cond_timedwait with time_t overflow clamping) so fast shutdown interrupts active sleeps with ECANCELED immediately while graceful drain
+      lets them finish.
+      • Moved worker pthread_create into spawn_workers_noguile inside scm_without_guile, blocking all asynchronous signals via pthread_sigmask (leaving synchronous fault signals
+      SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT/SIGSYS deliverable) and restoring the caller's original mask unconditionally.
+  2. Two-Phase Truthful Scheme Pool Actor — scm/guixmacs/kernel/pool.scm
+      • Extended stop-io-pool! to (stop-io-pool! pool #:key (drain? #f)) with atomic CAS (#f → 'cancel / 'drain) and destroyed-cond barrier serialization across concurrent stoppers.
+	• Hardened pool-request with a 3-way choice-operation (put-operation cmd-ch vs. stop-req-cond vs. stop-done-cond), added INV-E2 &assertion checks for (current-scheduler) in pool-request and stop-io-
+      pool!, and re-checked closed-box inside the actor's (cmd) branch before calling (submit-thunk).
+      • Added drain-loop! in spawn-actor!: calls gm-pool-begin-shutdown! and drains all remaining waiters asynchronously over Fibers epoll until every accepted job delivers its truthful result (ok, real OS
+      err, or truthful ECANCELED for unstarted/canceled jobs) before signaling stop-done-cond and joining workers.
+  3. Normative Spec Update — SPEC.md
+      • Tightened INV-C4 to require scm_without_guile + pthread_sigmask async-signal masking on pure-C11 worker threads and marked Finding #7 resolved in §7.
+
+  ──────
+  Verification Results
+
+   Check                                                                                                     │ Cell 1: Guile 3.0.11 (BDW-GC)                  │ Cell 2: Guile 4.0 (Whippet)
+  ───────────────────────────────────────────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────┼─────────────────────────────────────────────────
+   make clean all CC=gcc + nm -u (INV-C1 zero upcalls)                                                       │ PASS (0 warnings, NM_STATIC_INVARIANT_OK)      │ PASS (0 warnings, NM_STATIC_INVARIANT_OK)
+   T1 Caller vs stop-io-pool! race storm (50 rounds × 20 fibers, #:parallelism 4)                            │ T1_CALLER_STOP_RACE_OK                         │ T1_CALLER_STOP_RACE_OK
+   T2 Concurrent stop-io-pool! storm (25 rounds × 8 stoppers, #:parallelism 4)                               │ T2_CONCURRENT_STOP_OK                          │ T2_CONCURRENT_STOP_OK
+   T3a Fast shutdown on 100ms active + 5×5s queued sleeps + 5 queued atomic writes (<250ms, 0 files written) │ T3A_QUEUED_CANCEL_FAST_OK                      │ T3A_QUEUED_CANCEL_FAST_OK
+   T3b 50-round in-flight io-write-file vs stop-io-pool! truthfulness (0 false ECANCELED)                    │ T3B_TRUTHFUL_WRITE_RACE_OK ok=37 canceled=13   │ T3B_TRUTHFUL_WRITE_RACE_OK ok=37 canceled=13
+   T3c Graceful drain (#:drain? #t: all queued sleeps & writes complete ok)                                  │ T3C_GRACEFUL_DRAIN_OK                          │ T3C_GRACEFUL_DRAIN_OK
+   T4 Worker SigBlk masking (guixmacs + standalone guile self-mask=0) + 20/20 live SIGUSR1 delivery          │ T4_WORKER_SIGMASK_OK, STANDALONE_SIGMASK_PASS, │ T4_WORKER_SIGMASK_OK, STANDALONE_SIGMASK_PASS,
+                                                                                                             │ LIVE_SIGNAL_DELIVERY_PASS                      │ LIVE_SIGNAL_DELIVERY_PASS
+   T5 Outside-scheduler &assertion + verify_quick3.scm regression                                            │ T5_ASSERTION_OK, VERIFY_QUICK3_PASS            │ T5_ASSERTION_OK, VERIFY_QUICK3_PASS
+
+  │ Runtime Note Discovered During Verification: Both Guile 3.0.11 and Guile 4.0 Whippet have an upstream logtest bug on 64-bit bignums: (logtest #xfffffffe3ffbfa17 1) returns #f, whereas (logbit? 0
+  │ #xfffffffe3ffbfa17) returns #t and (logand #xfffffffe3ffbfa17 1) returns 1. Worth keeping in mind for M1/M2 bitmasks (always prefer logbit? or (not (zero? (logand ...))) over logtest on >61-bit integers).
+
 **** 8. gm-pty-spawn Child FD Clobbering, FD Leaks, #:cwd Relative Path Bug, Zombie Leak & PID Reuse (Reproduced Live)
 
   • Where: c/kernel/pty.c:50-125, c/kernel/pty.c:222-361, c/kernel/pty.c:459-491, scm/guixmacs/kernel/pty.scm:62-65, scm/guixmacs/kernel/pty.scm:175-191

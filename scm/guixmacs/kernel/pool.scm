@@ -188,47 +188,76 @@
                 waiters)
                (hash-clear! waiters)
                (signal-condition! stop-done-cond)))
+           (define (deliver-poll-result! poll-res)
+             (let* ((item (ok-value poll-res))
+                    (jid (car item))
+                    (op (cadr item))
+                    (err-code (caddr item))
+                    (payload (cadddr item))
+                    (reply (hashv-ref waiters jid)))
+               (when reply
+                 (hashv-remove! waiters jid)
+                 (complete-reply!
+                  reply
+                  (cons 'result
+                        (safe-poll-result->result op err-code payload))))))
+           (define (drain-loop! mode)
+             (let ((cancel-queued? (not (eq? mode 'drain))))
+               (if (not (gm-pool-begin-shutdown! raw cancel-queued?))
+                   (cancel-all-and-signal!)
+                   (let dloop ()
+                     (if (= (hash-count (const #t) waiters) 0)
+                         (signal-condition! stop-done-cond)
+                         (let* ((ev (perform-operation poll-op))
+                                (poll-res (cdr ev)))
+                           (if (err? poll-res)
+                               (cancel-all-and-signal!)
+                               (begin
+                                 (deliver-poll-result! poll-res)
+                                 (dloop)))))))))
            (with-exception-handler
              (lambda (_ex)
                (cancel-all-and-signal!))
              (lambda ()
                (let loop ()
-                 (if (atomic-box-ref closed-box)
-                     (cancel-all-and-signal!)
-                     (let ((ev (perform-operation choice-op)))
-                       (case (car ev)
-                         ((stop)
-                          (cancel-all-and-signal!))
-                         ((cmd)
-                          (let* ((msg (cdr ev))
-                                 (submit-thunk (caddr msg))
-                                 (reply (cadddr msg))
-                                 (sub-res
-                                  (with-exception-handler
-                                    (lambda (ex) (cons 'raise ex))
-                                    (lambda () (cons 'ok (submit-thunk)))
-                                    #:unwind? #t)))
-                            (if (eq? (car sub-res) 'raise)
-                                (complete-reply! reply sub-res)
-                                (hashv-set! waiters (cdr sub-res) reply)))
-                          (loop))
-                         ((poll)
-                          (let ((poll-res (cdr ev)))
-                            (if (err? poll-res)
-                                (cancel-all-and-signal!)
-                                (let* ((item (ok-value poll-res))
-                                       (jid (car item))
-                                       (op (cadr item))
-                                       (err-code (caddr item))
-                                       (payload (cadddr item))
-                                       (reply (hashv-ref waiters jid)))
-                                  (when reply
-                                    (hashv-remove! waiters jid)
+                 (let ((mode (atomic-box-ref closed-box)))
+                   (if mode
+                       (drain-loop! mode)
+                       (let ((ev (perform-operation choice-op)))
+                         (case (car ev)
+                           ((stop)
+                            (drain-loop! (or (atomic-box-ref closed-box) 'cancel)))
+                           ((cmd)
+                            (let* ((msg (cdr ev))
+                                   (op (cadr msg))
+                                   (submit-thunk (caddr msg))
+                                   (reply (cadddr msg))
+                                   (cur-mode (atomic-box-ref closed-box)))
+                              (if cur-mode
+                                  (begin
                                     (complete-reply!
                                      reply
                                      (cons 'result
-                                           (safe-poll-result->result op err-code payload))))
-                                  (loop))))))))))
+                                           (err (make-kernel-error op
+                                                                   %ecanceled
+                                                                   "io pool stopped"))))
+                                    (drain-loop! cur-mode))
+                                  (let ((sub-res
+                                         (with-exception-handler
+                                           (lambda (ex) (cons 'raise ex))
+                                           (lambda () (cons 'ok (submit-thunk)))
+                                           #:unwind? #t)))
+                                    (if (eq? (car sub-res) 'raise)
+                                        (complete-reply! reply sub-res)
+                                        (hashv-set! waiters (cdr sub-res) reply))
+                                    (loop)))))
+                           ((poll)
+                            (let ((poll-res (cdr ev)))
+                              (if (err? poll-res)
+                                  (cancel-all-and-signal!)
+                                  (begin
+                                    (deliver-poll-result! poll-res)
+                                    (loop)))))))))))
              #:unwind? #t)))))))
 
 ;;; --- Pool lifecycle ---
@@ -257,13 +286,18 @@
           (spawn-actor! pool)
           (ok pool)))))
 
-(define (stop-io-pool! pool)
+(define* (stop-io-pool! pool #:key (drain? #f))
   (unless (io-pool? pool)
     (raise-assertion-error
      'stop-io-pool!
      (format #f "expected io-pool, got ~s" pool)))
-  (let ((destroyed-cond (io-pool-destroyed-cond pool)))
-    (if (atomic-box-compare-and-swap! (io-pool-closed-box pool) #f #t)
+  (unless (current-scheduler)
+    (raise-assertion-error
+     'stop-io-pool!
+     "must be called inside a Fibers scheduler"))
+  (let ((destroyed-cond (io-pool-destroyed-cond pool))
+        (mode (if drain? 'drain 'cancel)))
+    (if (atomic-box-compare-and-swap! (io-pool-closed-box pool) #f mode)
         (begin
           (perform-operation (wait-operation destroyed-cond))
           (ok #t))
@@ -311,6 +345,10 @@
     (raise-assertion-error
      op
      (format #f "expected io-pool, got ~s" pool)))
+  (unless (current-scheduler)
+    (raise-assertion-error
+     op
+     "must be called inside a Fibers scheduler"))
   (if (atomic-box-ref (io-pool-closed-box pool))
       (err (make-kernel-error op %ecanceled "io pool stopped"))
       (let* ((reply (make-pool-reply))
@@ -321,6 +359,9 @@
                  (put-operation (io-pool-cmd-ch pool)
                                 (list 'submit op submit-thunk reply))
                  (lambda () #t))
+                (wrap-operation
+                 (wait-operation (io-pool-stop-req-cond pool))
+                 (lambda () #f))
                 (wrap-operation
                  (wait-operation (io-pool-stop-done-cond pool))
                  (lambda () #f))))))

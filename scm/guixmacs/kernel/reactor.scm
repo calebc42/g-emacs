@@ -96,9 +96,7 @@
 (define (require-scheduler who)
   (let ((sched (current-scheduler)))
     (unless sched
-      (raise-exception
-       (make-exception-with-message
-        (format #f "~a: must be called inside a Fibers scheduler" who))))
+      (raise-assertion-error who "must be called inside a Fibers scheduler"))
     sched))
 
 (define (await-fd-readable fd)
@@ -596,10 +594,9 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
 
 (define* (make-fd-multiplexer #:optional (capacity 64))
   (unless (and (integer? capacity) (exact? capacity) (> capacity 0))
-    (raise-exception
-     (make-exception-with-message
-      (format #f "make-fd-multiplexer: capacity must be a positive integer, got ~s"
-              capacity))))
+    (raise-assertion-error
+     'make-fd-multiplexer
+     (format #f "capacity must be a positive integer, got ~s" capacity)))
   (let ((epfd (gm-epoll-create)))
     (if (< epfd 0)
         (err (errno->kernel-error 'epoll-create epfd))

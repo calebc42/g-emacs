@@ -4,11 +4,10 @@
 (define-module (guixmacs utf8)
   #:use-module (srfi srfi-9)
   #:use-module (rnrs bytevectors)
-  #:use-module (ice-9 exceptions)
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs result)
-  #:export (raise-assertion-error
-            ;; Structured UTF-8 error
+  #:re-export (raise-assertion-error)
+  #:export (;; Structured UTF-8 error
             <utf8-error>
             make-utf8-error
             utf8-error?
@@ -49,15 +48,6 @@
             ;; Raw process argv & environment bytes
             raw-command-line-paths
             getenv-os-path))
-
-;;; --- Standardized caller-side assertion failure ---
-
-(define (raise-assertion-error who msg)
-  (raise-exception
-   (make-exception
-    (make-assertion-failure)
-    (make-exception-with-message
-     (format #f "~a: ~a" who msg)))))
 
 ;;; --- Slice validation helpers ---
 

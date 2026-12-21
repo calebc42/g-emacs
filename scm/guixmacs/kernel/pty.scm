@@ -331,9 +331,9 @@ sleep-polling)."
        (lambda ()
          (let ((res (try-waitpid raw 'pty-wait)))
            (if (eq? res 'would-block)
-               (raise-exception
-                (make-exception-with-message
-                 "pty-wait-operation: pidfd unavailable for running child"))
+               (raise-assertion-error
+                'pty-wait-operation
+                "pidfd unavailable for running child")
                (lambda () res))))
        (lambda (_flag _sched _resume) #f)
        #f)))))

@@ -4,6 +4,7 @@
 (define-module (guixmacs boot)
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs env)
+  #:autoload (system repl repl) (start-repl)
   #:export (%expected-kernel-abi
             guixmacs-main))
 
@@ -28,6 +29,7 @@
     "  --info                  Print full runtime & platform capability summary\n"
     "  --eval EXPR             Evaluate Scheme expression(s) in (guile-user)\n"
     "  --run-script FILE ...   Execute Scheme script in (guile-user)\n"
+    "  --repl                  Start interactive Guile REPL in (guile-user)\n"
     "  -h, --help              Display this help message\n")))
 
 (define (eval-all-in-user-module expr-str)
@@ -48,6 +50,12 @@
      (set-current-module (resolve-module '(guile-user)))
      (set-program-arguments (cons file rest-args))
      (primitive-load file))))
+
+(define (run-repl-in-user-module)
+  (save-module-excursion
+   (lambda ()
+     (set-current-module (resolve-module '(guile-user)))
+     (start-repl))))
 
 (define (guixmacs-main args)
   (let ((abi (gm-kernel-abi-version)))
@@ -91,6 +99,9 @@
      ((and (string=? (car rest) "--run-script")
            (pair? (cdr rest)))
       (run-script-in-user-module (cadr rest) (cddr rest))
+      0)
+     ((and (null? (cdr rest)) (string=? (car rest) "--repl"))
+      (run-repl-in-user-module)
       0)
      (else
       (format (current-error-port)

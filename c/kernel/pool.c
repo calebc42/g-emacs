@@ -8,8 +8,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,8 +57,9 @@ typedef struct gm_job
 enum
 {
   GM_POOL_LIVE = 0,
-  GM_POOL_STOPPING = 1,
-  GM_POOL_STOPPED = 2
+  GM_POOL_DRAINING = 1,
+  GM_POOL_STOPPING = 2,
+  GM_POOL_STOPPED = 3
 };
 
 typedef struct
@@ -66,13 +69,16 @@ typedef struct
   _Atomic int notify_fd;
   pthread_mutex_t lock;
   pthread_cond_t cond;
+  pthread_cond_t sleep_cond;
   pthread_cond_t done_cond;
   gm_job_t *req_head;
   gm_job_t *req_tail;
   gm_job_t *done_head;
   gm_job_t *done_tail;
   uint64_t next_id;
-  int shutdown;
+  int draining;
+  int cancel_queued;
+  int destroying;
   int stopped;
   size_t nthreads;
   pthread_t *threads;
@@ -450,13 +456,48 @@ exec_fsync (gm_job_t *job)
 }
 
 static void
-exec_sleep_us (gm_job_t *job)
+exec_sleep_us (gm_pool_t *pool, gm_job_t *job)
 {
-  struct timespec req, rem;
-  req.tv_sec = (time_t) (job->limit / 1000000ULL);
-  req.tv_nsec = (long) ((job->limit % 1000000ULL) * 1000ULL);
-  while (nanosleep (&req, &rem) < 0 && errno == EINTR)
-    req = rem;
+  if (job->limit == 0)
+    return;
+
+  struct timespec ts;
+  if (clock_gettime (CLOCK_MONOTONIC, &ts) != 0)
+    {
+      job->err = errno;
+      return;
+    }
+
+  uint64_t add_sec = job->limit / 1000000ULL;
+  uint64_t add_ns = (job->limit % 1000000ULL) * 1000ULL;
+  uint64_t max_sec = (sizeof (time_t) >= 8) ? (uint64_t) (INT64_MAX / 2)
+                                            : (uint64_t) (INT32_MAX - 2);
+  uint64_t cur_sec = (ts.tv_sec > 0) ? (uint64_t) ts.tv_sec : 0ULL;
+  if (cur_sec >= max_sec || add_sec > max_sec - cur_sec)
+    {
+      ts.tv_sec = (time_t) max_sec;
+      ts.tv_nsec = 0;
+    }
+  else
+    {
+      uint64_t total_ns = (uint64_t) ts.tv_nsec + add_ns;
+      uint64_t carry = total_ns / 1000000000ULL;
+      ts.tv_sec = (time_t) (cur_sec + add_sec + carry);
+      ts.tv_nsec = (long) (total_ns % 1000000000ULL);
+    }
+
+  pthread_mutex_lock (&pool->lock);
+  while (!pool->cancel_queued && !pool->destroying)
+    {
+      int rc = pthread_cond_timedwait (&pool->sleep_cond, &pool->lock, &ts);
+      if (rc == ETIMEDOUT || rc == EINVAL)
+        break;
+    }
+  int canceled = (pool->cancel_queued || pool->destroying);
+  pthread_mutex_unlock (&pool->lock);
+
+  if (canceled)
+    job->err = ECANCELED;
 }
 
 static void *
@@ -466,9 +507,10 @@ pool_worker_main (void *arg)
   for (;;)
     {
       pthread_mutex_lock (&pool->lock);
-      while (!pool->req_head && !pool->shutdown)
+      while (!pool->req_head && !pool->draining && !pool->destroying)
         pthread_cond_wait (&pool->cond, &pool->lock);
-      if (!pool->req_head && pool->shutdown)
+      if (pool->destroying
+          || (pool->draining && (pool->cancel_queued || !pool->req_head)))
         {
           pthread_mutex_unlock (&pool->lock);
           return NULL;
@@ -488,7 +530,7 @@ pool_worker_main (void *arg)
         case GM_OP_READDIR:     exec_readdir (job); break;
         case GM_OP_GETADDRINFO: exec_getaddrinfo (job); break;
         case GM_OP_FSYNC:       exec_fsync (job); break;
-        case GM_OP_SLEEP_US:    exec_sleep_us (job); break;
+        case GM_OP_SLEEP_US:    exec_sleep_us (pool, job); break;
         }
 
       pthread_mutex_lock (&pool->lock);
@@ -498,8 +540,6 @@ pool_worker_main (void *arg)
         pool->done_head = job;
       pool->done_tail = job;
       int nfd = atomic_load_explicit (&pool->notify_fd, memory_order_relaxed);
-      pthread_mutex_unlock (&pool->lock);
-
       if (nfd >= 0)
         {
           uint64_t one = 1;
@@ -507,6 +547,7 @@ pool_worker_main (void *arg)
           GM_RETRY_EINTR (ignored, write (nfd, &one, sizeof (one)));
           (void) ignored;
         }
+      pthread_mutex_unlock (&pool->lock);
     }
 }
 
@@ -535,6 +576,7 @@ pool_unref (gm_pool_t *pool)
   if (atomic_fetch_sub_explicit (&pool->refcount, 1, memory_order_acq_rel) == 1)
     {
       pthread_cond_destroy (&pool->done_cond);
+      pthread_cond_destroy (&pool->sleep_cond);
       pthread_cond_destroy (&pool->cond);
       pthread_mutex_destroy (&pool->lock);
       free (pool);
@@ -546,8 +588,8 @@ pool_assert_live (SCM s_pool, const char *func_name)
 {
   scm_assert_foreign_object_type (pool_type, s_pool);
   gm_pool_t *pool = (gm_pool_t *) scm_foreign_object_ref (s_pool, 0);
-  int live = (pool != NULL
-              && atomic_load_explicit (&pool->state, memory_order_acquire) == GM_POOL_LIVE);
+  int st = pool ? atomic_load_explicit (&pool->state, memory_order_acquire) : GM_POOL_STOPPED;
+  int live = (st == GM_POOL_LIVE || st == GM_POOL_DRAINING);
   scm_remember_upto_here_1 (s_pool);
   if (!live)
     scm_misc_error (func_name, "pool has been destroyed", SCM_EOL);
@@ -561,7 +603,7 @@ shutdown_pool_noguile (void *arg)
   ctx->detached_fd = -1;
 
   pthread_mutex_lock (&pool->lock);
-  if (pool->shutdown)
+  if (pool->destroying)
     {
       while (!pool->stopped)
         pthread_cond_wait (&pool->done_cond, &pool->lock);
@@ -569,9 +611,12 @@ shutdown_pool_noguile (void *arg)
       return NULL;
     }
 
-  pool->shutdown = 1;
+  pool->draining = 1;
+  pool->cancel_queued = 1;
+  pool->destroying = 1;
   atomic_store_explicit (&pool->state, GM_POOL_STOPPING, memory_order_release);
   pthread_cond_broadcast (&pool->cond);
+  pthread_cond_broadcast (&pool->sleep_cond);
 
   pthread_t *threads = pool->threads;
   size_t nthreads = pool->nthreads;
@@ -657,7 +702,7 @@ pool_enqueue_from_scm (SCM s_pool, gm_job_t *job, const char *func_name)
     }
 
   pthread_mutex_lock (&pool->lock);
-  if (pool->shutdown)
+  if (pool->draining || pool->destroying || pool->stopped)
     {
       pthread_mutex_unlock (&pool->lock);
       pool_unref (pool);
@@ -675,6 +720,47 @@ pool_enqueue_from_scm (SCM s_pool, gm_job_t *job, const char *func_name)
   pthread_mutex_unlock (&pool->lock);
   pool_unref (pool);
   return jid;
+}
+
+struct pool_spawn_ctx
+{
+  gm_pool_t *pool;
+  int nthreads;
+  int err;
+};
+
+static void *
+spawn_workers_noguile (void *arg)
+{
+  struct pool_spawn_ctx *ctx = (struct pool_spawn_ctx *) arg;
+  gm_pool_t *pool = ctx->pool;
+  ctx->err = 0;
+
+  sigset_t worker_mask, old_mask;
+  sigfillset (&worker_mask);
+  /* Keep synchronous hardware/fatal fault signals deliverable for diagnostics;
+   * block all asynchronous / signalfd / GC / timer signals on pure-C workers. */
+  sigdelset (&worker_mask, SIGSEGV);
+  sigdelset (&worker_mask, SIGBUS);
+  sigdelset (&worker_mask, SIGFPE);
+  sigdelset (&worker_mask, SIGILL);
+  sigdelset (&worker_mask, SIGABRT);
+  sigdelset (&worker_mask, SIGSYS);
+
+  int masked = (pthread_sigmask (SIG_SETMASK, &worker_mask, &old_mask) == 0);
+  for (int i = 0; i < ctx->nthreads; i++)
+    {
+      int rc = pthread_create (&pool->threads[i], NULL, pool_worker_main, pool);
+      if (rc != 0)
+        {
+          ctx->err = rc;
+          break;
+        }
+      pool->nthreads = (size_t) (i + 1);
+    }
+  if (masked)
+    (void) pthread_sigmask (SIG_SETMASK, &old_mask, NULL);
+  return NULL;
 }
 
 static SCM
@@ -705,29 +791,42 @@ gm_pool_create (SCM s_nthreads)
   pthread_mutex_init (&pool->lock, NULL);
   pthread_cond_init (&pool->cond, NULL);
   pthread_cond_init (&pool->done_cond, NULL);
-  pool->threads = (pthread_t *) calloc ((size_t) nthreads, sizeof (pthread_t));
-  if (!pool->threads)
+
+  pthread_condattr_t sleep_attr;
+  pthread_condattr_init (&sleep_attr);
+  int clk_rc = pthread_condattr_setclock (&sleep_attr, CLOCK_MONOTONIC);
+  int cond_rc = (clk_rc == 0) ? pthread_cond_init (&pool->sleep_cond, &sleep_attr) : clk_rc;
+  pthread_condattr_destroy (&sleep_attr);
+  if (cond_rc != 0)
     {
       close (evfd);
       pthread_cond_destroy (&pool->done_cond);
       pthread_cond_destroy (&pool->cond);
       pthread_mutex_destroy (&pool->lock);
       free (pool);
+      return scm_from_int (-cond_rc);
+    }
+
+  pool->threads = (pthread_t *) calloc ((size_t) nthreads, sizeof (pthread_t));
+  if (!pool->threads)
+    {
+      close (evfd);
+      pthread_cond_destroy (&pool->done_cond);
+      pthread_cond_destroy (&pool->sleep_cond);
+      pthread_cond_destroy (&pool->cond);
+      pthread_mutex_destroy (&pool->lock);
+      free (pool);
       scm_misc_error (fn, "out of memory", SCM_EOL);
     }
 
-  for (int i = 0; i < nthreads; i++)
+  struct pool_spawn_ctx sctx = { pool, nthreads, 0 };
+  scm_without_guile (spawn_workers_noguile, &sctx);
+  if (sctx.err != 0)
     {
-      int rc = pthread_create (&pool->threads[i], NULL, pool_worker_main, pool);
-      if (rc != 0)
-        {
-          pool->nthreads = (size_t) i;
-          struct pool_destroy_ctx ctx = { pool, 1, -1 };
-          scm_without_guile (shutdown_pool_noguile, &ctx);
-          pool_unref (pool);
-          return scm_from_int (-rc);
-        }
-      pool->nthreads = (size_t) (i + 1);
+      struct pool_destroy_ctx dctx = { pool, 1, -1 };
+      scm_without_guile (shutdown_pool_noguile, &dctx);
+      pool_unref (pool);
+      return scm_from_int (-sctx.err);
     }
 
   gm_pool_t *owned_pool = pool;
@@ -751,8 +850,8 @@ gm_pool_notify_fd (SCM s_pool)
   static const char fn[] = "gm-pool-notify-fd";
   scm_assert_foreign_object_type (pool_type, s_pool);
   gm_pool_t *pool = pool_acquire (s_pool);
-  int live = (pool != NULL
-              && atomic_load_explicit (&pool->state, memory_order_acquire) == GM_POOL_LIVE);
+  int st = pool ? atomic_load_explicit (&pool->state, memory_order_acquire) : GM_POOL_STOPPED;
+  int live = (st == GM_POOL_LIVE || st == GM_POOL_DRAINING);
   int fd = pool ? atomic_load_explicit (&pool->notify_fd, memory_order_acquire) : -1;
   if (pool)
     pool_unref (pool);
@@ -1002,7 +1101,7 @@ gm_pool_poll_x (SCM s_pool)
     scm_misc_error (fn, "pool has been destroyed", SCM_EOL);
 
   pthread_mutex_lock (&pool->lock);
-  if (pool->shutdown)
+  if (pool->destroying || pool->stopped)
     {
       pthread_mutex_unlock (&pool->lock);
       pool_unref (pool);
@@ -1096,6 +1195,72 @@ gm_pool_poll_x (SCM s_pool)
 }
 
 static SCM
+gm_pool_begin_shutdown_x (SCM s_pool, SCM s_cancel_queued)
+{
+  scm_assert_foreign_object_type (pool_type, s_pool);
+  int cancel_queued = SCM_UNBNDP (s_cancel_queued) ? 1 : scm_is_true (s_cancel_queued);
+  gm_pool_t *pool = pool_acquire (s_pool);
+  if (!pool)
+    return SCM_BOOL_F;
+
+  int ok = 0;
+  pthread_mutex_lock (&pool->lock);
+  if (!pool->destroying && !pool->stopped)
+    {
+      ok = 1;
+      pool->draining = 1;
+      if (cancel_queued)
+        pool->cancel_queued = 1;
+      if (atomic_load_explicit (&pool->state, memory_order_relaxed) == GM_POOL_LIVE)
+        atomic_store_explicit (&pool->state, GM_POOL_DRAINING, memory_order_release);
+
+      if (pool->cancel_queued && pool->req_head)
+        {
+          gm_job_t *q = pool->req_head;
+          pool->req_head = NULL;
+          pool->req_tail = NULL;
+          int moved = 0;
+          while (q)
+            {
+              gm_job_t *nxt = q->next;
+              q->next = NULL;
+              free (q->path);
+              q->path = NULL;
+              free (q->arg2);
+              q->arg2 = NULL;
+              free (q->in_buf);
+              q->in_buf = NULL;
+              q->in_len = 0;
+              q->err = ECANCELED;
+              if (pool->done_tail)
+                pool->done_tail->next = q;
+              else
+                pool->done_head = q;
+              pool->done_tail = q;
+              moved = 1;
+              q = nxt;
+            }
+          if (moved)
+            {
+              int nfd = atomic_load_explicit (&pool->notify_fd, memory_order_relaxed);
+              if (nfd >= 0)
+                {
+                  uint64_t one = 1;
+                  ssize_t ignored;
+                  GM_RETRY_EINTR (ignored, write (nfd, &one, sizeof (one)));
+                  (void) ignored;
+                }
+            }
+        }
+      pthread_cond_broadcast (&pool->cond);
+      pthread_cond_broadcast (&pool->sleep_cond);
+    }
+  pthread_mutex_unlock (&pool->lock);
+  pool_unref (pool);
+  return scm_from_bool (ok);
+}
+
+static SCM
 gm_pool_destroy_impl (SCM s_pool, int close_notify_fd)
 {
   scm_assert_foreign_object_type (pool_type, s_pool);
@@ -1145,6 +1310,7 @@ gm_init_pool (void)
   GM_DEF_GSUBR ("gm-pool-submit-fsync!", 2, 0, 0, gm_pool_submit_fsync_x);
   GM_DEF_GSUBR ("gm-pool-submit-sleep-us!", 2, 0, 0, gm_pool_submit_sleep_us_x);
   GM_DEF_GSUBR ("gm-pool-poll!", 1, 0, 0, gm_pool_poll_x);
+  GM_DEF_GSUBR ("gm-pool-begin-shutdown!", 1, 1, 0, gm_pool_begin_shutdown_x);
   GM_DEF_GSUBR ("gm-pool-destroy!", 1, 0, 0, gm_pool_destroy_x);
   GM_DEF_GSUBR ("gm-pool-destroy-detach-fd!", 1, 0, 0, gm_pool_destroy_detach_fd_x);
 }

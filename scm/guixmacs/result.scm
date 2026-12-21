@@ -26,6 +26,7 @@
             guixmacs-kernel-error?
             guixmacs-kernel-error-detail
             raise-kernel-error
+            raise-assertion-error
             result-map
             result-map-err
             result-and-then
@@ -85,11 +86,16 @@
      (make-exception (%make-guixmacs-kernel-error detail)
                      (make-exception-with-message msg)))))
 
+(define (raise-assertion-error who msg)
+  (raise-exception
+   (make-exception
+    (make-assertion-failure)
+    (make-exception-with-message
+     (format #f "~a: ~a" who msg)))))
+
 (define (assert-result who x)
   (unless (result? x)
-    (raise-exception
-     (make-exception-with-message
-      (format #f "~a: expected result, got ~s" who x)))))
+    (raise-assertion-error who (format #f "expected result, got ~s" x))))
 
 (define (result-map proc res)
   (assert-result 'result-map res)
@@ -148,9 +154,9 @@
                  (let ((var2 (err-error res)))
                    body2 ...))
                 (else
-                 (raise-exception
-                  (make-exception-with-message
-                   (format #f "result-match: expected result, got ~s" res)))))))
+                 (raise-assertion-error
+                  'result-match
+                  (format #f "expected result, got ~s" res))))))
           ((and (eq? t1 'err) (eq? t2 'ok))
            #'(let ((res expr))
                (cond
@@ -161,9 +167,9 @@
                  (let ((var1 (err-error res)))
                    body1 ...))
                 (else
-                 (raise-exception
-                  (make-exception-with-message
-                   (format #f "result-match: expected result, got ~s" res)))))))
+                 (raise-assertion-error
+                  'result-match
+                  (format #f "expected result, got ~s" res))))))
           (else
            (syntax-violation 'result-match
                              "expected one (ok var) clause and one (err var) clause"
