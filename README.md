@@ -6,7 +6,7 @@ A clean-slate, non-WebView, zero-Rust, zero-Elisp Scheme Emacs designed for Soft
 
 - **~87% Pure Guile 3 Scheme Core**: Snapshot MVCC reactive state, macro-compiled SlotTable Compose runtime, persistent SumTree ropes, Fibers actor concurrency, pure-Guile POSIX TTY Applier (`-nw`), and pure-Scheme AT-SPI2 D-Bus accessibility.
 - **~13% Non-Reentrant C11 Leaf Microkernel**: Strictly unidirectional `scm_c_define_gsubr` leaf primitives (zero `scm_call_*` callbacks, zero `SCM` pointers held in C heap structs) for Linux `eventfd`/`epoll`/`signalfd`/`timerfd`/`PTY`/pthread-pool syscalls, split pure-C11 `libtree-sitter-runtime`, and Wayland `wl_shm` + Pixman + HarfBuzz/FreeType typography.
-- **GNU Guix Full-Source Bootstrap**: Zero Rust, Node, Kotlin, or Gradle nodes anywhere in `guix graph -t bag-emerged`. Supports both stock Guile 3.0.11 (BDW-GC) and `guile-whippet` (`wip-whippet` generational MMC, 2.5x heap multiplier).
+- **GNU Guix Full-Source Bootstrap**: Zero Rust, Node, Kotlin, or Gradle nodes anywhere in `guix graph -t bag-emerged`. Supports both stock Guile 3.0.11 (BDW-GC) and `guile-whippet` (`wip-whippet` parallel moving MMC, 2.5x heap multiplier).
 
 ## Research & Design Studies
 

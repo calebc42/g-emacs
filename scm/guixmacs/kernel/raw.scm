@@ -10,6 +10,15 @@
             gm-fd-close!
             gm-fd-set-nonblock!
             gm-errno->string
+            ;; POSIX errno constants
+            GM_EBADF
+            GM_EINVAL
+            GM_ECANCELED
+            GM_EFBIG
+            GM_ENOENT
+            GM_EACCES
+            GM_ESRCH
+            GM_EMFILE
             ;; UTF-8 & raw-bytes boundary primitives
             gm-utf8-valid?
             gm-utf8-scan-prefix

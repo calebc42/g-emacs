@@ -35,7 +35,6 @@
             io-fsync
             io-sleep-us))
 
-(define %ecanceled 125)
 (define %u64-max (- (ash 1 64) 1))
 (define %i32-max (- (ash 1 31) 1))
 
@@ -126,12 +125,10 @@
       ((stat) (ok (vector->io-stat payload)))
       ((readdir) (ok (map %bytevector->os-path/owned payload)))
       (else (ok payload))))
-   ((eq? op 'getaddrinfo)
-    (err (make-kernel-error op
-                            err-code
-                            (if (string? payload)
-                                payload
-                                "getaddrinfo failed"))))
+   ((and (eq? op 'getaddrinfo) (string? payload))
+    (err (make-kernel-error op err-code payload)))
+   ((and (eq? op 'getaddrinfo) (< err-code 0))
+    (err (make-kernel-error op err-code "getaddrinfo failed")))
    (else
     (err (errno->kernel-error op err-code)))))
 
@@ -142,7 +139,7 @@
                      (exception-message ex)
                      (format #f "~s" ex))))
         (err (make-kernel-error op
-                                %ecanceled
+                                GM_ECANCELED
                                 (format #f "poll result conversion error: ~a" msg)))))
     (lambda ()
       (poll-result->result op err-code payload))
@@ -180,7 +177,7 @@
              (let ((canceled
                     (cons 'result
                           (err (make-kernel-error 'io-pool
-                                                  %ecanceled
+                                                  GM_ECANCELED
                                                   "io pool stopped")))))
                (hash-for-each
                 (lambda (_jid reply)
@@ -239,7 +236,7 @@
                                      reply
                                      (cons 'result
                                            (err (make-kernel-error op
-                                                                   %ecanceled
+                                                                   GM_ECANCELED
                                                                    "io pool stopped"))))
                                     (drain-loop! cur-mode))
                                   (let ((sub-res
@@ -350,7 +347,7 @@
      op
      "must be called inside a Fibers scheduler"))
   (if (atomic-box-ref (io-pool-closed-box pool))
-      (err (make-kernel-error op %ecanceled "io pool stopped"))
+      (err (make-kernel-error op GM_ECANCELED "io pool stopped"))
       (let* ((reply (make-pool-reply))
              (sent?
               (perform-operation
@@ -366,7 +363,7 @@
                  (wait-operation (io-pool-stop-done-cond pool))
                  (lambda () #f))))))
         (if (not sent?)
-            (err (make-kernel-error op %ecanceled "io pool stopped"))
+            (err (make-kernel-error op GM_ECANCELED "io pool stopped"))
             (let ((res (await-reply reply)))
               (if (eq? (car res) 'raise)
                   (raise-exception (cdr res))
@@ -374,11 +371,12 @@
 
 ;;; --- Public I/O operations ---
 
-(define* (io-read-file pool path #:key (max-bytes 0))
+(define* (io-read-file pool path #:key (max-bytes #f))
   (unless (io-pool? pool)
     (raise-assertion-error 'io-read-file (format #f "expected io-pool, got ~s" pool)))
   (let ((c-path (path->c-bytes 'io-read-file path)))
-    (assert-exact-int-range 'io-read-file 'max-bytes max-bytes 0 %u64-max)
+    (when max-bytes
+      (assert-exact-int-range 'io-read-file 'max-bytes max-bytes 0 %u64-max))
     (pool-request pool 'read-file
                   (lambda ()
                     (gm-pool-submit-read-file! (io-pool-raw pool) c-path max-bytes)))))

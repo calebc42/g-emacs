@@ -39,8 +39,6 @@
             pty-close!
             call-with-pty))
 
-(define %pty-ebadf 9)
-
 (define-record-type <pty>
   (%make-pty raw mfd pidfd-mfd)
   pty?
@@ -181,15 +179,38 @@
             (bytevector-copy! chunk 0 out off len)
             (loop (cdr rest) (+ off len)))))))
 
-(define* (pty-read-all pty #:key (chunk-size 4096))
-  (let ((read-op (pty-read-chunk-operation pty #:max-bytes chunk-size)))
-    (let loop ((acc '()) (total 0))
-      (result-match (perform-operation read-op)
-        ((err e) (err e))
-        ((ok chunk)
-         (if (eof-object? chunk)
-             (ok (concat-bytevectors (reverse acc) total))
-             (loop (cons chunk acc) (+ total (bytevector-length chunk)))))))))
+(define* (pty-read-all pty #:key (chunk-size 4096) (max-bytes #f))
+  (unless (pty? pty)
+    (raise-assertion-error 'pty-read-all (format #f "expected pty, got ~s" pty)))
+  (unless (and (integer? chunk-size) (exact? chunk-size) (> chunk-size 0))
+    (raise-assertion-error
+     'pty-read-all
+     (format #f "chunk-size must be a positive exact integer, got ~s" chunk-size)))
+  (when max-bytes
+    (unless (and (integer? max-bytes) (exact? max-bytes) (>= max-bytes 0))
+      (raise-assertion-error
+       'pty-read-all
+       (format #f "max-bytes must be #f or a non-negative exact integer, got ~s" max-bytes))))
+  (if (not max-bytes)
+      (let ((read-op (pty-read-chunk-operation pty #:max-bytes chunk-size)))
+        (let loop ((acc '()) (total 0))
+          (result-match (perform-operation read-op)
+            ((err e) (err e))
+            ((ok chunk)
+             (if (eof-object? chunk)
+                 (ok (concat-bytevectors (reverse acc) total))
+                 (loop (cons chunk acc) (+ total (bytevector-length chunk))))))))
+      (let loop ((acc '()) (total 0))
+        (let ((step (min chunk-size (+ 1 (- max-bytes total)))))
+          (result-match (pty-read-chunk pty #:max-bytes step)
+            ((err e) (err e))
+            ((ok chunk)
+             (if (eof-object? chunk)
+                 (ok (concat-bytevectors (reverse acc) total))
+                 (let ((next-total (+ total (bytevector-length chunk))))
+                   (if (> next-total max-bytes)
+                       (err (errno->kernel-error 'pty-read-all GM_EFBIG))
+                       (loop (cons chunk acc) next-total))))))))))
 
 (define (%pty-write-some-operation pty bv start len)
   (if (= len 0)
@@ -270,9 +291,25 @@ START and COUNT are byte offsets into the encoded bytevector."
 (define* (pty-resize! pty rows cols #:key (xpixels 0) (ypixels 0))
   (unless (pty? pty)
     (raise-assertion-error 'pty-resize! (format #f "expected pty, got ~s" pty)))
+  (unless (and (integer? rows) (exact? rows) (>= rows 1) (<= rows 65535))
+    (raise-assertion-error
+     'pty-resize!
+     (format #f "rows must be an exact integer in [1, 65535], got ~s" rows)))
+  (unless (and (integer? cols) (exact? cols) (>= cols 1) (<= cols 65535))
+    (raise-assertion-error
+     'pty-resize!
+     (format #f "cols must be an exact integer in [1, 65535], got ~s" cols)))
+  (unless (and (integer? xpixels) (exact? xpixels) (>= xpixels 0) (<= xpixels 65535))
+    (raise-assertion-error
+     'pty-resize!
+     (format #f "xpixels must be an exact integer in [0, 65535], got ~s" xpixels)))
+  (unless (and (integer? ypixels) (exact? ypixels) (>= ypixels 0) (<= ypixels 65535))
+    (raise-assertion-error
+     'pty-resize!
+     (format #f "ypixels must be an exact integer in [0, 65535], got ~s" ypixels)))
   (with-managed-fd
    (pty-mfd pty)
-   (lambda () (err (errno->kernel-error 'pty-resize %pty-ebadf)))
+   (lambda () (err (errno->kernel-error 'pty-resize GM_EBADF)))
    (lambda (_fd)
      (let ((rc (gm-pty-resize! (pty-raw pty) rows cols xpixels ypixels)))
        (if (< rc 0)

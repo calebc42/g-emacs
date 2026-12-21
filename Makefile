@@ -31,7 +31,7 @@ TS_LIBS   := $(shell $(PKG_CONFIG) --libs tree-sitter 2>/dev/null)
 # Optional store paths baked into bin/guixmacs by Guix (avoids outer shell wrapper)
 BAKED_GUILE_LOAD_PATH     ?=
 BAKED_GUILE_COMPILED_PATH ?=
-TS_GRAMMAR_PATHS          ?=
+TS_GRAMMAR_PATHS          ?= $(if $(GUIX_ENVIRONMENT),$(GUIX_ENVIRONMENT)/lib/tree-sitter)
 
 # --- Install Layout (always under $(PREFIX), never Guile's store prefix) ---
 BINDIR           := $(PREFIX)/bin
@@ -135,18 +135,15 @@ ifneq ($(GUILE_PKG),MISSING)
 endif
 endif
 
-# Per-module Scheme .go compilation (atomic temp-file + rename)
-$(CCACHE_DIR)/%.go: $(SCM_DIR)/%.scm $(KERNEL_LIB)
+# Per-module Scheme .go compilation (strict warning-as-error + atomic rename)
+$(CCACHE_DIR)/%.go: $(SCM_DIR)/%.scm tools/compile-go.scm $(KERNEL_LIB)
 	@mkdir -p $(dir $@)
-	tmp="$@.tmp.$$$$"; \
-	trap 'rm -f "$$tmp"' EXIT INT TERM; \
 	GUILE_AUTO_COMPILE=0 \
 	GUILE_LOAD_PATH="$(CURDIR)/$(SCM_DIR)$${GUILE_LOAD_PATH:+:$$GUILE_LOAD_PATH}" \
 	GUILE_LOAD_COMPILED_PATH="$(CURDIR)/$(CCACHE_DIR)$${GUILE_LOAD_COMPILED_PATH:+:$$GUILE_LOAD_COMPILED_PATH}" \
 	GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}" \
 	LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
-	$(GUILD) compile $(GUILD_FLAGS) -o "$$tmp" $< && \
-	mv -f "$$tmp" $@
+	$(GUILE) --no-auto-compile tools/compile-go.scm $< $@
 
 # Consolidated single-file core.go ELF bytecode archive
 $(CORE_GO): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/bundle-go.scm $(KERNEL_LIB) | $(BUILD_DIR)
@@ -180,8 +177,8 @@ repl: check-toolchain $(LAUNCHER_BIN)
 
 check: check-invariants check-unit check-treesitter check-stress
 
-check-invariants: $(KERNEL_LIB)
-	bash tests/test-static-invariants.sh $(KERNEL_LIB)
+check-invariants: $(KERNEL_LIB) $(LAUNCHER_BIN)
+	bash tests/test-static-invariants.sh $(KERNEL_LIB) $(LAUNCHER_BIN)
 
 check-unit: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-kernel.scm

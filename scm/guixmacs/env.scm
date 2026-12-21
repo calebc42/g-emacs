@@ -1,10 +1,9 @@
-;;; guixmacs --- Runtime environment & WSL2/WSLg capability detection
+;;; guixmacs --- Runtime environment, monotonic clock, and WSL2/WSLg detection
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 
 (define-module (guixmacs env)
   #:use-module (srfi srfi-9)
-  #:use-module ((srfi srfi-13) #:select (string-contains-ci))
-  #:use-module (ice-9 textual-ports)
+  #:use-module (ice-9 exceptions)
   #:use-module (guixmacs kernel raw)
   #:export (<runtime-env>
             runtime-env?
@@ -19,6 +18,10 @@
             runtime-env-core-go-path
             whippet?
             gc-backend
+            monotonic-ns
+            monotonic-ms
+            monotonic-seconds
+            continuation-barrier-error?
             wsl2?
             wslg?
             wsl-9p-path?
@@ -52,21 +55,71 @@
 (define (gc-backend)
   (if (gm-kernel-whippet?) 'whippet 'bdw-gc))
 
+(define (monotonic-ns)
+  (gm-monotonic-ns))
+
+(define (monotonic-ms)
+  (quotient (gm-monotonic-ns) 1000000))
+
+(define (monotonic-seconds)
+  (/ (gm-monotonic-ns) 1000000000.0))
+
+(define (ascii-downcase ch)
+  (if (and (char>=? ch #\A) (char<=? ch #\Z))
+      (integer->char (+ (char->integer ch) 32))
+      ch))
+
+(define (ascii-contains-ci? haystack needle)
+  (let ((hlen (string-length haystack))
+        (nlen (string-length needle)))
+    (cond
+     ((= nlen 0) #t)
+     ((> nlen hlen) #f)
+     (else
+      (let ((limit (- hlen nlen)))
+        (let outer ((i 0))
+          (cond
+           ((> i limit) #f)
+           ((let inner ((j 0))
+              (cond
+               ((= j nlen) #t)
+               ((char=? (ascii-downcase (string-ref haystack (+ i j)))
+                        (ascii-downcase (string-ref needle j)))
+                (inner (+ j 1)))
+               (else #f)))
+            #t)
+           (else (outer (+ i 1))))))))))
+
+(define (continuation-barrier-error? ex)
+  (and (exception? ex)
+       (exception-with-message? ex)
+       (let ((msg (exception-message ex)))
+         (and (string? msg)
+              (ascii-contains-ci? msg "continuation barrier")))))
+
 (define (non-empty-env? name)
   (let ((val (getenv name)))
     (and (string? val) (> (string-length val) 0))))
 
-(define (read-proc-version)
+(define (read-proc-file path)
   (false-if-exception
-   (call-with-input-file "/proc/version" get-string-all)))
+   (call-with-input-file path
+     (lambda (port)
+       (let loop ((n 0) (acc '()))
+         (if (>= n 512)
+             (list->string (reverse acc))
+             (let ((ch (read-char port)))
+               (if (eof-object? ch)
+                   (list->string (reverse acc))
+                   (loop (+ n 1) (cons ch acc))))))))))
 
 (define (wsl2?)
   (or (file-exists? "/dev/dxg")
       (non-empty-env? "WSL_DISTRO_NAME")
-      (let ((pv (read-proc-version)))
-        (and (string? pv)
-             (or (and (string-contains-ci pv "microsoft") #t)
-                 (and (string-contains-ci pv "wsl") #t))))))
+      (let ((rel (read-proc-file "/proc/sys/kernel/osrelease")))
+        (and (string? rel)
+             (or (ascii-contains-ci? rel "wsl")
+                 (ascii-contains-ci? rel "microsoft-standard"))))))
 
 (define (wslg?)
   (and (wsl2?)

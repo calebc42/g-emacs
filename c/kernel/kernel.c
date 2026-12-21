@@ -135,6 +135,15 @@ scm_init_guixmacs_kernel (void)
   GM_DEF_GSUBR ("gm-fd-set-nonblock!", 1, 0, 0, gm_fd_set_nonblock_x);
   GM_DEF_GSUBR ("gm-errno->string", 1, 0, 0, gm_errno_to_string);
 
+  scm_c_define ("GM_EBADF", scm_from_int (EBADF));
+  scm_c_define ("GM_EINVAL", scm_from_int (EINVAL));
+  scm_c_define ("GM_ECANCELED", scm_from_int (ECANCELED));
+  scm_c_define ("GM_EFBIG", scm_from_int (EFBIG));
+  scm_c_define ("GM_ENOENT", scm_from_int (ENOENT));
+  scm_c_define ("GM_EACCES", scm_from_int (EACCES));
+  scm_c_define ("GM_ESRCH", scm_from_int (ESRCH));
+  scm_c_define ("GM_EMFILE", scm_from_int (EMFILE));
+
   gm_init_utf8 ();
   gm_init_fds ();
   gm_init_pty ();

@@ -719,6 +719,10 @@ gm_pty_resize_x (SCM s_pty, SCM s_rows, SCM s_cols, SCM s_xpix, SCM s_ypix)
     scm_out_of_range (fn, s_rows);
   if (cols < 1 || cols > 65535)
     scm_out_of_range (fn, s_cols);
+  if (xpix < 0 || xpix > 65535)
+    scm_out_of_range (fn, s_xpix);
+  if (ypix < 0 || ypix > 65535)
+    scm_out_of_range (fn, s_ypix);
 
   gm_pty_t *p = pty_acquire (s_pty);
   if (!p)
@@ -727,8 +731,8 @@ gm_pty_resize_x (SCM s_pty, SCM s_rows, SCM s_cols, SCM s_xpix, SCM s_ypix)
   struct winsize ws;
   ws.ws_row = (unsigned short) rows;
   ws.ws_col = (unsigned short) cols;
-  ws.ws_xpixel = (unsigned short) (xpix > 0 ? xpix : 0);
-  ws.ws_ypixel = (unsigned short) (ypix > 0 ? ypix : 0);
+  ws.ws_xpixel = (unsigned short) xpix;
+  ws.ws_ypixel = (unsigned short) ypix;
 
   pthread_rwlock_rdlock (&p->fd_rwlock);
   int fd = atomic_load (&p->master_fd);

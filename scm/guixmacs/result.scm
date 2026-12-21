@@ -140,19 +140,27 @@
 (define-syntax result-match
   (lambda (stx)
     (syntax-case stx ()
-      ((_ expr ((tag1 var1) body1 ...) ((tag2 var2) body2 ...))
+      ((_ expr ((tag1 var1) body1 body1* ...) ((tag2 var2) body2 body2* ...))
        (let ((t1 (syntax->datum #'tag1))
              (t2 (syntax->datum #'tag2)))
+         (unless (identifier? #'var1)
+           (syntax-violation 'result-match
+                             "clause binding must be an identifier"
+                             stx #'var1))
+         (unless (identifier? #'var2)
+           (syntax-violation 'result-match
+                             "clause binding must be an identifier"
+                             stx #'var2))
          (cond
           ((and (eq? t1 'ok) (eq? t2 'err))
            #'(let ((res expr))
                (cond
                 ((ok? res)
                  (let ((var1 (ok-value res)))
-                   body1 ...))
+                   body1 body1* ...))
                 ((err? res)
                  (let ((var2 (err-error res)))
-                   body2 ...))
+                   body2 body2* ...))
                 (else
                  (raise-assertion-error
                   'result-match
@@ -162,10 +170,10 @@
                (cond
                 ((ok? res)
                  (let ((var2 (ok-value res)))
-                   body2 ...))
+                   body2 body2* ...))
                 ((err? res)
                  (let ((var1 (err-error res)))
-                   body1 ...))
+                   body1 body1* ...))
                 (else
                  (raise-assertion-error
                   'result-match
@@ -173,4 +181,8 @@
           (else
            (syntax-violation 'result-match
                              "expected one (ok var) clause and one (err var) clause"
-                             stx))))))))
+                             stx)))))
+      (_
+       (syntax-violation 'result-match
+                         "expected (result-match expr ((ok var) body ...) ((err var) body ...)) with non-empty clause bodies"
+                         stx)))))

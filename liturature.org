@@ -103,35 +103,34 @@ flowchart TB
   • [NEW] guix.scm: Top-level entry point exporting g-emacs for guix build -f guix.scm / guix shell -D -f guix.scm.
 
 *** Component 3: Non-Reentrant C11 Leaf Microkernel (c/kernel/, ~650 SLOC) & ELF Launcher (c/launcher/)
-  All C11 kernel primitives obey: 0 scm_call_*, 0 SCM fields in C structs, all mutexes unlocked before any Guile allocation/exception, all FDs created O_NONBLOCK | O_CLOEXEC.
-
-  - [NEW] c/kernel/gemacs_kernel.h (~75 SLOC): Internal init prototypes, scm_init_gemacs_kernel(void), non-blocking/EINTR helpers.
-  - [NEW] c/kernel/kern_eventfd.c (~75 SLOC): %kern-eventfd-create, %kern-eventfd-signal!, %kern-eventfd-drain!, %kern-fd-close!, %kern-fd-set-nonblock!, %kern-monotonic-ns.
-  • [NEW] c/kernel/kern_epoll.c (~105 SLOC): %kern-epoll-create, %kern-epoll-ctl!, strictly non-blocking (timeout=0) %kern-epoll-poll-nb! packing 16-byte [u32 events, u32 pad, u64 tag] records into caller's reusable bytevector + EPOLL* constants.
-  • [NEW] c/kernel/kern_signalfd.c (~90 SLOC): %kern-signalfd-create (pthread_sigmask(SIG_BLOCK) + SFD_NONBLOCK|SFD_CLOEXEC), %kern-signalfd-read! returning #(signo pid uid status) or #f, %kern-signalfd-unblock!.
-  • [NEW] c/kernel/kern_timerfd.c (~80 SLOC): %kern-timerfd-create, %kern-timerfd-arm! (ns initial/interval), %kern-timerfd-disarm!, %kern-timerfd-drain!.
-  • [NEW] c/kernel/kern_pty.c (~145 SLOC): %kern-pty-spawn (posix_openpt, grantpt/unlockpt, TIOCSWINSZ, async-signal-safe fork + empty sigprocmask + setsid + TIOCSCTTY + execvpe), %kern-pty-resize!, %kern-pty-read-bv! (maps Linux slave-close EIO to EOF 0), %kern-pty-write-bv!, %kern-pty-waitpid-nb, %kern-pty-kill!.
-  • [NEW] c/kernel/kern_pool.c (~195 SLOC): <kern-pool> Foreign Object with pure-C worker pthreads (never calling libguile) + completion eventfd. Supports POOL_OP_NOOP, POOL_OP_READ_FILE, POOL_OP_WRITE_FILE (atomic temp+fsync+rename or direct), POOL_OP_STAT, POOL_OP_READDIR, POOL_OP_GETADDRINFO. Exposes %kern-pool-create, %kern-pool-eventfd, %kern-pool-submit-*!, %kern-pool-drain-completions!, %kern-pool-shutdown!.
-  • [NEW] c/kernel/kern_init.c (~60 SLOC): Idempotent scm_init_gemacs_kernel(void) registering (g-emacs kernel raw).
-  • [NEW] c/launcher/main.c (~95 SLOC): Sets GUILE_AUTO_COMPILE=0, default Whippet GUILE_GC_OPTIONS when built with -DGEMACS_WHIPPET=1, baked GUILE_LOAD_PATH / GUILE_LOAD_COMPILED_PATH, calls scm_init_gemacs_kernel(), loads ../lib/g-emacs/core.go in one mmap via load-thunk-from-file, and dispatches to ((@ (g-emacs boot) main) argv).
+All C11 kernel primitives obey: 0 scm_call_*, 0 SCM fields in C structs, all mutexes unlocked before any Guile allocation/exception, all FDs created O_NONBLOCK | O_CLOEXEC.
+- [NEW] c/kernel/gemacs_kernel.h (~75 SLOC): Internal init prototypes, scm_init_gemacs_kernel(void), non-blocking/EINTR helpers.
+- [NEW] c/kernel/kern_eventfd.c (~75 SLOC): %kern-eventfd-create, %kern-eventfd-signal!, %kern-eventfd-drain!, %kern-fd-close!, %kern-fd-set-nonblock!, %kern-monotonic-ns.
+- [NEW] c/kernel/kern_epoll.c (~105 SLOC): %kern-epoll-create, %kern-epoll-ctl!, strictly non-blocking (timeout=0) %kern-epoll-poll-nb! packing 16-byte [u32 events, u32 pad, u64 tag] records into caller's reusable bytevector + EPOLL* constants.
+- [NEW] c/kernel/kern_signalfd.c (~90 SLOC): %kern-signalfd-create (pthread_sigmask(SIG_BLOCK) + SFD_NONBLOCK|SFD_CLOEXEC), %kern-signalfd-read! returning #(signo pid uid status) or #f, %kern-signalfd-unblock!.
+- [NEW] c/kernel/kern_timerfd.c (~80 SLOC): %kern-timerfd-create, %kern-timerfd-arm! (ns initial/interval), %kern-timerfd-disarm!, %kern-timerfd-drain!.
+- [NEW] c/kernel/kern_pty.c (~145 SLOC): %kern-pty-spawn (posix_openpt, grantpt/unlockpt, TIOCSWINSZ, async-signal-safe fork + empty sigprocmask + setsid + TIOCSCTTY + execvpe), %kern-pty-resize!, %kern-pty-read-bv! (maps Linux slave-close EIO to EOF 0), %kern-pty-write-bv!, %kern-pty-waitpid-nb, %kern-pty-kill!.
+- [NEW] c/kernel/kern_pool.c (~195 SLOC): <kern-pool> Foreign Object with pure-C worker pthreads (never calling libguile) + completion eventfd. Supports POOL_OP_NOOP, POOL_OP_READ_FILE, POOL_OP_WRITE_FILE (atomic temp+fsync+rename or direct), POOL_OP_STAT, POOL_OP_READDIR, POOL_OP_GETADDRINFO. Exposes %kern-pool-create, %kern-pool-eventfd, %kern-pool-submit-*!, %kern-pool-drain-completions!, %kern-pool-shutdown!.
+- [NEW] c/kernel/kern_init.c (~60 SLOC): Idempotent scm_init_gemacs_kernel(void) registering (g-emacs kernel raw).
+- [NEW] c/launcher/main.c (~95 SLOC): Sets GUILE_AUTO_COMPILE=0, default Whippet GUILE_GC_OPTIONS when built with -DGEMACS_WHIPPET=1, baked GUILE_LOAD_PATH / GUILE_LOAD_COMPILED_PATH, calls scm_init_gemacs_kernel(), loads ../lib/g-emacs/core.go in one mmap via load-thunk-from-file, and dispatches to ((@ (g-emacs boot) main) argv).
 
 *** Component 4: Pure-Guile Scheme Kernel Spine (scm/g-emacs/, ~1,200 SLOC) & Bundler
-  • [NEW] scm/manifest.scm: Topological module order for single-file .go bundling.
-  • [NEW] scm/g-emacs/kernel/raw.scm (~80 SLOC): Binds/loads libgemacs-kernel and exports %kern-*.
-  • [NEW] scm/g-emacs/kernel/env.scm (~120 SLOC): Version, GC backend/Whippet detection, WSL2/WSLg probe (/dev/dxg, /mnt/wslg), monotonic clock helpers, continuation-barrier error predicate.
-  • [NEW] scm/g-emacs/kernel/contracts.scm (~140 SLOC): syntax-case define-expect-contract / define-actual-implementation compile-time interface verification spine for M1–M6.
-  • [NEW] scm/g-emacs/kernel/reactor.scm (~260 SLOC): Fibers Concurrent ML wrappers (<eventfd>, <timerfd>, <signalfd>, <epoll-set>) bridging non-blocking FDs into (fibers io-wakeup) (wait-until-port-readable-operation / make-read-operation) with atomic double-close protection.
-  • [NEW] scm/g-emacs/kernel/pool.scm (~250 SLOC): Single-dispatcher-Fiber actor over <kern-pool> using choice-operation across req-ch, eventfd-wait-operation, and stop-ch (eliminating submit/completion races and Scheme mutexes). Exposes pool-noop, pool-read-file, pool-write-file, pool-stat, pool-readdir, pool-getaddrinfo, pool-shutdown!.
-  • [NEW] scm/g-emacs/kernel/pty.scm (~210 SLOC): Non-blocking Fibers PTY wrapper (spawn-pty, pty-read-some, pty-write-all, pty-resize!, pty-try-wait, pty-kill!, pty-close!).
-  • [NEW] scm/g-emacs/boot.scm (~140 SLOC): CLI flags (--version, --bench-boot, --self-test, --run-script, --eval) and run-fibers supervisor (#:hz 100 #:parallelism 1 #:drain? #t).
-  • [NEW] tools/bundle-go.scm (~95 SLOC): Bundles scm/manifest.scm into one consolidated build/core.go via compile-file -O2 -Warity-mismatch -Wunbound-variable -Wunused-variable -Wshadowed-toplevel.
+- [NEW] scm/manifest.scm: Topological module order for single-file .go bundling.
+- [NEW] scm/g-emacs/kernel/raw.scm (~80 SLOC): Binds/loads libgemacs-kernel and exports %kern-*.
+- [NEW] scm/g-emacs/kernel/env.scm (~120 SLOC): Version, GC backend/Whippet detection, WSL2/WSLg probe (/dev/dxg, /mnt/wslg), monotonic clock helpers, continuation-barrier error predicate.
+- [NEW] scm/g-emacs/kernel/contracts.scm (~140 SLOC): syntax-case define-expect-contract / define-actual-implementation compile-time interface verification spine for M1–M6.
+- [NEW] scm/g-emacs/kernel/reactor.scm (~260 SLOC): Fibers Concurrent ML wrappers (<eventfd>, <timerfd>, <signalfd>, <epoll-set>) bridging non-blocking FDs into (fibers io-wakeup) (wait-until-port-readable-operation / make-read-operation) with atomic double-close protection.
+- [NEW] scm/g-emacs/kernel/pool.scm (~250 SLOC): Single-dispatcher-Fiber actor over <kern-pool> using choice-operation across req-ch, eventfd-wait-operation, and stop-ch (eliminating submit/completion races and Scheme mutexes). Exposes pool-noop, pool-read-file, pool-write-file, pool-stat, pool-readdir, pool-getaddrinfo, pool-shutdown!.
+- [NEW] scm/g-emacs/kernel/pty.scm (~210 SLOC): Non-blocking Fibers PTY wrapper (spawn-pty, pty-read-some, pty-write-all, pty-resize!, pty-try-wait, pty-kill!, pty-close!).
+- [NEW] scm/g-emacs/boot.scm (~140 SLOC): CLI flags (--version, --bench-boot, --self-test, --run-script, --eval) and run-fibers supervisor (#:hz 100 #:parallelism 1 #:drain? #t).
+- [NEW] tools/bundle-go.scm (~95 SLOC): Bundles scm/manifest.scm into one consolidated build/core.go via compile-file -O2 -Warity-mismatch -Wunbound-variable -Wunused-variable -Wshadowed-toplevel.
 
 *** Component 5: Verification & Exit-Gate Harness
 - [NEW] tests/test-static-invariants.sh: Greps c/kernel/ for 0 scm_call_*/scm_apply callbacks and 0 SCM struct fields; checks shared-library DT_NEEDED purity.
-  - [NEW] tests/test-kernel.scm: SRFI-64 unit suite covering eventfd, timerfd, epoll, signalfd (SIGUSR1), pty (stty size + resize + echo + exit status), pool (all 6 ops), contracts, and env.
-  • [NEW] tests/test-fibers-stress.scm: 100,000+ concurrent Fiber turns (#:hz 100) mixing channels, eventfd, timerfd, epoll, pty, and pthread-pool async I/O; fails on any continuation-barrier exception.
-  • [NEW] tests/test-treesitter-smoke.c: Verifies libtree-sitter-runtime.so + libtree-sitter-scheme.so + libtree-sitter-c.so parse Scheme and C inputs cleanly.
-  • [NEW] tools/verify-m0.sh: Runs all M0 exit gates end-to-end.
+- [NEW] tests/test-kernel.scm: SRFI-64 unit suite covering eventfd, timerfd, epoll, signalfd (SIGUSR1), pty (stty size + resize + echo + exit status), pool (all 6 ops), contracts, and env.
+- [NEW] tests/test-fibers-stress.scm: 100,000+ concurrent Fiber turns (#:hz 100) mixing channels, eventfd, timerfd, epoll, pty, and pthread-pool async I/O; fails on any continuation-barrier exception.
+- [NEW] tests/test-treesitter-smoke.c: Verifies libtree-sitter-runtime.so + libtree-sitter-scheme.so + libtree-sitter-c.so parse Scheme and C inputs cleanly.
+- [NEW] tools/verify-m0.sh: Runs all M0 exit gates end-to-end.
 
 ** Component 1 Planning: guixmacs Repository & Build System
 *** 1. Confirmed Project Conventions (Applied Across M0–M6)
@@ -148,17 +147,17 @@ flowchart TB
    License                                                                                                                                                    │ GNU GPLv3+ (COPYING)
   ──────
 *** 2. Target M0 Repository Directory Skeleton
-  Component 1 establishes the permanent repository layout so Components 2–5 drop straight into place without reorganizing paths later:
+Component 1 establishes the permanent repository layout so Components 2–5 drop straight into place without reorganizing paths later:
 
-    /home/calebc42/workspace/g-emacs/
-    ├── .git/                                # Initialized on branch `main`
-    ├── .gitignore                           # [Component 1]
-    ├── .guix-channel                        # [Component 2]
-	├── COPYING                              # [Component 1] Canonical GNU GPLv3 text
-	├── Makefile                             # [Component 1] Unified Guile 3.0 / 4.0 build
-	├── README.md                            # [Component 1] Concise project/build guide
-	├── guix.scm                             # [Component 2] Top-level package entry point
-	├── docs/
+/home/calebc42/workspace/g-emacs/
+├── .git/                                # Initialized on branch `main`
+├── .gitignore                           # [Component 1]
+├── .guix-channel                        # [Component 2]
+├── COPYING                              # [Component 1] Canonical GNU GPLv3 text
+├── Makefile                             # [Component 1] Unified Guile 3.0 / 4.0 build
+├── README.md                            # [Component 1] Concise project/build guide
+├── guix.scm                             # [Component 2] Top-level package entry point
+├── docs/
 	│   └── research/                        # [Component 1] Moved from workspace root
 	│       ├── Bootstrappable Guile Scheme Emacs Architecture.txt
 	│   	├── Compose-Driven Guile Emacs Architecture.txt
@@ -184,14 +183,12 @@ flowchart TB
   ──────
 *** 3. Live pkg-config & Guix Findings Incorporated into Component 1
   Inspecting guile-3.0.pc and Guix's gnu-build-system.scm / gremlin.scm on this host surfaced four subtle build-system requirements that Component 1's Makefile handles explicitly:
-  1. guile-3.0.pc has no effectiveversion variable: It exports sitedir, siteccachedir, extensiondir, guild, and guile, all prefixed by Guile's own read-only /gnu/store/... path. Therefore, the Makefile derives GUILE_EFF_VER := $(patsubst guile-%,%,$(GUILE_PKG)) (3.0 or 4.0) and computes all install paths relative
-  to $(DESTDIR)$(PREFIX)—never writing into Guile's store directory.
+  1. guile-3.0.pc has no effectiveversion variable: It exports sitedir, siteccachedir, extensiondir, guild, and guile, all prefixed by Guile's own read-only /gnu/store/... path. Therefore, the Makefile derives GUILE_EFF_VER := $(patsubst guile-%,%,$(GUILE_PKG)) (3.0 or 4.0) and computes all install paths relative to $(DESTDIR)$(PREFIX)—never writing into Guile's store directory.
   2. No /homeless-shelter auto-compilation failures in Guix containers: Every guile/guild invocation in Makefile sets GUILE_AUTO_COMPILE=0 so Guix sandbox builds (where $HOME is non-writable) never attempt ad-hoc cache writes.
   3. Clean DT_RUNPATH for validate-runpath & make-dynamic-linker-cache:
-      • build/guixmacs links with -Wl,-rpath,$(LIBDIR) (never embedding $(CURDIR)/build into the ELF, which would fail Guix's build-directory reference check) and -Wl,--no-as-needed $(TS_LIBS) -Wl,--as-needed so libtree-sitter.so stays in DT_NEEDED and is indexed into <out>/etc/ld.so.cache.
-      • In-tree make check sets LD_LIBRARY_PATH=$(CURDIR)/$(BUILD_DIR) and GUILE_EXTENSIONS_PATH=$(CURDIR)/$(BUILD_DIR) so tests run cleanly before installation.
-  4. Baked store paths without an outer shell wrapper: Makefile accepts optional BAKED_GUILE_LOAD_PATH and BAKED_GUILE_COMPILED_PATH variables passed as C string defines into c/launcher/main.c. That lets Guix's package recipe inject guile-fibers and $out module paths straight into bin/guixmacs, keeping
-  bin/guixmacs a direct ELF binary so glibc resolves $ORIGIN/../etc/ld.so.cache ahead of RUNPATH.
+     - build/guixmacs links with -Wl,-rpath,$(LIBDIR) (never embedding $(CURDIR)/build into the ELF, which would fail Guix's build-directory reference check) and -Wl,--no-as-needed $(TS_LIBS) -Wl,--as-needed so libtree-sitter.so stays in DT_NEEDED and is indexed into <out>/etc/ld.so.cache.
+     - In-tree make check sets LD_LIBRARY_PATH=$(CURDIR)/$(BUILD_DIR) and GUILE_EXTENSIONS_PATH=$(CURDIR)/$(BUILD_DIR) so tests run cleanly before installation.
+  4. Baked store paths without an outer shell wrapper: Makefile accepts optional BAKED_GUILE_LOAD_PATH and BAKED_GUILE_COMPILED_PATH variables passed as C string defines into c/launcher/main.c. That lets Guix's package recipe inject guile-fibers and $out module paths straight into bin/guixmacs, keeping bin/guixmacs a direct ELF binary so glibc resolves $ORIGIN/../etc/ld.so.cache ahead of RUNPATH.
   ──────
 *** 4. Exact File-by-File Changes for Component 1
   4.1 Git Setup & Research Document Migration
@@ -442,10 +439,9 @@ flowchart TB
   ──────
 *** 5. Component 1 Verification Plan
 
-  Once Component 1 is written (before Components 2–5 exist), we verify it directly with:
-
-  1. Git & research migration check:
-      • git status confirms branch main, the 3 .txt files are in docs/research/, and .gitignore / COPYING / README.md / Makefile are tracked cleanly.
+Once Component 1 is written (before Components 2–5 exist), we verify it directly with:
+1. Git & research migration check:
+   - git status confirms branch main, the 3 .txt files are in docs/research/, and .gitignore / COPYING / README.md / Makefile are tracked cleanly.
       • wc -c COPYING equals 35147 (exact canonical GPLv3 text).
   2. Makefile sanity & Guile 3.0 detection check (inside an ephemeral guix shell gnu-make pkg-config guile-next or guile + gcc-toolchain):
       • make print-config prints GUILE_PKG = guile-3.0, GUILE_EFF_VER = 3.0, WHIPPET_FLAG = -DGUIXMACS_WHIPPET=0, and install paths under $(PREFIX).
@@ -2282,13 +2278,13 @@ Changes Made
 **** 5. GC Use-After-Free & Moving-GC Interior Pointer Hazards in c/kernel/
 
 - Where:
- - c/kernel/pool.c:615-629: gm_bytevector_slice takes raw interior pointer src = SCM_BYTEVECTOR_CONTENTS(s_bv) + start, then calls scm_to_utf8_string(s_path) (which can allocate/trigger Whippet moving GC) before memcpy(copy, src, count), with no scm_remember_upto_here_1(s_bv). Under -O2, s_bv is dead after line 615; GC can collect/move s_bv before memcpy.
-- c/kernel/pool.c:588-758 & c/kernel/pty.c:384-505: Every gm_pool_submit_* and gm_pty_* extracts raw gm_pool_t * / gm_pty_t * at the top, performs Guile conversions/allocations, then dereferences the raw pointer with zero scm_remember_upto_here_1(s_pool) / scm_remember_upto_here_1(s_pty). If the caller dropped its last reference to the foreign object, GC can invoke pool_finalizer / pty_finalizer and free() the C struct mid-call.
-- c/kernel/pool.c:490-507, c/kernel/pool.c:874-883, c/kernel/pty.c:31-48, c/kernel/pty.c:493-505: gm_pool_destroy_x and gm_pty_close_x read/clear slot 0 non-atomically with no lock/refcount against concurrent gm_pool_poll_x / gm_pool_submit_* / gm_pty_* or the finalizer thread -> concurrent double-free and UAF under #:parallelism > 1.
-  - Fix:
-    - In gm_pool_submit_write_file_x, call scm_to_utf8_string(s_path) before extracting src, and add scm_remember_upto_here_1(s_bv) after memcpy.
-      • Add scm_remember_upto_here_1(s_pool) / scm_remember_upto_here_1(s_pty) after every last C-pointer use.
-      • Use an atomic CAS/exchange (C11 <stdatomic.h>) or mutex+refcount for foreign-object teardown and master_fd close.
+  - c/kernel/pool.c:615-629: gm_bytevector_slice takes raw interior pointer src = SCM_BYTEVECTOR_CONTENTS(s_bv) + start, then calls scm_to_utf8_string(s_path) (which can allocate/trigger Whippet moving GC) before memcpy(copy, src, count), with no scm_remember_upto_here_1(s_bv). Under -O2, s_bv is dead after line 615; GC can collect/move s_bv before memcpy.
+  - c/kernel/pool.c:588-758 & c/kernel/pty.c:384-505: Every gm_pool_submit_* and gm_pty_* extracts raw gm_pool_t * / gm_pty_t * at the top, performs Guile conversions/allocations, then dereferences the raw pointer with zero scm_remember_upto_here_1(s_pool) / scm_remember_upto_here_1(s_pty). If the caller dropped its last reference to the foreign object, GC can invoke pool_finalizer / pty_finalizer and free() the C struct mid-call.
+  - c/kernel/pool.c:490-507, c/kernel/pool.c:874-883, c/kernel/pty.c:31-48, c/kernel/pty.c:493-505: gm_pool_destroy_x and gm_pty_close_x read/clear slot 0 non-atomically with no lock/refcount against concurrent gm_pool_poll_x / gm_pool_submit_* / gm_pty_* or the finalizer thread -> concurrent double-free and UAF under #:parallelism > 1.
+    - Fix:
+      - In gm_pool_submit_write_file_x, call scm_to_utf8_string(s_path) before extracting src, and add scm_remember_upto_here_1(s_bv) after memcpy.
+      - Add scm_remember_upto_here_1(s_pool) / scm_remember_upto_here_1(s_pty) after every last C-pointer use.
+      - Use an atomic CAS/exchange (C11 <stdatomic.h>) or mutex+refcount for foreign-object teardown and master_fd close.
 
 ***** Audit Summary (Current Codebase State)
 
@@ -2423,7 +2419,7 @@ Changes Made
   4. Workspace Hygiene: Verify via git status -s that only c/kernel/{kernel.h,kernel.c,pool.c,pty.c,fds.c} changed.
   ──────
 
-*****    Walkthrough: Fix #5 — GC Use-After-Free, Moving-GC Interior Pointers & Concurrent Teardown Races
+***** Walkthrough: Fix #5 — GC Use-After-Free, Moving-GC Interior Pointers & Concurrent Teardown Races
 
   Changes Made
 
@@ -3409,40 +3405,520 @@ Compared against current HEAD (commit 5fe0907 plus uncommitted Fix #8 changes):
     4. exec_getaddrinfo: Stores negative EAI_* codes directly into job->err (mixed with positive POSIX errno on ENOMEM at line 365); loses errno on EAI_SYSTEM.
 
 **** 15. bundle-go.scm Loses Source Locations & Fails on Emacs Lockfiles
-
-  • Where: tools/bundle-go.scm:43-60, tools/bundle-go.scm:75-124
-  • Issues:
-      1. Concatenating raw text into build/core.go.combined.scm erases real filenames and line numbers — every runtime stack trace reports In build/core.go.combined.scm:1585:6 (a deleted temporary file).
-      2. discover-scm-files does not skip dotfiles (e.g., Emacs .#foo.scm lock symlinks), which will abort builds as "unmanifested .scm files".
-      3. Makefile runs guild compile without warning-as-error, whereas bundle-go.scm fails on warnings.
+- Where: tools/bundle-go.scm:43-60, tools/bundle-go.scm:75-124
+  - Issues:
+    1. Concatenating raw text into build/core.go.combined.scm erases real filenames and line numbers — every runtime stack trace reports In build/core.go.combined.scm:1585:6 (a deleted temporary file).
+    2. discover-scm-files does not skip dotfiles (e.g., Emacs .#foo.scm lock symlinks), which will abort builds as "unmanifested .scm files".
+    3. Makefile runs guild compile without warning-as-error, whereas bundle-go.scm fails on warnings.
 
   ──────
+***** 1. Audit of Current State vs. Medium-Severity Findings (#12–#15)
+- #12 (make-exception-with-message fails (error? e)) — Already Resolved: git grep confirms only 2 occurrences remain in scm/, both properly wrapped in compound &error records inside scm/guixmacs/result.scm:81-95 (raise-kernel-error, raise-assertion-error). We will include a regression assertion in the verification suite.
+- #13 (scm/guixmacs/contracts.scm) — All 6 Items Still Live:
+  1. %contract-specs-registry is keyed by unqualified symbol cname (collisions across modules + #:prefix / #:select silent compile-time bypass).
+  2. implements? compares (contract-name ...) symbols instead of <gm-contract> identity and ignores arities.
+  3. proc-satisfies-arity? (and compile-time define-implementation) rejects valid case-lambda, lambda* optional/keyword, and contravariant variadic implementations.
+  4. wire-encode silently drops unknown/misspelled fields (and ignores duplicate keys).
+  5. wire-decode accepts negative frame versions and discards the version.
+  6. define-wire-schema does not reject duplicate tags, duplicate fields, or non-boolean req?.
+- #14 (c/kernel/pool.c & scm/guixmacs/kernel/pool.scm) — Partially Fixed, 4 Items Still Live:
+  - Already fixed: exec_read_file probe GM_RETRY_EINTR + pr < 0 check (c/kernel/pool.c:206-220) and gm_pool_submit_fsync_x allocation order (c/kernel/pool.c:1005-1017).
+  - Still live:
+    1. exec_read_file: cap * 2 can overflow size_t when max_bytes is huge, and #:max-bytes 0 silently means 64 MiB instead of 0.
+    2. exec_write_file (atomic): hardcodes mode 0644 (clobbering 0755, briefly exposing 0600), appends suffix to full basename (ENAMETOOLONG for basenames > ~215 bytes), and skips parent-directory fsync after rename.
+    3. gm_pool_submit_fsync_x: raw integer fd is not dup'd (F_DUPFD_CLOEXEC), creating an FD-close/reuse race while queued.
+    4. exec_getaddrinfo: mixes negative EAI_* with positive POSIX ENOMEM in job->err and loses errno on EAI_SYSTEM.
+- #15 (tools/bundle-go.scm & Makefile) — Items 1–2 Resolved, Item 3 Still Live:
+  - Items 1–2 (real per-file guixmacs/<path>.scm:line:col source locations and ignoring dotfiles/Emacs lockfiles) are already fixed in tools/bundle-go.scm:48-124, Makefile:58, and tools/gen-scm-deps.scm:51-60.
+  - Item 3 (warning-as-error parity for per-module .go builds in Makefile) is still live.
+
+  ──────
+2. Key Design Decisions (For Your Review)
+
+   1. contracts.scm: Module-Scoped Compile-Time Resolution via (system syntax) (Verified Live on Both Cells)
+      - In define-contract, emit (eval-when (expand load eval) (define name (%make-contract 'name 'specs-datum))) so the <gm-contract> record itself is bound in the defining module at expand, compile, and load time.
+      - In define-implementation, resolve #'contract-name via (syntax-module #'contract-name) + module-variable (which shares the exact eq? <variable> across #:prefix, #:select renames, and #:re-export — verified empirically on both Guile 3.0.11 and Guile 4.0 Whippet):
+	  - If bound to a <gm-contract>: run full compile-time validation (missing ops, unknown ops, contravariant arity check) with syntax-violation — zero collisions and zero #:prefix bypass.
+	  - If module-bound to a non-contract value: fail at compile time with syntax-violation.
+	  - If lexical (syntax-local-binding = 'lexical): defer cleanly to runtime make-implementation.
+      • Keep register-contract-specs! / lookup-contract-specs exported for API compatibility (backed by (cons mod-name name) / variable resolution).
+  2. contracts.scm: Exact implements? & Contravariant Multi-Arity Checking
+      • implements?: requires (eq? (implementation-contract impl) contract) (record identity, not symbol equality) plus every contract op present as a procedure satisfying its arity spec.
+      • proc-satisfies-arity? (using lazy #:autoload on (system vm program) and (system vm debug) so --boot-probe cold boot pays zero cost, INV-B5):
+	  • Fixed contract (lo . lo): satisfied if any clause (req opt rest?) has (and (<= req lo) (or rest? (<= lo (+ req opt)))) — accepts matching lambda, lambda* (#:optional / #:key), variadic lambda, and
+	  case-lambda.
+	  • Variadic contract (lo . #f): satisfied if clauses cover every arity >= lo (including multi-clause case-lambda like ((a) ...) ((a b . r) ...) for 1+).
+	  • Handles both compiled VM programs (find-program-arities) and interpreted ice-9/eval.scm closures (including lambda* and case-lambda alt chains, verified identical on Cell 1 and Cell 2).
+      • Update compile-time define-implementation arity check to use the same contravariant arity-spec-satisfies? rule (e.g., ((draw . args) ...) satisfies (draw ctx)).
+  3. contracts.scm: Strict wire-encode, Version-Checked wire-decode, and Duplicate-Checked define-wire-schema
+      • define-wire-schema: reject non-identifier schema/tag/field names, duplicate tags, duplicate fields within a tag, and non-boolean req? via syntax-violation.
+      • wire-encode: reject unknown/misspelled fields and duplicate field keys with (err <kernel-error 'wire-encode 22 ...>); keep wire-decode forward-compatible/tolerant of extra unknown fields.
+      • wire-decode: reject negative/non-exact versions as malformed frame; add optional #:key (strict-version? #f) (min-version 0) (max-version #f) so callers stay forward-compatible by default while
+      rejecting negative versions and opting into strict or bounded version checks when needed. Preserve frame version on <wire-unknown> via optional 3rd arg (make-wire-unknown tag payload #:optional (version
+      #f)) + exported wire-unknown-version.
+  4. pool.c & pool.scm: Hardening All 4 Edge Cases
+      • exec_read_file: Add GM_READ_FLAG_HAS_LIMIT in job->flags and change io-read-file default from #:max-bytes 0 to #:max-bytes #f (meaning default 64 MiB), so explicit #:max-bytes 0 genuinely enforces 0
+      bytes (empty file -> (ok #vu8()), non-empty -> (err EFBIG)). Guard cap * 2 against SIZE_MAX / 2 overflow and clamp max_bytes > SIZE_MAX safely.
+      • exec_write_file (atomic):
+	  • lstat(job->path, &dst_st): if an existing regular file exists, open temp file with 0600 (never exposing private data even briefly) and fchmod(fd, dst_st.st_mode & 0777) before fsync/rename
+	  (preserving 0755, 0600, 0444, etc.); if creating a new file, open temp file with 0666 so the kernel atomically applies process umask without a multithreaded umask() race (and use 0666 for non-atomic
+	  open too).
+	  • Use a short fixed-length temp basename <parent-dir>/.gm.tmp.<pid>.<id> in the same directory as job->path (works up to full 255-byte NAME_MAX, never ENAMETOOLONG or EXDEV).
+	  • After rename, open parent directory (O_RDONLY | O_DIRECTORY | O_CLOEXEC) and fsync(dir_fd) (ignoring EINVAL/EROFS/EBADF on filesystems like tmpfs/9p that disallow dir fsync, reporting real EIO).
+      • gm_pool_submit_fsync_x & exec_fsync:
+	  • Add alloc_job(gm_op_t op) setting job->fd = -1 for every job type (guaranteeing FD 0 / stdin is never closed by mistake).
+	  • On integer fd, call fcntl(raw_fd, F_DUPFD_CLOEXEC, 0) at submission time; if dup fails (e.g., EBADF), record job->err = errno so exec_fsync returns (err <kernel-error 'fsync EBADF ...>) cleanly
+	  (INV-E1). Close job->fd in exec_fsync, free_job, and gm_pool_begin_shutdown_x cancellation whenever job->op == GM_OP_FSYNC && job->fd >= 0.
+      • exec_getaddrinfo:
+	  • Separate error domains via job->flags (GM_ERR_KIND_ERRNO = 0, GM_ERR_KIND_GAI = 1): on EAI_SYSTEM, capture real errno immediately with GM_ERR_KIND_ERRNO; on other EAI_*, store rc with
+	  GM_ERR_KIND_GAI + gai_strerror(rc); on internal ENOMEM, store ENOMEM with GM_ERR_KIND_ERRNO. In gm_pool_poll_x / pool.scm, format GM_ERR_KIND_GAI with its gai_strerror string and GM_ERR_KIND_ERRNO
+	  via errno->kernel-error.
+
+  5. Finding #15 Item 3: Strict Warning-as-Error Per-Module .go Compilation
+      • Add a tiny tools/compile-go.scm (~45 SLOC) using (system base compile) compile-file with (parameterize ((current-warning-port wport)) ...) (identical warning flags and zero-warning gate as
+      tools/bundle-go.scm, plus atomic <out>.tmp.<pid> -> rename-file and immune to Guile 4.0 Whippet's stderr deprecation notice).
+      • Wire Makefile's $(CCACHE_DIR)/%.go recipe to tools/compile-go.scm.
+
+  ──────
+  3. Proposed File-by-File Changes
+
+  1. **scm/guixmacs/contracts.scm**: All 6 fixes from Finding #13 (export wire-unknown-version too).
+  2. **c/kernel/pool.c** & **scm/guixmacs/kernel/pool.scm**: All 4 fixes from Finding #14 (alloc_job, exec_read_file, atomic exec_write_file, dup'd fsync, exec_getaddrinfo).
+  3. [NEW] tools/compile-go.scm & **Makefile**: Strict warning-as-error atomic per-module .go compiler (Finding #15 item 3).
+  4. **SPEC.md**: Mark Medium-severity pass (#12, #13, #14, #15) resolved in §7.
+  ──────
+	4. Verification Plan (Both Cell 1 Guile 3.0.11 & Cell 2 Guile 4.0 Whippet)
+
+  1. Build & Static Gates:
+      • make clean && make -j$(nproc) all CC=gcc passes with 0 C11 or Guile warnings on both cells (INV-B3).
+      • nm -u build/libguixmacs-kernel.so confirms 0 forbidden upcalls (INV-C1).
+      • Verify tools/compile-go.scm fails non-zero and leaves no .go/.tmp artifact when compiling a scratch .scm with an unbound variable or unused variable warning.
+  2. Finding #12 & #13 Suite (test_medium_pass.scm):
+      • #12 regression: (result-unwrap-or 42 #f) and contract errors satisfy (error? e), (assertion-failure? e), (exception-with-message? e).
+      • #13.1:	Two separate compiled modules defining identically named (define-contract renderer ...) do not collide; importing with #:prefix a: and #:select ((renderer . c-ren)) enforces compile-time
+      syntax-violation on missing op, unknown op, and arity mismatch.
+      • #13.2:	implements? rejects a same-named contract from another module (#f) and accepts only the exact <gm-contract> identity with valid arities.
+      • #13.3: Both compiled and interpreted lambda* (#:optional / #:key), case-lambda, and variadic implementations pass valid arities and reject mismatched arities (including multi-clause case-lambda
+      coverage	for 1+).
+      • #13.4–13.6: wire-encode rejects unknown/misspelled field paht and duplicate fields (err errno 22) while wire-decode tolerates extra unknown fields; wire-decode rejects negative version -1, supports
+      #:strict-version? #t and #:min-version/#:max-version, and preserves version in wire-unknown-version; define-wire-schema fails at compile time on duplicate tags, duplicate fields, and non-boolean req?.
+  3. Finding #14 Suite (test_medium_pass.scm, under run-fibers #:parallelism 4):
+      • #14.1:	io-read-file with	#:max-bytes 0 succeeds (#vu8()) on empty file and returns EFBIG on 1-byte file; exact boundary size == max_bytes succeeds and size == max_bytes + 1 returns EFBIG; default
+      #:max-bytes #f reads normal files cleanly.
+      • #14.2: Atomic io-write-file preserves 0755 executable mode and 0600 private mode (verified via io-stat), succeeds on a 240-byte filename (no ENAMETOOLONG), leaves zero .gm.tmp.* files behind, and
+      works on new files with umask.
+      • #14.3: Submit io-fsync on an open raw integer FD and immediately close the original FD on the calling fiber (plus repeat under load and on stop-io-pool! cancellation): succeeds cleanly with zero EBADF
+	race, zero FD leaks in /proc/self/fd, and stdin (FD 0) remains open; invalid closed FD returns (err <kernel-error 'fsync EBADF ...>).
+      • #14.4: io-getaddrinfo on an unresolvable host returns negative EAI_* with non-empty gai_strerror message; valid "127.0.0.1" resolves cleanly.
+  4. Finding #15 & Cold-Boot Smoke:
+      • ./build/guixmacs --boot-probe=verbose exits 0 on both cells, and a deliberate runtime exception inside a core.go module still reports authentic guixmacs/<file>.scm:line:col in its backtrace.
+
+  ──────
+	5. Pitfalls / Re-plan Triggers
+
+  • (eval-when (expand load eval) (define ...)) strict warnings: Verify compiling modules using define-contract / define-implementation triggers zero -Wunused-variable or -Wshadowed-toplevel warnings under
+  both tools/compile-go.scm and tools/bundle-go.scm on both Guile 3.0.11 and Guile 4.0 Whippet.
+  • Directory fsync on WSL2 / tmpfs: Guard parent-directory fsync in atomic exec_write_file against EINVAL/EROFS/EBADF so tests in /tmp never spuriously fail.
+  • FD 0 safety in pool.c: Every job allocation must go through alloc_job (job->fd = -1) and FD teardown must gate on job->op == GM_OP_FSYNC && job->fd >= 0.
+
+***** Changes Made
+
+  • **scm/guixmacs/contracts.scm** (Finding #13):
+      • #13.1: Defined <gm-contract> inside (eval-when (expand load eval) ...) and made define-contract bind the <gm-contract> record at (expand load eval) time. define-implementation resolves #'contract-name
+      via (system syntax) (syntax-local-binding + syntax-module + module-variable), eliminating unqualified-symbol collisions and #:prefix / #:select compile-time bypasses (and catching non-contract bindings
+      at compile time).
+      • #13.2: Hardened implements? to verify exact <gm-contract> record identity (eq?), full operation coverage, and arity satisfaction.
+      • #13.3: Added contravariant compile-time arity-spec-satisfies? and runtime proc-satisfies-arity? (using lazy #:autoload on (system vm program) and (system vm debug) to preserve INV-B5 cold boot),
+      supporting compiled and interpreted lambda, lambda* (#:optional / #:key), variadic lambda, and multi-clause case-lambda coverage.
+      • #13.4–#13.6: Hardened define-wire-schema (rejecting non-identifier names, duplicate tags, duplicate fields, and non-boolean req? at compile time), made wire-encode reject unknown/misspelled fields and
+      duplicate field keys while keeping wire-decode tolerant of unknown extra fields, rejected negative frame versions in wire-decode, added optional #:strict-version? / #:min-version / #:max-version, and
+      preserved frame version via optional make-wire-unknown arg + exported wire-unknown-version.
+  • **c/kernel/pool.c** & **scm/guixmacs/kernel/pool.scm** (Finding #14):
+      • Added alloc_job(gm_op_t) initializing job->fd = -1 for all job types so FD 0 (stdin) is never accidentally closed on teardown.
+	• #14.1 (exec_read_file & io-read-file): Added GM_READ_FLAG_HAS_LIMIT and changed io-read-file default from #:max-bytes 0 to #:max-bytes #f (64 MiB default) so #:max-bytes 0 enforces a genuine 0-byte
+      limit; guarded cap * 2 against SIZE_MAX / 2 overflow and clamped max_bytes > SIZE_MAX.
+      • #14.2 (exec_write_file): Preserved existing regular-file mode via 0600 temp + fchmod(fd, st_mode & 0777) (using 0666 for new files so the kernel applies umask race-free), switched to short fixed-
+      length temp basenames <parent>/.gm.tmp.<pid>.<id> (avoiding ENAMETOOLONG up to full 255-byte NAME_MAX), and added parent-directory fsync after rename (tolerating EINVAL/EROFS/EBADF).
+      • #14.3 (gm_pool_submit_fsync_x & exec_fsync): Dup'd raw integer FDs via fcntl(raw_fd, F_DUPFD_CLOEXEC, 0) at submission time and closed the dup'd FD cleanly across completion, free_job, and
+      gm_pool_begin_shutdown_x cancellation.
+      • #14.4 (exec_getaddrinfo, gm_pool_poll_x, poll-result->result): Separated GM_ERR_KIND_GAI vs GM_ERR_KIND_ERRNO, preserved real errno on EAI_SYSTEM and ENOMEM, and guarded strdup(gai_strerror(rc)).
+  • **tools/compile-go.scm** (new) & **Makefile:138-147** (Finding #15 item 3):
+      • Added a strict warning-as-error atomic per-module .go compiler capturing (current-warning-port) (matching tools/bundle-go.scm's warning flags and immune to Guile 4.0 Whippet's stderr deprecation
+      footer) and wired $(CCACHE_DIR)/%.go to it.
+  • **SPEC.md:72**: Marked the Medium-severity pass (#12–#15) resolved in §7.
+
+Verification Results
+
+Ran ~/.gemini/antigravity-cli/brain/4b7bc1bb-f6ce-4c13-b834-497139fd0b01/scratch/verify_medium_cell.sh and ~/.gemini/antigravity-cli/brain/4b7bc1bb-f6ce-4c13-b834-497139fd0b01/scratch/test_medium_pass.scm on both cells:
+
+  • Cell 1 (guix shell -L guix -D guixmacs, Guile 3.0.11 / BDW-GC):
+      • make clean && make -j24 all CC=gcc: 0 C11 / Guile warnings; INV-C1: 0 forbidden upcalls.
+	• tools/compile-go.scm: rejected unused-variable warning non-zero and cleaned up temp artifacts.
+	• Cross-module compiled contract tests (#:prefix, #:select, spoofing rejection, compiled case-lambda/lambda*, compile-time syntax-violation): all passed.
+	• In-process suite (#12, #13.3–#13.6, #14.1–#14.4): 38/38 passed, 0 failed.
+	• --boot-probe=verbose exited 0; core.go backtrace reported authentic In guixmacs/result.scm:....
+- Cell 2 (guix shell -L guix -D guixmacs-whippet, Guile 4.0 / Whippet):
+  - make clean && make -j24 all CC=gcc: 0 C11 / Guile warnings; INV-C1: 0 forbidden upcalls.
+  - tools/compile-go.scm, cross-module compiled contract tests, and compile-time syntax-violation checks: all passed.
+  - In-process suite (#12, #13.3–#13.6, #14.1–#14.4): 38/38 passed, 0 failed.
+  - --boot-probe=verbose exited 0; core.go backtrace reported authentic In guixmacs/result.scm:....
+
 *** Low-Severity / Spec & Exit-Gate Drift
 
 **** 1. Cold VM boot latency on Whippet currently exceeds the <20 ms M0 gate (measured live):
-      • Bare guile-3.0: 9.72 ms median; bare guile-whippet: 14.07 ms median.
-      • ./build/guixmacs --version (no core.go): 19.49 ms median; ./build/guixmacs --boot-probe (with 1.06 MB core.go): 24.06 ms median (18.43 ms min). Worth checking both with Guix etc/ld.so.cache installed
-      and on Cell 1 (Guile 3.0.11), and profiling whether eager module imports in core.go (e.g., (srfi srfi-13), (rnrs bytevectors)) can be trimmed or deferred.
+- Bare guile-3.0: 9.72 ms median; bare guile-whippet: 14.07 ms median.
+- ./build/guixmacs --version (no core.go): 19.49 ms median; ./build/guixmacs --boot-probe (with 1.06 MB core.go): 24.06 ms median (18.43 ms min). Worth checking both with Guix etc/ld.so.cache installed and on Cell 1 (Guile 3.0.11), and profiling whether eager module imports in core.go (e.g., (srfi srfi-13), (rnrs bytevectors)) can be trimmed or deferred.
 **** 2. Non-generational Whippet vs docs: guix/guixmacs/packages/guile-whippet.scm:46-53 builds --with-gc=stack-conservative-parallel-mmc (non-generational, #:tests? #f), whereas README.md:9 still claims "generational MMC".
 **** 3. Hardcoded errno literals & minor edge cases:
-	• Magic errno numbers 22 (scm/guixmacs/contracts.scm:311), 9 (scm/guixmacs/kernel/reactor.scm:63), 125 (scm/guixmacs/kernel/pool.scm:34) — export GM_EBADF / GM_EINVAL / GM_ECANCELED from C <errno.h>
-      instead.
-	• c/kernel/kernel.c:37: gm_bytevector_slice hardcodes arg position 2 (wrong for gm-pool-submit-write-file!, where bv is arg 3).
-	• c/kernel/kernel.c:101-102: -code UB when code == INT_MIN.
-	• c/kernel/pty.c:404-405: xpix/ypix silently truncate values > 65535 instead of bounds checking.
-	• scm/guixmacs/result.scm:137: result-match accepts empty bodies (body1 ...) and doesn't validate var1/var2 are identifiers.
-	• scm/guixmacs/kernel/pty.scm:146-167: pty-wait uses a 1–10 ms sleep-polling loop instead of SIGCHLD/pidfd, and pty-read-all has no #:max-bytes cap.
-	• scm/guixmacs/env.scm:63-69: /proc/version substring "microsoft"/"wsl" can false-positive on Azure Linux kernels; /proc/sys/kernel/osrelease is tighter. Also missing monotonic-clock helpers and continuation-barrier predicate mentioned in liturature.org:123.
-	• Makefile:162-163 references tests/bench-boot.scm, which isn't listed in liturature.org:131-136's Component 5 file list.
-      • SLOC & Git: c/kernel/ is 1,878 lines (target ~650), c/launcher/main.c is 186 lines (target ~95), scm/guixmacs/ is 1,579 lines (target ~1,200); repo still has 0 commits on main.
+- Magic errno numbers 22 (scm/guixmacs/contracts.scm:311), 9 (scm/guixmacs/kernel/reactor.scm:63), 125 (scm/guixmacs/kernel/pool.scm:34) — export GM_EBADF / GM_EINVAL / GM_ECANCELED from C <errno.h> instead.
+- c/kernel/kernel.c:37: gm_bytevector_slice hardcodes arg position 2 (wrong for gm-pool-submit-write-file!, where bv is arg 3).
+- c/kernel/kernel.c:101-102: -code UB when code == INT_MIN.
+- c/kernel/pty.c:404-405: xpix/ypix silently truncate values > 65535 instead of bounds checking.
+- scm/guixmacs/result.scm:137: result-match accepts empty bodies (body1 ...) and doesn't validate var1/var2 are identifiers.
+- scm/guixmacs/kernel/pty.scm:146-167: pty-wait uses a 1–10 ms sleep-polling loop instead of SIGCHLD/pidfd, and pty-read-all has no #:max-bytes cap.
+- scm/guixmacs/env.scm:63-69: /proc/version substring "microsoft"/"wsl" can false-positive on Azure Linux kernels; /proc/sys/kernel/osrelease is tighter. Also missing monotonic-clock helpers and continuation-barrier predicate mentioned in liturature.org:123.
+- Makefile:162-163 references tests/bench-boot.scm, which isn't listed in liturature.org:131-136's Component 5 file list.
+- SLOC & Git: c/kernel/ is 1,878 lines (target ~650), c/launcher/main.c is 186 lines (target ~95), scm/guixmacs/ is 1,579 lines (target ~1,200); repo still has 0 commits on main.
 
   ──────
-  Recommended Fix Order Before Component 5
+Recommended Fix Order Before Component 5
 
-  1. P0 (Correctness & Deadlocks): Fix close-fdes / Fibers fdes-finalizer integration (#1), io-stat field order (#2), <io-pool> exception safety + non-UTF-8 readdir + scm_dynwind (#3), EINTR retry loops (#4), and C11 foreign-object scm_remember_upto_here_1 / atomic teardown / gm_pool_submit_write_file_x ordering (#5).
-  2. P1 (Concurrency, PTY, Signals & Build): Add CML operations + atomic-box close to reactor.scm and simplify pool.scm shutdown (#6, #7), fix pty.c child FD hygiene / #:cwd resolution / reaping / PID reuse / pty-write-all bounds (#8), fix signalfd signal masking in main.c + worker pool threads (#9), and fix Makefile parallel .go deps + guixmacs.scm / tree-sitter.scm Guix edge cases (#10, #11).
-  3. P2 (API Polish before Tests Lock In Behavior): Make all raised exceptions inherit &error/&assertion (#12), tighten contracts.scm / wire-encode / wire-decode (#13), harden pool.c I/O edge cases (#14), and preserve real file/line info in bundle-go.scm (#15).
+1. P0 (Correctness & Deadlocks): Fix close-fdes / Fibers fdes-finalizer integration (#1), io-stat field order (#2), <io-pool> exception safety + non-UTF-8 readdir + scm_dynwind (#3), EINTR retry loops (#4), and C11 foreign-object scm_remember_upto_here_1 / atomic teardown / gm_pool_submit_write_file_x ordering (#5).
+2. P1 (Concurrency, PTY, Signals & Build): Add CML operations + atomic-box close to reactor.scm and simplify pool.scm shutdown (#6, #7), fix pty.c child FD hygiene / #:cwd resolution / reaping / PID reuse / pty-write-all bounds (#8), fix signalfd signal masking in main.c + worker pool threads (#9), and fix Makefile parallel .go deps + guixmacs.scm / tree-sitter.scm Guix edge cases (#10, #11).
+3. P2 (API Polish before Tests Lock In Behavior): Make all raised exceptions inherit &error/&assertion (#12), tighten contracts.scm / wire-encode / wire-decode (#13), harden pool.c I/O edge cases (#14), and preserve real file/line info in bundle-go.scm (#15).
+***** Summary of Changes
 
+  • POSIX errno constants from <errno.h> (removed hardcoded magic numbers):
+		• c/kernel/kernel.c & scm/guixmacs/kernel/raw.scm: Defined and exported GM_EBADF, GM_EINVAL, GM_ECANCELED, GM_EFBIG, GM_ENOENT, GM_EACCES, GM_ESRCH, and GM_EMFILE.
+	• scm/guixmacs/contracts.scm: Imported GM_EINVAL from (guixmacs kernel raw) and replaced all hardcoded 22 literals.
+	• scm/guixmacs/kernel/reactor.scm: Replaced %ebadf (9) with GM_EBADF.
+	• scm/guixmacs/kernel/pool.scm: Replaced %ecanceled (125) with GM_ECANCELED.
+	• scm/guixmacs/kernel/pty.scm: Replaced %pty-ebadf (9) with GM_EBADF.
+  • PTY resize bounds & bounded pty-read-all:
+	• c/kernel/pty.c: Added [0, 65535] bounds checks (scm_out_of_range) on xpix and ypix in gm_pty_resize_x.
+	• scm/guixmacs/kernel/pty.scm: Added exact-integer validation in pty-resize! (rows/cols in [1, 65535], xpixels/ypixels in [0, 65535]) raising compound &assertion (raise-assertion-error); added optional
+      #:max-bytes cap and argument validation to pty-read-all, returning (err (errno->kernel-error 'pty-read-all GM_EFBIG)) when output exceeds max-bytes (including #:max-bytes 0).
+  • result-match macro hardening:
+	• scm/guixmacs/result.scm: Required non-empty clause bodies and validated that ok/err bindings are identifiers (identifier?), reporting a syntax-violation on malformed forms.
+  • env.scm startup & runtime helpers:
+	• scm/guixmacs/env.scm: Removed eager (srfi srfi-13) and (ice-9 textual-ports) imports, tightened wsl2? to inspect /proc/sys/kernel/osrelease ("wsl" / "microsoft-standard"), and added/exported
+      monotonic-ns, monotonic-ms, monotonic-seconds, and continuation-barrier-error?.
+	• Docs:
+	• README.md & SPEC.md: Updated Whippet GC wording ("wip-whippet parallel moving MMC") and marked the Low-severity pass resolved in SPEC.md §7.
+
+
+  Verification Results
+
+  Ran make clean && make -j$(nproc) all CC=gcc, static checks (build/scm-deps.mk, INV-C1, zero magic errnos, (guixmacs env) module imports), the 52-check Low-severity test suite, and 15-run cold-boot --boot-
+	probe wall-clock timings on both cells:
+
+   Matrix Cell             	  │ Build Warnings (C11 / Guile) │ INV-C1 Upcalls │ Low-Pass Suite      │ (guixmacs env) uses                                        │ --boot-probe 15-run (min / median / max)
+  ────────────────────────────────┼──────────────────────────────┼────────────────┼─────────────────────┼────────────────────────────────────────────────────────────┼──────────────────────────────────────────
+   Cell 1 (guixmacs, Guile 3.0.11 │ 0 / 0			 │ 0		  │ 52 passed, 0 failed │ (guile) (srfi srfi-9) (ice-9 exceptions) (guixmacs kernel  │ 18.59 / 20.41 / 25.22 ms
+   / BDW-GC)                      │                              │		  │			│ raw) (srfi-13=#f, textual-ports=#f)                        │
+   Cell 2 (guixmacs-whippet,      │ 0 / 0			 │ 0		  │ 52 passed, 0 failed │ (guile) (srfi srfi-9) (ice-9 exceptions) (guixmacs kernel  │ 21.19 / 34.21 / 64.51 ms
+   Guile 4.0 / Whippet)           │                              │		  │			│ raw)                                                       │
+
+** Component 4: Verification & Exit-Gate Harness
+*** 1. Files to Create & Update
+   1. [NEW] tests/test-static-invariants.sh — Static source & binary ELF invariant enforcer.
+   2. [NEW] tests/test-treesitter-smoke.c — Pure-C11 Tree-sitter runtime + Scheme/C grammar smoke, incremental edit, and query test.
+   3. [NEW] tests/test-kernel.scm — Comprehensive SRFI-64 unit suite covering every kernel primitive, ADT, contract, UTF-8/<os-path>, and hardening regression.
+   4. [NEW] tests/test-fibers-stress.scm — 100,000+ concurrent Fiber turns (#:hz 100) mixing all subsystems under GC and multi-core pressure, failing on any continuation-barrier error.
+   5. [NEW] tests/bench-boot.scm — Cold-boot --boot-probe latency harness (already wired into Makefile:192-193's bench-boot target).
+   6. [NEW] tools/verify-m0.sh — End-to-end Milestone 0 exit-gate runner across both Guile matrix cells (in-tree + reproducible guix build store outputs).
+   7. **[EDIT] Makefile** — Two small build-wiring improvements so make check works seamlessly in both guix shell and guix build.
+  ──────
+*** 2. Detailed Design per Component
+   2.1 tests/test-static-invariants.sh
+       Invoked as bash tests/test-static-invariants.sh <kernel-lib> [launcher-bin] (defaults [launcher-bin] to sibling guixmacs if present). Uses only POSIX tools present in Guix gnu-build-system (awk, grep, nm, readelf — never ldd or Python).
+       - Comment-stripped C11 source scans (c/kernel/*.[ch]) (strips /* ... */ and // ... comments via awk first so doc comments like c/kernel/kernel.h:5 never cause false positives):
+       - INV-C1: Zero calls/references to scm_call_*, scm_apply*, scm_eval*, scm_primitive_eval*, scm_c_eval_string*, scm_with_guile, scm_i_with_guile.
+       - INV-C3: Zero SCM fields inside any struct { ... } or union { ... } block (brace-depth awk scanner).
+       - INV-U1: Zero scm_from_utf8_string / scm_from_utf8_stringn occurrences outside c/kernel/utf8.c.
+       Scheme & Guix channel static scans:
+       - INV-F1: Zero dynamic-wind calls in scm/guixmacs/**/*.scm.
+       - INV-B5: Zero eager #:use-module (fibers or #:use-module (system repl imports in scm/guixmacs/**/*.scm (strictly #:autoload).
+       - INV-B2: Zero (gnu packages tree-sitter) imports in guix/guixmacs/packages/*.scm.
+       Binary ELF symbol & DT_NEEDED / RUNPATH checks:
+       - INV-C1: nm -u <kernel-lib> has 0 undefined references to forbidden upcalls.
+       - DT_NEEDED purity on <kernel-lib> via readelf -d: every NEEDED entry must match the strict whitelist (libguile-*.so.*, libgc.so.*, libc.so.*, libpthread.so.*, libdl.so.*, libm.so.*, libgcc_s.so.*, ld-linux-*.so.*) and zero blocklisted libraries (libicu*, libstdc++*, libpython*, libwebkit*, libgtk*, libX11*, libwayland*, libnode*, libv8*, librust*).
+       - On <launcher-bin> (when present): verifies libguixmacs-kernel.so and libtree-sitter.so.* appear in DT_NEEDED, zero blocklisted libraries, and RPATH/RUNPATH never leaks an in-tree build directory.
+**** Changes
+
+  • **tests/test-static-invariants.sh**: POSIX-only (awk, grep, nm, readelf, find) static invariant suite enforcing 8 checks:
+	1.	INV-C1 (source): 0 C-to-Scheme upcalls in c/kernel/*.[ch] (comment- and string-stripped).
+      2. INV-C3 (source): 0 SCM fields inside C struct/union definitions in c/kernel/*.[ch] (brace-depth tokenizer avoiding false positives on functions returning struct *).
+	3. INV-U1 (source): 0 scm_from_utf8_string* calls in c/kernel/*.[ch] outside c/kernel/utf8.c.
+      4. INV-B5 (source): 0 eager #:use-module (fibers ...) or (system repl ...) imports in scm/guixmacs/**/*.scm (comment- and string-stripped).
+      5. INV-B2 (source): 0 (gnu packages tree-sitter) references in guix/guixmacs/packages/*.scm.
+      6. INV-C1 (binary): 0 undefined forbidden Guile upcall symbols via nm -u on libguixmacs-kernel.so.
+      7. DT_NEEDED & RUNPATH purity on libguixmacs-kernel.so via readelf -d (strict whitelist, forbidden library blocklist, zero build/ path leak).
+	8. DT_NEEDED & RUNPATH purity on build/guixmacs (verifies libguixmacs-kernel.so and libtree-sitter.so.* are present, whitelist/blocklist clean, zero build/ path leak).
+  • **Makefile:180-181**: Updated check-invariants to depend on and pass both $(KERNEL_LIB) and $(LAUNCHER_BIN).
+
+  Verification Results
+
+  • Cell 1 (guixmacs, Guile 3.0.11 / BDW-GC): make clean && make -j$(nproc) all CC=gcc && make check-invariants CC=gcc — 8 passed, 0 failed (libguixmacs-kernel.so: libguile-3.0.so.1 libgc.so.1 libgcc_s.so.1
+  libc.so.6; build/guixmacs: libguixmacs-kernel.so libguile-3.0.so.1 libgc.so.1 libtree-sitter.so.0.25 libc.so.6).
+  • Cell 2 (guixmacs-whippet, Guile 4.0 / Whippet): make clean && make -j$(nproc) all CC=gcc && make check-invariants CC=gcc — 8 passed, 0 failed (libguixmacs-kernel.so: libguile-4.0.so.0 libgcc_s.so.1 libc.
+  so.6; build/guixmacs: libguixmacs-kernel.so libguile-4.0.so.0 libtree-sitter.so.0.25 libc.so.6).
+  • Negative & edge-case self-tests: 9 passed, 0 failed (verified synthetic violations for Checks 1–6 all fail loudly, and confirmed 0 false positives on struct * functions, comments, and string literals).
+
+*** 2.2 tests/test-treesitter-smoke.c
+  Compiled with BASE_CFLAGS (-std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow) against libtree-sitter and -ldl.
+  • Grammar discovery: Searches colon-separated TS_GRAMMAR_PATHS (passed by guix build), falling back to $GUIX_ENVIRONMENT/lib/tree-sitter (in guix shell), then default dlopen search path.
+  • -Wpedantic safe dlsym: Uses memcpy(&lang_fn, &sym, sizeof(lang_fn)) with _Static_assert instead of casting void * directly to a function pointer.
+  • Verification for both libtree-sitter-scheme.so (tree_sitter_scheme) and libtree-sitter-c.so (tree_sitter_c):
+      • ts_parser_set_language succeeds and ABI version is within [TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION, TREE_SITTER_LANGUAGE_VERSION].
+	• Parses non-trivial Scheme (including UTF-8 λ identifier/comment) and C11 inputs: asserts !ts_node_has_error(root), expected root node types ("program" / "translation_unit"), non-zero named child count,
+	and non-empty ts_node_string.
+	• Incremental re-parse: Applies ts_tree_edit + ts_parser_parse_string(parser, old_tree, ...) + ts_tree_get_changed_ranges, verifying error-free incremental update.
+	• Query execution: Compiles and executes a TSQuery (ts_query_new + ts_query_cursor_exec + ts_query_cursor_next_match) verifying matches on both Scheme and C ASTs.
+	• Clean teardown of cursors, queries, trees, parser, and dlopen handles (closing handles only after deleting parser/trees/queries).
+**** Changes
+
+  • **tests/test-treesitter-smoke.c**: Pure-C11 (-std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow) smoke test for libtree-sitter-runtime.so, libtree-sitter-scheme.so, and libtree-sitter-c.so:
+      • Searches colon-separated TS_GRAMMAR_PATHS, falling back to $GUIX_ENVIRONMENT/lib/tree-sitter and bare dlopen, using memcpy + _Static_assert for -Wpedantic-clean dlsym.
+	• Verifies ABI version range, full parse (including UTF-8 λ in Scheme), incremental ts_tree_edit + re-parse + ts_tree_get_changed_ranges, TSQuery compilation & match execution, and malformed syntax
+	error detection (ts_node_has_error).
+  • **Makefile:34**: Defaulted TS_GRAMMAR_PATHS ?= $(if $(GUIX_ENVIRONMENT),$(GUIX_ENVIRONMENT)/lib/tree-sitter) so make check-treesitter works directly in guix shell while guix build continues to pass
+  explicit store paths.
+
+  Verification Results
+
+  • Cell 1 (guixmacs, Guile 3.0.11 / BDW-GC): make clean && make -j$(nproc) all CC=gcc && make check-invariants check-treesitter CC=gcc — 0 warnings, 8/8 static invariants, 2/2 Tree-sitter grammars (scheme:
+  abi=14, root=program, children=3, changed_ranges=1, query_matches=8; c: abi=15, root=translation_unit, children=2, changed_ranges=1, query_matches=2). Verified TS_GRAMMAR_PATHS="" fallback, colon-separated
+  multi-dir TS_GRAMMAR_PATHS with GUIX_ENVIRONMENT unset, and clean DT_NEEDED (libtree-sitter.so.0.25, libgcc_s.so.1, libc.so.6).
+  • Cell 2 (guixmacs-whippet, Guile 4.0 / Whippet): make clean && make -j$(nproc) all CC=gcc && make check-invariants check-treesitter CC=gcc — 0 warnings, 8/8 static invariants, 2/2 Tree-sitter grammars
+  passed identically.
+
+*** 2.3 tests/test-kernel.scm (SRFI-64 Unit Suite)
+
+  • Uses built-in (srfi srfi-64) with test-log-to-file set to #f (avoids polluting the repo with *.log files) and explicitly exits 1 if (+ (test-runner-fail-count r) (test-runner-xpass-count r)) > 0.
+  • Creates a PID-unique temp directory under (or (getenv "TMPDIR") "/tmp") cleaned via with-exception-handler #:unwind? #t (parallel make -j check and Guix sandbox safe).
+  • 10 test groups:
+      1. result & Error Taxonomy (INV-E1, INV-E2, INV-E3): ok/err combinators, result-unwrap! (&guixmacs-kernel-error), raise-assertion-error (error? + assertion-failure? + exception-with-message?), result-
+      match (both clause orders + expand-time rejection of empty bodies and non-identifier bindings), and all 8 GM_E* POSIX constants.
+      2. utf8 & <os-path> (INV-U1, INV-U2, INV-U3): utf8-valid?, utf8-scan-prefix (embedded 0x00, overlongs, surrogates, slice relative offsets), maximal-subpart U+FFFD lossy decode, strict <utf8-error>
+      offset reporting, 1-byte streaming <utf8-decoder> chunks across 2/3/4-byte code points, immutable lossless non-UTF-8 <os-path>, NUL rejection, os-path-join/dirname/basename, raw-command-line-paths,
+      getenv-os-path.
+      3. env & core.go Source Locations (INV-B4, INV-B5): detect-runtime-env, format-runtime-summary, gc-backend/whippet?, monotonic-ns/ms/seconds, continuation-barrier-error?, module-uses of (guixmacs env)
+      excluding (srfi srfi-13) and (ice-9 textual-ports), and verifying compiled core.go procedures report authentic guixmacs/*.scm filenames (not core.go.combined.scm).
+      4. contracts & Wire Schemas: define-contract, define-implementation, implements? anti-spoofing, contravariant case-lambda/lambda* arity satisfaction, compile-time enforcement under #:prefix import,
+      define-wire-schema, wire-encode/wire-decode round-trip, default filling, unknown/typo field rejection (GM_EINVAL), version validation, <wire-unknown> preservation, and expand-time duplicate tag/field
+      rejection.
+      5. eventfd: signal/drain, cross-fiber await-event-signal, choice-operation non-loss (INV-F4: unselected eventfd retains its counter), double-close & GM_EBADF.
+      6. timerfd: one-shot and periodic timer-arm-ms! + await-timer, timer-disarm!, choice-operation cancellation (nack), closed timer GM_EBADF.
+      7. epoll (<fd-multiplexer>): non-blocking idle mux-poll-ready! returns (ok 0), mux-add!/mux-mod!/mux-del!, multi-FD await-mux-ready inspecting mux-ready-fd & mux-ready-events, closed mux GM_EBADF.
+      8. signalfd (INV-F5): call-with-signal-watcher for GM_SIGUSR1 and GM_SIGINT under #:parallelism 2 (verifying self-sent kill delivery + signal-info-signo/pid), plus forbidden signal rejection (SIGKILL,
+      SIGSTOP, SIGPWR, SIGXCPU, SIGSEGV -> GM_EINVAL) with intact mask rollback.
+      9. pty: Race-free stty size + live resize handshake (sh -c 'stty -echo; stty size; read _l; stty size', initial 24 80 -> pty-resize! 40 120 #:xpixels 960 #:ypixels 640 -> "go\n" -> 40 120), interactive
+      UTF-8 echo round-trip, pty-read-all #:max-bytes (exact, GM_EFBIG, 0 empty/non-empty), pty-wait exit 0, exit 42, pty-kill! SIGTERM ('signaled), pty-resize! Scheme & C bounds validation, closed GM_EBADF.
+      1. pool (all 6 core ops + io-sleep-us):
+         • io-write-file (regular, #:atomic? #t, mode preservation on 0755/0600, #:start/#:count, 240-byte long filename atomic write)
+         • io-read-file (full, exact #:max-bytes, overflow GM_EFBIG, #:max-bytes 0, missing GM_ENOENT)
+         • io-stat (regular/dir/symlink, #:follow-links? #t vs #f)
+         • io-readdir (including lossless non-UTF-8 <os-path> entry round-trip)
+	 • io-fsync (path target, open FD target, bad FD GM_EBADF)
+	 • io-getaddrinfo (offline numeric "127.0.0.1" #:service "80" for Guix build sandbox safety, plus invalid service returning gai_strerror error)
+	 • io-sleep-us, stop-io-pool! (#:drain? #t vs #f, idempotent double-stop, post-stop GM_ECANCELED).
+
+**** Plan:1. Harness Structure & Safety Rules
+
+  • SRFI-64 Clean Runner (no *.log pollution):
+      • Guile's (srfi srfi-64) does not export test-log-to-file, so build a custom runner on (test-runner-null) installed via (test-runner-factory ...).
+      • Callbacks print [GROUP] <name>, emit [FAIL] / [XPASS] diagnostics with (test-result-alist runner) to current-error-port, and print a final SRFI-64 summary: <pass> passed, <fail> failed, <xpass> xpass,
+      <skip> skipped line.
+      • Capture fail-count and xpass-count before (test-end "guixmacs-kernel") and explicitly call (exit (if (and (= fails 0) (= xpasses 0)) 0 1)).
+  • Two-phase execution & thread-safe SRFI-64:
+      • Phase A (outside Fibers): Groups 1–4 (result, utf8/<os-path>, env/core.go, contracts), plus negative checks verifying Fibers-only APIs (start-io-pool, await-fd-readable) raise compound &assertion when
+      called outside a scheduler (INV-E2).
+      • Phase B (inside (run-fibers ... #:hz 100 #:parallelism 2 #:drain? #t)): Groups 5–10 (eventfd, timerfd, epoll, signalfd, pty, pool). Re-bind (test-runner-current) via parameterize inside the run-fibers
+      main thunk and run all SRFI-64 assertions strictly from that main fiber (helper fibers communicate results back via Fibers channels) so SRFI-64 state is never mutated concurrently.
+  • Sandbox & Parallel-make check Hygiene:
+      • Create a PID-unique temp directory (string-append (or (getenv "TMPDIR") "/tmp") "/guixmacs-unit-" (number->string (getpid))) and delete it recursively via with-exception-handler #:unwind? #t (no
+      dynamic-wind inside Fibers).
+      • Use sh via PATH (for PTY tests) and offline numeric "127.0.0.1" (for io-getaddrinfo) so tests pass inside network-isolated Guix build containers as well as guix shell.
+  • Shared test helpers:
+      • (raises-assertion? thunk) — returns #t iff thunk raises an exception satisfying (and (error? ex) (assertion-failure? ex) (exception-with-message? ex)) (INV-E2).
+      • (raises-syntax-error? thunk) — verifies compile/expand-time syntax-violation rejection.
+      • (ok-val res) / (err-errno res) — concise assertions on <gm-ok> / <gm-err> / <kernel-error>.
+  ──────
+  2. Planned Test Groups (10 Groups, ~110–130 SRFI-64 Assertions)
+
+  1. result & Error Taxonomy (INV-E1, INV-E2, INV-E3)
+      • ok, err, result?, result-map, result-map-err, result-and-then, result-or-else, result-unwrap-or.
+	• result-unwrap! on (ok v) and on (err <kernel-error>) (verifies compound &guixmacs-kernel-error + error? + exception-with-message? + guixmacs-kernel-error-detail).
+      • raise-assertion-error satisfies raises-assertion? (including validation errors from result-unwrap-or, result-map, etc.).
+      • result-match: both clause orders (ok/err and err/ok), multi-expression bodies, plus expand-time rejection of empty clause bodies and non-identifier binding patterns.
+	• errno->kernel-error (positive and negative inputs), format-kernel-error, and all 8 exported GM_E* POSIX constants (GM_EBADF, GM_EINVAL, GM_ECANCELED, GM_EFBIG, GM_ENOENT, GM_EACCES, GM_ESRCH,
+      GM_EMFILE).
+  2. utf8 & Lossless <os-path> (INV-U1, INV-U2, INV-U3)
+      • utf8-valid? and utf8-scan-prefix (positional optional start/count): ASCII, multi-byte UTF-8 ("λ🚀"), embedded 0x00 preserved, overlong encodings (#vu8(#xC0 #xAF)), UTF-16 surrogates (#vu8(#xED #xA0
+      #x80)), > U+10FFFF (#vu8(#xF4 #x90 #x80 #x80)), and relative slice offsets.
+      • utf8->string-lossy (Unicode §3.9 maximal-subpart U+FFFD replacement, e.g., #vu8(#xE0 #xA0 #x41) -> "\ufffdA").
+      • utf8->string-strict: (ok str) on valid bytes and (err <utf8-error>) with exact relative byte offset on invalid bytes.
+      • Streaming <utf8-decoder>: feed 1 byte at a time across 2-, 3-, and 4-byte code points ("aλ€🚀z") in both 'lossy and 'strict modes; verify utf8-decoder-pending-count, utf8-decoder-finish! on trailing
+      truncated sequence ("\ufffd" in 'lossy, (err <utf8-error>) with exact stream offset in 'strict), and post-finish &assertion rejection.
+      • <os-path>: lossless non-UTF-8 raw bytes (#vu8(47 116 109 112 47 255 128)), os-path-utf8? => #f, os-path->string returns (err <utf8-error>) (and (ok str) for UTF-8 paths), os-path->display-string uses
+      U+FFFD, immutability (mutating source or returned os-path-bytes does not mutate <os-path>), embedded NUL rejection (raises-assertion?), os-path-join/dirname/basename/os-path=?, raw-command-line-paths,
+      and getenv-os-path.
+  3. env & core.go Source-Location Fidelity (INV-B4, INV-B5)
+      • detect-runtime-env, runtime-env?, runtime-env-kernel-abi = 1, gc-backend matches (if (whippet?) 'whippet 'bdw-gc), format-runtime-summary returns non-empty string, wsl2?/wslg? return booleans, wsl-9p-
+      path? checks "/mnt/c/foo" vs "/tmp/foo".
+      • monotonic-ns (exact positive integer, non-decreasing), monotonic-ms, monotonic-seconds.
+      • continuation-barrier-error? true on mixed-case barrier message exception, false on unrelated message or non-exception.
+      • module-uses of (guixmacs env) contains neither (srfi srfi-13) nor (ice-9 textual-ports).
+      • core.go source location (INV-B4): via (system vm program) (program-source result-unwrap-or 0), verify filename is "guixmacs/result.scm" (never "core.go.combined.scm").
+  4. contracts & Wire Schemas
+      • define-contract, define-implementation, implements?, contract-ref, contract-invoke.
+      • Anti-spoofing: two distinct contracts with the same symbol name in separate test modules do not clobber each other, and (implements? impl-a contract-b) is #f.
+      • Contravariant arity satisfaction via make-implementation: case-lambda, optional lambda*, and rest-arg lambda satisfy fixed required arity, while too-narrow arity raises &assertion.
+      • Compile-time enforcement across #:prefix import: importing a contract with #:prefix r: still enforces missing/unknown/wrong-arity operations at expand time.
+      • define-wire-schema / wire-encode / wire-decode:
+	  • Valid round-trip + default field population.
+	  • Unknown/typo field rejected with GM_EINVAL, duplicate field rejected with GM_EINVAL, missing required field rejected with GM_EINVAL.
+	  • wire-decode: unknown tag returns (ok <wire-unknown>) preserving wire-unknown-version, negative version rejected, #:strict-version? #t and #:min-version/#:max-version enforced.
+	  • Expand-time rejection of duplicate tags, duplicate fields, and negative schema version.
+
+  5. eventfd (Fibers CML)
+      • call-with-event-signal, event-signal!, event-signal-drain! (accumulated delta), cross-fiber await-event-signal.
+      • INV-F4 choice-operation non-loss: signal two eventfds ev1 and ev2, perform (choice-operation (event-signal-operation ev1) (event-signal-operation ev2)), verify one was consumed and the unselected
+      eventfd still has its unread counter intact when drained.
+      • Double-close safety (close-event-signal! twice) and post-close event-signal!/event-signal-drain! returning GM_EBADF.
+  6. timerfd (Fibers CML)
+      • call-with-monotonic-timer, one-shot timer-arm-ms! (5 ms) + await-timer returns (ok >= 1) with elapsed monotonic-ns >= 3 ms (no fragile tight upper bound).
+      • Periodic timer-arm-ms! (3 ms, 3 ms) receiving 2 ticks, then timer-disarm!.
+      • choice-operation nack cancellation: race a 500 ms timer against an immediately-signaled eventfd, verify eventfd wins cleanly and timer stays cleanly closeable.
+      • Post-close timer-arm-ms! returns GM_EBADF.
+  7. epoll (<fd-multiplexer>)
+      • call-with-fd-multiplexer, non-blocking idle mux-poll-ready! returns (ok 0).
+      • mux-add! two eventfds (GM_EPOLLIN), signal one from another fiber, await-mux-ready wakes and mux-ready-fd/mux-ready-events report the exact FD and GM_EPOLLIN.
+      • mux-mod! and mux-del! succeed; deleted FD no longer triggers mux-poll-ready!.
+      • Post-close mux-poll-ready! returns GM_EBADF.
+  8. signalfd (SIGUSR1, SIGINT, & Forbidden Signals — INV-F5)
+      • call-with-signal-watcher (list GM_SIGUSR1): spawn fiber sending (kill (getpid) SIGUSR1), main fiber receives via await-signal, asserting signal-info-signo = GM_SIGUSR1 and signal-info-pid = (getpid).
+      • call-with-signal-watcher (list GM_SIGINT): under #:parallelism 2, send (kill (getpid) SIGINT), verify await-signal catches GM_SIGINT cleanly without killing the process.
+      • Non-blocking signal-watcher-read! returns (ok #f) when no signal is pending.
+      • Forbidden signals (SIGKILL, SIGSTOP, SIGPWR, SIGXCPU, SIGSEGV) rejected by make-signal-watcher with GM_EINVAL, leaving existing SIGUSR1 watching intact.
+  9. pty (stty size + live resize + echo/UTF-8 + exit/signal + #:max-bytes)
+      • Race-free stty size + live resize: spawn sh -c 'stty -echo; stty size; read _l; stty size' with #:rows 24 #:cols 80; read first line via streaming pty-read-chunk -> assert "24 80"; call (pty-resize! p
+      40 120 #:xpixels 960 #:ypixels 640) -> assert (ok #t); write "go\n" via pty-write-all; read remainder -> assert "40 120"; pty-wait -> (exited 0).
+      • Echo + UTF-8: spawn sh -c 'stty -echo; IFS= read -r line; printf "ECHO:%s\n" "$line"', pty-write-all "hello-guixmacs-λ\n", pty-read-all -> decode UTF-8 -> contains "ECHO:hello-guixmacs-λ", pty-wait ->
+      (exited 0).
+      • Bounded pty-read-all #:max-bytes: exact boundary (ok #vu8(...)), overflow -> (err <kernel-error 'pty-read-all GM_EFBIG>), #:max-bytes 0 empty (true) -> (ok #vu8()), #:max-bytes 0 non-empty -> GM_EFBIG,
+      invalid args -> raises-assertion?.
+      • Exit & signal status: sh -c 'exit 42' -> pty-wait (exited 42); sh -c 'sleep 30' + pty-kill! SIGTERM -> pty-wait (signaled SIGTERM); pty-wait #:timeout-ms 10 on running child returns (timeout 0) before
+      kill.
+      • Resize bounds & closed PTY: pty-resize! rejects rows=0, cols=65536, xpixels=-1, ypixels=65536 (raises-assertion?); raw gm-pty-resize! rejects xpix/ypix out of [0, 65535]; closed PTY pty-resize!
+      returns GM_EBADF.
+  10. pool (all 6 core ops + io-sleep-us + shutdown edge cases)
+      • Inside with-io-pool (#:threads 4):
+	  1. io-write-file: regular write, #:start/#:count slice, #:atomic? #t overwrite preserving 0755 and 0600 permissions, and atomic write on a 240-byte basename.
+			2. io-read-file: full read, #:max-bytes exact match, overflow GM_EFBIG, #:max-bytes 0 on empty vs non-empty file, missing path GM_ENOENT.
+			3. io-stat: regular file size/mode/type ('regular), directory ('directory), symlink with #:follow-links? #f ('symlink) vs #t ('regular).
+			4. io-readdir: returns (ok (list of <os-path>)), including lossless round-trip of a non-UTF-8 raw-byte filename written via io-write-file with <os-path>.
+	  5. io-fsync: file path target, open integer FD target, and invalid FD returning GM_EBADF.
+	  6. io-getaddrinfo: offline "127.0.0.1" #:service "80" -> (ok '("127.0.0.1")), plus invalid service "guixmacs-nonexistent-svc-99999" -> (err <kernel-error>) with non-empty gai_strerror message.
+	  7. io-sleep-us: (io-sleep-us pool 1000) returns (ok #t).
+  	• Pool lifecycle: start-io-pool, stop-io-pool! #:drain? #t drains in-flight io-sleep-us jobs to completion, second stop-io-pool! is idempotent (ok #t), and post-stop io-stat returns (err <kernel-error ...
+      GM_ECANCELED>).
+
+  ──────
+  3. Verification Steps (Once Approved)
+
+  1. Cell 1 (guix shell -L guix -D guixmacs): make clean && make -j$(nproc) all CC=gcc && make check-invariants check-treesitter check-unit CC=gcc.
+  2. Cell 2 (guix shell -L guix -D guixmacs-whippet): make clean && make -j$(nproc) all CC=gcc && make check-invariants check-treesitter check-unit CC=gcc.
+  3. Hygiene: Confirm 0 failed/xpass assertions on both cells, 0 leftover *.log files in repo, and 0 leftover temp dirs in /tmp.
+
+*** 2.4 tests/test-fibers-stress.scm
+  • Runs under (run-fibers ... #:hz 100 #:parallelism (min 4 (max 2 (current-processor-count))) #:drain? #t).
+  • Uses lock-free ice-9 atomic counters/error accumulators (zero POSIX mutexes inside fibers) and wraps every spawned fiber in with-exception-handler #:unwind? #t, explicitly classifying any exception with
+  continuation-barrier-error? from (guixmacs env).
+  • Mixed concurrent workload (~106,000+ turns, ~2–6 seconds):
+      • Channels + GC churn: 64 fiber pairs × 400 ping-pong round-trips × 2 turns = 102,400 turns with periodic short-lived allocations to provoke BDW-GC / Whippet moving-GC cycles mid-suspension.
+	• eventfd + CML choice-operation: 8 pairs × 250 wakeups = 2,000 turns exercising INV-F4 rollback & nack.
+	• timerfd: 8 timers × 25 one-shot/periodic 1 ms expirations = 200 turns.
+	• epoll (<fd-multiplexer>): 4 multiplexers × 4 watched eventfds × 100 wakeups = 1,600 turns.
+	• pty: 8 PTY jobs (2 waves of 4) combining pty-resize!, pty-write-all, streaming pty-read-chunk + <utf8-decoder>, and pty-wait.
+	• <io-pool>: 16 concurrent fibers running 320+ mixed async pool ops (io-write-file #:atomic? #t, io-read-file, io-stat, io-readdir, io-fsync, io-getaddrinfo "127.0.0.1", io-sleep-us) on a 4-thread pool.
+		• signalfd: Concurrent GM_SIGUSR1 watcher receiving self-sent signals during full load (INV-F5).
+		• GC & FD-guardian hygiene: Periodic (gc) triggers during active FD churn (INV-F2, INV-F3), plus before/after /proc/self/fd open-FD leak check.
+  • Fails (exit 1) on any continuation-barrier exception, any unexpected exception, total turns < 100000, any subsystem shortfall, or open-FD leak.
+
+  2.5 tests/bench-boot.scm
+
+  • Invoked via $(RUN_ENV) $(GUILE) --no-auto-compile tests/bench-boot.scm <launcher-bin> [runs] (zero extra -L dependency; uses Guile core get-internal-real-time + system*).
+  • Runs 3 warmups + 20 measured runs (configurable via 2nd arg or BENCH_RUNS) of <launcher> --boot-probe, verifying exit code 0 on every run.
+  • Prints min / median (p50) / p95 / max wall-clock ms and enforces a configurable budget (GUIXMACS_BOOT_BUDGET_MS, default 150 ms) so regressions (e.g., accidental eager Fibers import) fail loudly without
+  flaking on loaded hosts.
+
+  2.6 tools/verify-m0.sh
+
+  Executable end-to-end Milestone 0 exit-gate runner supporting optional --cell 1|2|both (default both) and --skip-guix-build:
+
+  • Gate 1 — Bootstrap & Graph Purity (INV-B1, INV-B2): Runs guix graph -L guix -t bag-emerged across all 8 channel packages (libtree-sitter-runtime, c-tree-sitter-c, c-tree-sitter-scheme, guile-fibers-3.0.11,
+  guile-fibers-whippet, guile-whippet, guixmacs, guixmacs-whippet) and asserts zero rust, cargo, node, kotlin, gradle, or icu4c nodes.
+  • Gate 2 — Dual-Guile In-Tree Build, Tests & Live Probes (INV-B3, INV-B4, INV-B5, INV-C*, INV-F*, INV-U*, INV-E*): For each cell (guixmacs / guixmacs-whippet):
+      • make clean && make -j$(nproc) all CC=gcc
+      • make check CC=gcc (all 4 test targets)
+	• Live INV-B5 cold-boot probe (--eval asserts (fibers) and (system repl repl) are unloaded; --boot-probe=verbose, --version, --info succeed)
+	• Live INV-B4 backtrace filename probe (guixmacs/result.scm appears in stack trace, never core.go.combined.scm)
+  	• Live INV-F5 default-signal watchdog probe (unwatched SIGTERM terminates --eval '(sleep 5)' with signal 15)
+		• make bench-boot
+  • Gate 3 — Full Guix Package Builds & Installed Artifact Checks (INV-B4):
+      • Builds guix build -L guix guixmacs and guix build -L guix guixmacs-whippet (which execute make check inside the pure Guix build container, filtering explicitly for the out store path).
+	• For each installed $out: confirms native ELF binary (readelf -h), <out>/etc/ld.so.cache presence, <out>/lib/guixmacs/core.go, test-static-invariants.sh on installed binaries, clean env -i execution (-
+	-boot-probe=verbose, --version, --info, lazy-import check), and installed bench-boot latency.
+  • Prints a consolidated pass/fail summary table across Cell 1 and Cell 2.
+
+  2.7 Minor Makefile Polish
+
+  • Line 34: Default TS_GRAMMAR_PATHS ?= $(if $(GUIX_ENVIRONMENT),$(GUIX_ENVIRONMENT)/lib/tree-sitter) so make check-treesitter works out of the box in guix shell while guix build still overrides it
+  explicitly.
+  • Lines 180–181: Update check-invariants: $(KERNEL_LIB) $(LAUNCHER_BIN) and pass $(KERNEL_LIB) $(LAUNCHER_BIN) to tests/test-static-invariants.sh.
+  ──────
+  3. Verification Plan
+
+  1. Run make clean && make -j$(nproc) all CC=gcc && make check CC=gcc && make bench-boot inside Cell 1 (guix shell -L guix -D guixmacs) and Cell 2 (guix shell -L guix -D guixmacs-whippet).
+  2. Run bash tools/verify-m0.sh end-to-end (including full guix build -L guix guixmacs and guix build -L guix guixmacs-whippet without --without-tests, verifying the full suite passes inside Guix's pure
+  build container and on the installed store outputs).
+  3. Confirm git status shows zero stray *.log or temp files in the workspace.
+  ──────
+  4. Key Pitfalls Accounted For
+
+  • Guix build daemon sandbox: make -j check runs all 4 check targets in parallel inside a network-isolated container where ldd may be absent and TMPDIR is container-local — handled via readelf/nm, PID-unique
+  $TMPDIR, offline "127.0.0.1" getaddrinfo, sh via PATH, and non-tight timer upper bounds.
+  • SRFI-64 exit status & log clutter: Explicitly disable test-log-to-file and check fail/xpass counts before calling (exit ...).
+  • ISO C11 -Wpedantic -Werror dlsym: Avoid object-pointer-to-function-pointer casts via memcpy.
+  • Guile 4.0 Whippet deprecation notice on stderr: Capture stdout separately when matching --boot-probe=verbose / --version output in verify-m0.sh.
+
+* M0.5: Live Lisp Image Spine
+1. Fibers-Safe Live Eval & Unix-Socket REPL Server ((guixmacs repl) / (guixmacs image))
+      • Guile's built-in (system repl server) uses blocking sockets/threads, which clashes with Fibers. Wrapping a REPL/eval loop over our M0 reactor.scm lets a running guixmacs Fibers image serve live eval
+      over stdin and a Unix domain socket—so you can connect to a live guixmacs process from your terminal (or current Emacs) while it's running background actors, PTYs, and (soon) M2's UI loop.
+      • Eval-with-capture: Evaluate any expression inside a chosen module and return a structured result (ok (values ... stdout stderr)) or (err <eval-error> stack frames) without killing the Fibers scheduler.
+      • Hot-redefinition / module reload discipline: Establish early how live redefinitions work in Guile (e.g., reloading a .scm file in place, updating registries/command tables/composables without stale
+      closures holding onto old function pointers, and live-patching even when booted from core.go).
+  2. Structured Introspection, describe, & Source Lookup ((guixmacs inspect) / (guixmacs doc))
+      • Don't just print text to stdout—have (describe obj) and (inspect obj) return structured introspection data (type, summary, fields/slots, docstring, arity, exact file:line:col source location using
+      Guile's (system vm debug) + the authentic source locations tools/bundle-go.scm already preserves!).
+      • Make describe/inspect extensible (so M0's <io-pool>, <pty>, <managed-fd>, <gm-contract>, <wire-schema>, and later M1's SumTree/AST nodes and M2's Compose SlotTables all plug into the exact same
+      inspector).
+      • Add apropos, module/binding listing, and find-source right on top of Guile's existing metadata.
+  3. Minimal Supervision & Restart Protocol ((guixmacs restarts) / (guixmacs supervisor))
+      • Guile gives you ice-9 exceptions, not Common Lisp-style restarts.
+      • A tiny (~200-line) with-restarts / invoke-restart + supervised-fiber hook lets any crashing fiber or command pause and present structured (exception stack available-restarts) to a pluggable debugger
+      handler:
+          • In M0.5: a simple CLI debugger prompt (0: retry, 1: abort-command, 2: return-value, 3: inspect-frame).
+	  • In M2: the exact same protocol renders as a live interactive Compose debugger pane inside guixmacs -nw.
+
+  4. First-Class Runtime Registry ((guixmacs registry))
+      • A lightweight, inspectable registry for live commands, hooks, and running subsystems/actors (with docstrings and source locations). That's what makes (describe-command ...), live actor inspection, and
+      hot-swapping commands work uniformly across M1–M5.
+
+     
 * M1: Persistent SumTree Rope & Tree-Sitter Engine
 
 * M2: Macro Compose Runtime & Mosaic TTY Applier (-nw)

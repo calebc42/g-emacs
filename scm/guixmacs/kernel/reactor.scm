@@ -91,8 +91,6 @@
             close-fd-multiplexer!
             call-with-fd-multiplexer))
 
-(define %ebadf 9)
-
 (define (require-scheduler who)
   (let ((sched (current-scheduler)))
     (unless sched
@@ -249,7 +247,7 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
         schedule-task-when-fd-readable
         schedule-task-when-fd-writable))
   (define (closed-err)
-    (err (errno->kernel-error op-name %ebadf)))
+    (err (errno->kernel-error op-name GM_EBADF)))
   (define (try-now)
     (with-managed-fd mfd closed-err try-fd))
   (let ((expected-fd (managed-fd-fd mfd)))
@@ -426,14 +424,14 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
 (define* (event-signal! ev #:optional (delta 1))
   (with-managed-fd
    (event-signal-mfd ev)
-   (lambda () (err (errno->kernel-error 'eventfd-signal %ebadf)))
+   (lambda () (err (errno->kernel-error 'eventfd-signal GM_EBADF)))
    (lambda (fd)
      (rc->ok-or-err 'eventfd-signal (gm-eventfd-signal! fd delta)))))
 
 (define (event-signal-drain! ev)
   (with-managed-fd
    (event-signal-mfd ev)
-   (lambda () (err (errno->kernel-error 'eventfd-drain %ebadf)))
+   (lambda () (err (errno->kernel-error 'eventfd-drain GM_EBADF)))
    (lambda (fd)
      (let ((n (gm-eventfd-drain! fd)))
        (if (< n 0)
@@ -483,7 +481,7 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
 (define* (timer-arm-ns! timer initial-ns #:optional (interval-ns 0))
   (with-managed-fd
    (timer-mfd timer)
-   (lambda () (err (errno->kernel-error 'timer-arm %ebadf)))
+   (lambda () (err (errno->kernel-error 'timer-arm GM_EBADF)))
    (lambda (fd)
      (rc->ok-or-err 'timer-arm (gm-timerfd-arm! fd initial-ns interval-ns)))))
 
@@ -574,7 +572,7 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
   (assert-signal-watcher 'signal-watcher-read! watcher)
   (with-managed-fd
    (signal-watcher-mfd watcher)
-   (lambda () (err (errno->kernel-error 'signalfd-read %ebadf)))
+   (lambda () (err (errno->kernel-error 'signalfd-read GM_EBADF)))
    (lambda (fd)
      (call-with-values (lambda () (gm-signalfd-read! fd))
        (lambda (signo pid status)
@@ -645,28 +643,28 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
 (define (mux-add! mux fd events)
   (with-managed-fd
    (mux-mfd mux)
-   (lambda () (err (errno->kernel-error 'mux-add %ebadf)))
+   (lambda () (err (errno->kernel-error 'mux-add GM_EBADF)))
    (lambda (epfd)
      (rc->ok-or-err 'mux-add (gm-epoll-ctl! epfd GM_EPOLL_CTL_ADD fd events)))))
 
 (define (mux-mod! mux fd events)
   (with-managed-fd
    (mux-mfd mux)
-   (lambda () (err (errno->kernel-error 'mux-mod %ebadf)))
+   (lambda () (err (errno->kernel-error 'mux-mod GM_EBADF)))
    (lambda (epfd)
      (rc->ok-or-err 'mux-mod (gm-epoll-ctl! epfd GM_EPOLL_CTL_MOD fd events)))))
 
 (define (mux-del! mux fd)
   (with-managed-fd
    (mux-mfd mux)
-   (lambda () (err (errno->kernel-error 'mux-del %ebadf)))
+   (lambda () (err (errno->kernel-error 'mux-del GM_EBADF)))
    (lambda (epfd)
      (rc->ok-or-err 'mux-del (gm-epoll-ctl! epfd GM_EPOLL_CTL_DEL fd 0)))))
 
 (define (mux-poll-ready! mux)
   (with-managed-fd
    (mux-mfd mux)
-   (lambda () (err (errno->kernel-error 'mux-poll %ebadf)))
+   (lambda () (err (errno->kernel-error 'mux-poll GM_EBADF)))
    (lambda (epfd)
      (let ((n (gm-epoll-poll! epfd (mux-fds-bv mux) (mux-events-bv mux))))
        (if (< n 0)

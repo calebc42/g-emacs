@@ -69,5 +69,5 @@ This document records the **normative Milestone 0 invariants** empirically estab
   - `guix shell -L guix -D guixmacs-whippet -- make clean all CC=gcc`
 - **Tracked remediation passes before Component 5** (documented in `liturature.org`):
   - High-severity (individual passes): All resolved! *(Findings #7, #8, #9, #10, and #11 resolved.)*
-  - Medium-severity pass: Findings #13 (`contracts.scm` hardening), #14 (`pool.c` I/O edge cases). *(Findings #12 and #15 items 1–2 resolved.)*
-  - Low-severity pass: Whippet cold-boot profiling, `README.md` GC wording, exported `GM_E*` errno constants and minor edge cases.
+  - Medium-severity pass: All resolved! *(Findings #12, #13, #14, and #15 resolved.)*
+  - Low-severity pass: All resolved! *(Cold-boot eager-import trim & benchmark, `README.md` GC wording, exported `GM_E*` errno constants, `pty-resize!` `xpix`/`ypix` bounds, `pty-read-all #:max-bytes`, `result-match` validation, and `env.scm` `osrelease` / monotonic-clock / `continuation-barrier-error?`.)*

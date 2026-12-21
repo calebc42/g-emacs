@@ -24,6 +24,9 @@
 #include <unistd.h>
 
 #define GM_POOL_DEFAULT_MAX_READ (64ULL * 1024ULL * 1024ULL)
+#define GM_READ_FLAG_HAS_LIMIT   1
+#define GM_ERR_KIND_ERRNO        0
+#define GM_ERR_KIND_GAI          1
 
 typedef enum
 {
@@ -87,11 +90,28 @@ typedef struct
 static SCM pool_type;
 static int pool_type_init = 0;
 
+static gm_job_t *
+alloc_job (gm_op_t op)
+{
+  gm_job_t *job = (gm_job_t *) calloc (1, sizeof (gm_job_t));
+  if (job)
+    {
+      job->op = op;
+      job->fd = -1;
+    }
+  return job;
+}
+
 static void
 free_job (gm_job_t *job)
 {
   if (!job)
     return;
+  if (job->op == GM_OP_FSYNC && job->fd >= 0)
+    {
+      close (job->fd);
+      job->fd = -1;
+    }
   free (job->path);
   free (job->arg2);
   free (job->in_buf);
@@ -164,7 +184,9 @@ write_all_fd (int fd, const uint8_t *buf, size_t len)
 static void
 exec_read_file (gm_job_t *job)
 {
-  uint64_t max_bytes = job->limit ? job->limit : GM_POOL_DEFAULT_MAX_READ;
+  uint64_t max_bytes = (job->flags & GM_READ_FLAG_HAS_LIMIT)
+                         ? job->limit
+                         : GM_POOL_DEFAULT_MAX_READ;
   int fd;
   GM_RETRY_EINTR (fd, open (job->path, O_RDONLY | O_CLOEXEC));
   if (fd < 0)
@@ -173,7 +195,8 @@ exec_read_file (gm_job_t *job)
       return;
     }
 
-  size_t cap = 4096;
+  size_t max_alloc = (max_bytes > (uint64_t) SIZE_MAX) ? SIZE_MAX : (size_t) max_bytes;
+  size_t cap = (max_alloc < 4096) ? max_alloc : 4096;
   struct stat st;
   if (fstat (fd, &st) == 0 && S_ISREG (st.st_mode) && st.st_size > 0)
     {
@@ -183,15 +206,25 @@ exec_read_file (gm_job_t *job)
           job->err = EFBIG;
           return;
         }
+      if ((uint64_t) st.st_size > (uint64_t) SIZE_MAX)
+        {
+          close (fd);
+          job->err = ENOMEM;
+          return;
+        }
       cap = (size_t) st.st_size;
     }
 
-  uint8_t *buf = (uint8_t *) malloc (cap ? cap : 1);
-  if (!buf)
+  uint8_t *buf = NULL;
+  if (cap > 0)
     {
-      close (fd);
-      job->err = ENOMEM;
-      return;
+      buf = (uint8_t *) malloc (cap);
+      if (!buf)
+        {
+          close (fd);
+          job->err = ENOMEM;
+          return;
+        }
     }
 
   size_t total = 0;
@@ -220,9 +253,22 @@ exec_read_file (gm_job_t *job)
                 }
               break;
             }
-          size_t ncap = cap < 4096 ? 4096 : cap * 2;
-          if ((uint64_t) ncap > max_bytes)
-            ncap = (size_t) max_bytes;
+          size_t ncap;
+          if (cap == 0)
+            ncap = 4096;
+          else if (cap > SIZE_MAX / 2)
+            ncap = SIZE_MAX;
+          else
+            ncap = (cap < 4096) ? 4096 : (cap * 2);
+          if (ncap > max_alloc)
+            ncap = max_alloc;
+          if (ncap <= cap)
+            {
+              free (buf);
+              close (fd);
+              job->err = ENOMEM;
+              return;
+            }
           uint8_t *nbuf = (uint8_t *) realloc (buf, ncap);
           if (!nbuf)
             {
@@ -259,24 +305,60 @@ exec_write_file (gm_job_t *job)
 {
   if (job->flags & 1)
     {
-      size_t plen = strlen (job->path);
-      char *tmp = (char *) malloc (plen + 64);
-      if (!tmp)
+      const char *last_slash = strrchr (job->path, '/');
+      const char *dir_src = ".";
+      size_t dir_len = 1;
+      if (last_slash)
         {
+          if (last_slash == job->path)
+            {
+              dir_src = "/";
+              dir_len = 1;
+            }
+          else
+            {
+              dir_src = job->path;
+              dir_len = (size_t) (last_slash - job->path);
+            }
+        }
+
+      char *dir_path = (char *) malloc (dir_len + 1);
+      char *tmp = (char *) malloc (dir_len + 64);
+      if (!dir_path || !tmp)
+        {
+          free (dir_path);
+          free (tmp);
           job->err = ENOMEM;
           return;
         }
-      snprintf (tmp, plen + 64, "%s.guixmacs.tmp.%ld.%llu",
-                job->path, (long) getpid (), (unsigned long long) job->id);
+      memcpy (dir_path, dir_src, dir_len);
+      dir_path[dir_len] = '\0';
+
+      const char *sep = (dir_len == 1 && dir_path[0] == '/') ? "" : "/";
+      snprintf (tmp, dir_len + 64, "%s%s.gm.tmp.%ld.%llu",
+                dir_path, sep, (long) getpid (), (unsigned long long) job->id);
+
+      struct stat dst_st;
+      int preserve_mode = (lstat (job->path, &dst_st) == 0 && S_ISREG (dst_st.st_mode));
+      mode_t create_mode = preserve_mode ? (mode_t) 0600 : (mode_t) 0666;
+
       int fd;
-      GM_RETRY_EINTR (fd, open (tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644));
+      GM_RETRY_EINTR (fd, open (tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, create_mode));
       if (fd < 0)
         {
           job->err = errno;
+          free (dir_path);
           free (tmp);
           return;
         }
       int werr = write_all_fd (fd, job->in_buf, job->in_len);
+      if (werr == 0 && preserve_mode)
+        {
+          int cmrc;
+          GM_RETRY_EINTR (cmrc, fchmod (fd, dst_st.st_mode & 0777));
+          if (cmrc != 0)
+            werr = errno;
+        }
       if (werr == 0)
         {
           int fsrc;
@@ -290,6 +372,20 @@ exec_write_file (gm_job_t *job)
         werr = errno;
       if (werr != 0)
         unlink (tmp);
+      else
+        {
+          int dir_fd;
+          GM_RETRY_EINTR (dir_fd, open (dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+          if (dir_fd >= 0)
+            {
+              int dsrc;
+              GM_RETRY_EINTR (dsrc, fsync (dir_fd));
+              if (dsrc != 0 && errno != EINVAL && errno != EROFS && errno != EBADF)
+                werr = errno;
+              close (dir_fd);
+            }
+        }
+      free (dir_path);
       free (tmp);
       job->err = werr;
       if (werr == 0)
@@ -298,7 +394,7 @@ exec_write_file (gm_job_t *job)
     }
 
   int fd;
-  GM_RETRY_EINTR (fd, open (job->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+  GM_RETRY_EINTR (fd, open (job->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
   if (fd < 0)
     {
       job->err = errno;
@@ -388,15 +484,28 @@ exec_getaddrinfo (gm_job_t *job)
   hints.ai_socktype = SOCK_STREAM;
 
   struct addrinfo *res = NULL;
+  errno = 0;
   int rc = getaddrinfo (job->path, job->arg2, &hints, &res);
   if (rc != 0)
     {
+      if (rc == EAI_SYSTEM)
+        {
+          int sys_err = errno;
+          job->err = (sys_err != 0) ? sys_err : EIO;
+          job->flags = GM_ERR_KIND_ERRNO;
+          return;
+        }
       job->err = rc;
+      job->flags = GM_ERR_KIND_GAI;
       const char *msg = gai_strerror (rc);
       if (msg)
         {
-          job->out_len = strlen (msg);
-          job->out_buf = (uint8_t *) strdup (msg);
+          char *dup = strdup (msg);
+          if (dup)
+            {
+              job->out_buf = (uint8_t *) dup;
+              job->out_len = strlen (dup);
+            }
         }
       return;
     }
@@ -419,6 +528,7 @@ exec_getaddrinfo (gm_job_t *job)
           if (arc != 0)
             {
               job->err = -arc;
+              job->flags = GM_ERR_KIND_ERRNO;
               free (buf);
               freeaddrinfo (res);
               return;
@@ -433,6 +543,8 @@ exec_getaddrinfo (gm_job_t *job)
 static void
 exec_fsync (gm_job_t *job)
 {
+  if (job->err != 0)
+    return;
   if (job->path)
     {
       int fd;
@@ -449,10 +561,17 @@ exec_fsync (gm_job_t *job)
       close (fd);
       return;
     }
+  if (job->fd < 0)
+    {
+      job->err = EBADF;
+      return;
+    }
   int fsrc;
   GM_RETRY_EINTR (fsrc, fsync (job->fd));
   if (fsrc != 0)
     job->err = errno;
+  close (job->fd);
+  job->fd = -1;
 }
 
 static void
@@ -865,18 +984,19 @@ gm_pool_submit_read_file_x (SCM s_pool, SCM s_path, SCM s_max_bytes)
 {
   static const char fn[] = "gm-pool-submit-read-file!";
   pool_assert_live (s_pool, fn);
-  uint64_t limit = SCM_UNBNDP (s_max_bytes) ? 0ULL : scm_to_uint64 (s_max_bytes);
+  int has_limit = (!SCM_UNBNDP (s_max_bytes) && !scm_is_false (s_max_bytes));
+  uint64_t limit = has_limit ? scm_to_uint64 (s_max_bytes) : GM_POOL_DEFAULT_MAX_READ;
   char *path = gm_scm_to_c_bytes (s_path, fn, 2);
 
-  gm_job_t *job = (gm_job_t *) calloc (1, sizeof (gm_job_t));
+  gm_job_t *job = alloc_job (GM_OP_READ_FILE);
   if (!job)
     {
       free (path);
       scm_misc_error (fn, "out of memory", SCM_EOL);
     }
-  job->op = GM_OP_READ_FILE;
   job->path = path;
   job->limit = limit;
+  job->flags = has_limit ? GM_READ_FLAG_HAS_LIMIT : 0;
   return scm_from_uint64 (pool_enqueue_from_scm (s_pool, job, fn));
 }
 
@@ -912,11 +1032,10 @@ gm_pool_submit_write_file_x (SCM s_pool, SCM s_path, SCM s_bv,
     }
   scm_remember_upto_here_1 (s_bv);
 
-  gm_job_t *job = (gm_job_t *) calloc (1, sizeof (gm_job_t));
+  gm_job_t *job = alloc_job (GM_OP_WRITE_FILE);
   if (!job)
     scm_misc_error (fn, "out of memory", SCM_EOL);
 
-  job->op = GM_OP_WRITE_FILE;
   job->path = owned.p1;
   job->in_buf = owned.buf;
   job->in_len = count;
@@ -936,13 +1055,12 @@ gm_pool_submit_stat_x (SCM s_pool, SCM s_path, SCM s_follow)
   int follow = SCM_UNBNDP (s_follow) ? 1 : scm_is_true (s_follow);
   char *path = gm_scm_to_c_bytes (s_path, fn, 2);
 
-  gm_job_t *job = (gm_job_t *) calloc (1, sizeof (gm_job_t));
+  gm_job_t *job = alloc_job (GM_OP_STAT);
   if (!job)
     {
       free (path);
       scm_misc_error (fn, "out of memory", SCM_EOL);
     }
-  job->op = GM_OP_STAT;
   job->path = path;
   job->flags = follow;
   return scm_from_uint64 (pool_enqueue_from_scm (s_pool, job, fn));
@@ -955,13 +1073,12 @@ gm_pool_submit_readdir_x (SCM s_pool, SCM s_path)
   pool_assert_live (s_pool, fn);
   char *path = gm_scm_to_c_bytes (s_path, fn, 2);
 
-  gm_job_t *job = (gm_job_t *) calloc (1, sizeof (gm_job_t));
+  gm_job_t *job = alloc_job (GM_OP_READDIR);
   if (!job)
     {
       free (path);
       scm_misc_error (fn, "out of memory", SCM_EOL);
     }
-  job->op = GM_OP_READDIR;
   job->path = path;
   return scm_from_uint64 (pool_enqueue_from_scm (s_pool, job, fn));
 }
@@ -980,11 +1097,10 @@ gm_pool_submit_getaddrinfo_x (SCM s_pool, SCM s_host, SCM s_service)
   if (!SCM_UNBNDP (s_service) && scm_is_true (s_service))
     owned.p2 = gm_scm_string_to_c_nulfree (s_service, fn, 3);
 
-  gm_job_t *job = (gm_job_t *) calloc (1, sizeof (gm_job_t));
+  gm_job_t *job = alloc_job (GM_OP_GETADDRINFO);
   if (!job)
     scm_misc_error (fn, "out of memory", SCM_EOL);
 
-  job->op = GM_OP_GETADDRINFO;
   job->path = owned.p1;
   job->arg2 = owned.p2;
   owned.p1 = NULL;
@@ -1000,23 +1116,31 @@ gm_pool_submit_fsync_x (SCM s_pool, SCM s_target)
   static const char fn[] = "gm-pool-submit-fsync!";
   pool_assert_live (s_pool, fn);
 
-  int fd = -1;
+  int dup_fd = -1;
+  int dup_err = 0;
   char *path = NULL;
   if (scm_is_exact_integer (s_target))
-    fd = scm_to_int (s_target);
+    {
+      int raw_fd = scm_to_int (s_target);
+      GM_RETRY_EINTR (dup_fd, fcntl (raw_fd, F_DUPFD_CLOEXEC, 0));
+      if (dup_fd < 0)
+        dup_err = errno;
+    }
   else if (scm_is_string (s_target) || scm_is_bytevector (s_target))
     path = gm_scm_to_c_bytes (s_target, fn, 2);
   else
     scm_wrong_type_arg_msg (fn, 2, s_target, "exact integer, string, or bytevector");
 
-  gm_job_t *job = (gm_job_t *) calloc (1, sizeof (gm_job_t));
+  gm_job_t *job = alloc_job (GM_OP_FSYNC);
   if (!job)
     {
+      if (dup_fd >= 0)
+        close (dup_fd);
       free (path);
       scm_misc_error (fn, "out of memory", SCM_EOL);
     }
-  job->op = GM_OP_FSYNC;
-  job->fd = fd;
+  job->fd = dup_fd;
+  job->err = dup_err;
   job->path = path;
   return scm_from_uint64 (pool_enqueue_from_scm (s_pool, job, fn));
 }
@@ -1028,10 +1152,9 @@ gm_pool_submit_sleep_us_x (SCM s_pool, SCM s_usec)
   pool_assert_live (s_pool, fn);
   uint64_t usec = scm_to_uint64 (s_usec);
 
-  gm_job_t *job = (gm_job_t *) calloc (1, sizeof (gm_job_t));
+  gm_job_t *job = alloc_job (GM_OP_SLEEP_US);
   if (!job)
     scm_misc_error (fn, "out of memory", SCM_EOL);
-  job->op = GM_OP_SLEEP_US;
   job->limit = usec;
   return scm_from_uint64 (pool_enqueue_from_scm (s_pool, job, fn));
 }
@@ -1185,7 +1308,9 @@ gm_pool_poll_x (SCM s_pool)
           break;
         }
     }
-  else if (job->op == GM_OP_GETADDRINFO && job->out_buf)
+  else if (job->op == GM_OP_GETADDRINFO
+           && job->flags == GM_ERR_KIND_GAI
+           && job->out_buf)
     {
       s_payload = gm_utf8_to_scm_lossy ((const char *) job->out_buf, job->out_len);
     }
@@ -1224,6 +1349,11 @@ gm_pool_begin_shutdown_x (SCM s_pool, SCM s_cancel_queued)
             {
               gm_job_t *nxt = q->next;
               q->next = NULL;
+              if (q->op == GM_OP_FSYNC && q->fd >= 0)
+                {
+                  close (q->fd);
+                  q->fd = -1;
+                }
               free (q->path);
               q->path = NULL;
               free (q->arg2);
