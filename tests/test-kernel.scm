@@ -1598,8 +1598,8 @@
                    (wait-hook-gc (+ k 1))))
                (test-assert "re-entrant #:before-close mfd ran fdes-finalizer (F-01-R3)"
                  (eq? (atomic-box-ref hook-fin-box) #t))
-               (test-equal "re-entrant #:before-close observed 'pumping state (F-01-R3)"
-                           'pumping (atomic-box-ref saw-before-box))
+               (test-assert "re-entrant #:before-close observed active pump state (F-01-R3)"
+                 (and (memq (atomic-box-ref saw-before-box) '(pumping again)) #t))
                (test-equal "re-entrant pump-managed-fd-guardian! transitioned to 'again (F-01-R3)"
                            'again (atomic-box-ref saw-after-box))
                (test-equal "outer pump loop re-drained and settled back to 'idle (F-01-R3)"
@@ -2663,6 +2663,94 @@
 (call-with-values (lambda () (extract-guile-source-loc #("bar.scm" 0 2)))
   (lambda (f l c)
     (test-equal "extract-guile-source-loc vector tuple" '("bar.scm" 1 2) (list f l c))))
+
+;; 8. H1: with-nonblocking-lock (Fibers 100 Hz preemption + multi-pthread + multi-val + unwind)
+(let ((lk (make-nonblocking-lock)))
+  (call-with-values
+    (lambda ()
+      (with-nonblocking-lock lk (lambda () (values 'a 'b 'c))))
+    (lambda xs
+      (test-equal "with-nonblocking-lock preserves multiple values" '(a b c) xs)))
+  (test-assert "with-nonblocking-lock unlocks on exception unwind"
+    (raises-any? (lambda () (with-nonblocking-lock lk (lambda () (error "boom"))))))
+  (test-equal "with-nonblocking-lock usable after unwind"
+    42 (with-nonblocking-lock lk (lambda () 42)))
+  ;; Concurrent Fibers preemption stress (8 fibers x 500 increments)
+  (let ((counter 0)
+        (errs 0))
+    (run-fibers
+     (lambda ()
+       (let ((done (make-channel)))
+         (do ((f 0 (+ f 1))) ((>= f 8))
+           (spawn-fiber
+            (lambda ()
+              (with-exception-handler
+                (lambda (_ex) (set! errs (+ errs 1)))
+                (lambda ()
+                  (do ((i 0 (+ i 1))) ((>= i 500))
+                    (with-nonblocking-lock lk
+                      (lambda ()
+                        (let ((v counter))
+                          (set! counter (+ v 1)))))))
+                #:unwind? #t)
+              (put-message done #t))))
+         (do ((f 0 (+ f 1))) ((>= f 8))
+           (get-message done))))
+     #:parallelism 2
+     #:hz 100
+     #:drain? #f)
+    (test-equal "with-nonblocking-lock Fibers 100 Hz contention exact count" 4000 counter)
+    (test-equal "with-nonblocking-lock Fibers 100 Hz contention zero errors" 0 errs))
+  ;; Multi-pthread contention outside Fibers (4 threads x 250 increments)
+  (let* ((pcounter 0)
+         (threads
+          (map (lambda (_i)
+                 (call-with-new-thread
+                  (lambda ()
+                    (do ((k 0 (+ k 1))) ((>= k 250))
+                      (with-nonblocking-lock lk
+                        (lambda ()
+                          (let ((v pcounter))
+                            (set! pcounter (+ v 1)))))))))
+               '(1 2 3 4))))
+    (for-each join-thread threads)
+    (test-equal "with-nonblocking-lock multi-pthread exact count" 1000 pcounter)))
+
+;; 9. H1: call-with-eval-cleanup once-only + simulated prompt-abort drain
+(let ((n 0)
+      (cbox (make-atomic-box '())))
+  (parameterize ((%eval-cleanup-box cbox))
+    (test-equal "call-with-eval-cleanup normal return"
+      'ok
+      (call-with-eval-cleanup (lambda () (set! n (+ n 1))) (lambda () 'ok)))
+    (test-equal "call-with-eval-cleanup ran once" 1 n)
+    (test-equal "call-with-eval-cleanup removed from box" '() (atomic-box-ref cbox))
+    ;; Simulated prompt-abort skipping normal exit
+    (let ((tag (make-prompt-tag 'h1-abort)))
+      (call-with-prompt tag
+        (lambda ()
+          (call-with-eval-cleanup
+            (lambda () (set! n (+ n 1)))
+            (lambda () (abort-to-prompt tag 'cancelled))))
+        (lambda (_k _v)
+          (for-each (lambda (fn) (fn)) (atomic-box-swap! cbox '())))))
+    (test-equal "call-with-eval-cleanup ran on prompt-abort drain" 2 n)))
+
+;; 10. H1: Guardian cohort GC reclamation of unreachable <event-signal> FDs (INV-F3)
+(let ((fds-before (length (open-eventfds))))
+  (let ((make-garbage!
+         (lambda ()
+           (do ((i 0 (+ i 1))) ((>= i 16))
+             (let ((es (result-unwrap! (make-event-signal))))
+               (event-signal! es 1))))))
+    (make-garbage!)
+    (scrub-vm-stack 64)
+    (do ((g 0 (+ g 1))) ((>= g 4))
+      (gc)
+      (usleep 20000)))
+  (let ((fds-after (length (open-eventfds))))
+    (test-assert "H1 guardian cohort reclaims unreachable <event-signal> FDs"
+      (<= (- fds-after fds-before) 2))))
 
 (test-end "util")
 

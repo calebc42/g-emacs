@@ -11,7 +11,6 @@
   #:use-module (ice-9 ports)
   #:use-module ((ice-9 textual-ports) #:select (make-custom-textual-output-port
                                                 put-string))
-  #:use-module (ice-9 threads)
   #:use-module ((guixmacs kernel raw) #:select (GM_ENOENT GM_EINVAL GM_EFBIG))
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
@@ -143,11 +142,11 @@
 (define %default-warnings '(arity-mismatch unbound-variable))
 (define %image-default-optimization-level 0)
 
-(define %image-cancel-cell (make-parameter #f))
-(define %image-eval-cleanup-box (make-parameter #f))
-(define %image-eval-detach-box (make-parameter #f))
-(define %image-eval-abort-check (make-parameter #f))
-(define %image-eval-eof-cancel-check (make-parameter #f))
+(define-once %image-cancel-cell (make-parameter #f))
+(define %image-eval-cleanup-box %eval-cleanup-box)
+(define-once %image-eval-detach-box (make-parameter #f))
+(define %image-eval-abort-check %eval-abort-check)
+(define-once %image-eval-eof-cancel-check (make-parameter #f))
 
 (define (current-eval-cancel-operation)
   (let ((cell (%image-cancel-cell)))
@@ -158,15 +157,14 @@
 
 ;;; --- Record definitions ---
 
-(define-record-type <live-image>
-  (%make-live-image boot-ns lock reload-active reload-cvar next-eval-id next-obj-id object-limit
+(define-hot-record-type <live-image>
+  (%make-live-image boot-ns lock reload-active next-eval-id next-obj-id object-limit
                     objects order-head order-tail object-count
                     active-evals reloads debugger-hook-box)
   live-image?
   (boot-ns live-image-boot-ns)
   (lock live-image-lock)
   (reload-active live-image-reload-active)
-  (reload-cvar live-image-reload-cvar)
   (next-eval-id live-image-next-eval-id)
   (next-obj-id live-image-next-obj-id)
   (object-limit live-image-object-limit)
@@ -178,14 +176,14 @@
   (reloads live-image-reloads-table)
   (debugger-hook-box live-image-debugger-hook-box))
 
-(define-record-type <object-ref>
+(define-hot-record-type <object-ref>
   (%make-object-ref id type repr)
   object-ref?
   (id object-ref-id)
   (type object-ref-type)
   (repr object-ref-repr))
 
-(define-record-type <stack-frame>
+(define-hot-record-type <stack-frame>
   (%make-stack-frame index proc-name filename line col bindings)
   stack-frame?
   (index stack-frame-index)
@@ -195,7 +193,7 @@
   (col stack-frame-col)
   (bindings stack-frame-bindings))
 
-(define-record-type <eval-outcome>
+(define-hot-record-type <eval-outcome>
   (%make-eval-outcome values value-refs forms-count stdout stderr warnings
                       module-name elapsed-ns)
   eval-outcome?
@@ -208,7 +206,7 @@
   (module-name eval-outcome-module-name)
   (elapsed-ns eval-outcome-elapsed-ns))
 
-(define-record-type <eval-error>
+(define-hot-record-type <eval-error>
   (%make-eval-error kind exception message frames stdout stderr warnings
                     elapsed-ns)
   eval-error?
@@ -221,7 +219,7 @@
   (warnings eval-error-warnings)
   (elapsed-ns eval-error-elapsed-ns))
 
-(define-record-type <eval-handle>
+(define-hot-record-type <eval-handle>
   (%make-eval-handle id image module-name filename line started-ns
                      cancel-box cancel-cond coop-used-box done-box done-cond
                      detach-box)
@@ -239,7 +237,7 @@
   (done-cond eval-handle-done-cond)
   (detach-box eval-handle-detach-box))
 
-(define-record-type <reload-report>
+(define-hot-record-type <reload-report>
   (%make-reload-report module-name path forms-count previous-exports
                        current-exports added-exports removed-exports
                        warnings elapsed-ns reloaded-ns)
@@ -292,9 +290,8 @@
      'make-live-image
      (format #f "debugger-hook must be #f or a procedure, got ~s" debugger-hook)))
   (%make-live-image (monotonic-ns)
-                    (make-mutex)
+                    (make-nonblocking-lock)
                     (make-hash-table 16)
-                    (make-condition-variable)
                     (make-atomic-box 0)
                     (make-atomic-box 0)
                     object-limit
@@ -324,9 +321,10 @@
 
 (define (live-image-reloads img)
   (assert-live-image 'live-image-reloads img)
-  (with-mutex (live-image-lock img)
-    (hash-map->list (lambda (k v) (cons k v))
-                    (live-image-reloads-table img))))
+  (with-nonblocking-lock (live-image-lock img)
+    (lambda ()
+      (hash-map->list (lambda (k v) (cons k v))
+                      (live-image-reloads-table img)))))
 
 ;;; --- Safe value classification, cycle-safe repr & bounded FIFO object table ---
 
@@ -377,23 +375,24 @@
   (let* ((id (atomic-next-id! (live-image-next-obj-id img)))
          (ref (%make-object-ref id (value-type-tag val) (safe-value-repr val)))
          (limit (live-image-object-limit img)))
-    (with-mutex (live-image-lock img)
-      (let ((tbl (live-image-objects img)))
-        (hashv-set! tbl id (cons val ref))
-        (set-live-image-order-tail! img (cons id (live-image-order-tail img)))
-        (let ((cnt (+ (live-image-object-count img) 1)))
-          (set-live-image-object-count! img cnt)
-          (let evict ((c cnt))
-            (when (> c limit)
-              (when (null? (live-image-order-head img))
-                (set-live-image-order-head! img (reverse (live-image-order-tail img)))
-                (set-live-image-order-tail! img '()))
-              (let ((head (live-image-order-head img)))
-                (when (pair? head)
-                  (hashv-remove! tbl (car head))
-                  (set-live-image-order-head! img (cdr head))
-                  (set-live-image-object-count! img (- c 1))
-                  (evict (- c 1)))))))))
+    (with-nonblocking-lock (live-image-lock img)
+      (lambda ()
+        (let ((tbl (live-image-objects img)))
+          (hashv-set! tbl id (cons val ref))
+          (set-live-image-order-tail! img (cons id (live-image-order-tail img)))
+          (let ((cnt (+ (live-image-object-count img) 1)))
+            (set-live-image-object-count! img cnt)
+            (let evict ((c cnt))
+              (when (> c limit)
+                (when (null? (live-image-order-head img))
+                  (set-live-image-order-head! img (reverse (live-image-order-tail img)))
+                  (set-live-image-order-tail! img '()))
+                (let ((head (live-image-order-head img)))
+                  (when (pair? head)
+                    (hashv-remove! tbl (car head))
+                    (set-live-image-order-head! img (cdr head))
+                    (set-live-image-object-count! img (- c 1))
+                    (evict (- c 1))))))))))
     ref))
 
 (define (image-object-ref img id)
@@ -402,8 +401,9 @@
     (raise-assertion-error
      'image-object-ref
      (format #f "object id must be a positive exact integer, got ~s" id)))
-  (let ((hit (with-mutex (live-image-lock img)
-               (hashv-ref (live-image-objects img) id %not-found))))
+  (let ((hit (with-nonblocking-lock (live-image-lock img)
+               (lambda ()
+                 (hashv-ref (live-image-objects img) id %not-found)))))
     (if (eq? hit %not-found)
         (err (make-kernel-error 'image-object-ref
                                 GM_ENOENT
@@ -416,8 +416,9 @@
     (raise-assertion-error
      'image-object-entry
      (format #f "object id must be a positive exact integer, got ~s" id)))
-  (let ((hit (with-mutex (live-image-lock img)
-               (hashv-ref (live-image-objects img) id %not-found))))
+  (let ((hit (with-nonblocking-lock (live-image-lock img)
+               (lambda ()
+                 (hashv-ref (live-image-objects img) id %not-found)))))
     (if (eq? hit %not-found)
         (err (make-kernel-error 'image-object-entry
                                 GM_ENOENT
@@ -432,17 +433,18 @@
      (format #f "limit must be a non-negative exact integer, got ~s" limit)))
   (if (= limit 0)
       '()
-      (with-mutex (live-image-lock img)
-        (let ((tbl (live-image-objects img))
-              (ordered (append (live-image-order-tail img)
-                               (reverse (live-image-order-head img)))))
-          (let loop ((rest ordered) (n 0) (acc '()))
-            (if (or (null? rest) (>= n limit))
-                (reverse acc)
-                (let ((entry (hashv-ref tbl (car rest) %not-found)))
-                  (if (eq? entry %not-found)
-                      (loop (cdr rest) n acc)
-                      (loop (cdr rest) (+ n 1) (cons (cdr entry) acc))))))))))
+      (with-nonblocking-lock (live-image-lock img)
+        (lambda ()
+          (let ((tbl (live-image-objects img))
+                (ordered (append (live-image-order-tail img)
+                                 (reverse (live-image-order-head img)))))
+            (let loop ((rest ordered) (n 0) (acc '()))
+              (if (or (null? rest) (>= n limit))
+                  (reverse acc)
+                  (let ((entry (hashv-ref tbl (car rest) %not-found)))
+                    (if (eq? entry %not-found)
+                        (loop (cdr rest) n acc)
+                        (loop (cdr rest) (+ n 1) (cons (cdr entry) acc)))))))))))
 
 ;;; --- Exception formatting & prompt-narrowed stack capture ---
 
@@ -616,7 +618,7 @@
 
 (define (image-make-capture-port label outer-port max-bytes)
   (let ((active-box (make-atomic-box #t))
-        (lock (make-mutex))
+        (lock (make-nonblocking-lock))
         (chunks '())
         (used 0)
         (truncated? #f))
@@ -626,27 +628,28 @@
             (lambda (str start count)
               (if (atomic-box-ref active-box)
                   (let ((forward?
-                         (with-mutex lock
-                           (if (not (atomic-box-ref active-box))
-                               #t
-                               (begin
-                                 (if (and (not truncated?) (< used max-bytes))
-                                     (let ((end (+ start count)))
-                                       (let scan ((i start) (u used))
-                                         (if (>= i end)
-                                             (when (> i start)
-                                               (set! chunks (cons (substring str start i) chunks))
-                                               (set! used u))
-                                             (let ((cb (image-char-utf8-bytes (string-ref str i))))
-                                               (if (<= (+ u cb) max-bytes)
-                                                   (scan (+ i 1) (+ u cb))
-                                                   (begin
-                                                     (when (> i start)
-                                                       (set! chunks (cons (substring str start i) chunks))
-                                                       (set! used u))
-                                                     (set! truncated? #t)))))))
-                                     (set! truncated? #t))
-                                 #f)))))
+                         (with-nonblocking-lock lock
+                           (lambda ()
+                             (if (not (atomic-box-ref active-box))
+                                 #t
+                                 (begin
+                                   (if (and (not truncated?) (< used max-bytes))
+                                       (let ((end (+ start count)))
+                                         (let scan ((i start) (u used))
+                                           (if (>= i end)
+                                               (when (> i start)
+                                                 (set! chunks (cons (substring str start i) chunks))
+                                                 (set! used u))
+                                               (let ((cb (image-char-utf8-bytes (string-ref str i))))
+                                                 (if (<= (+ u cb) max-bytes)
+                                                     (scan (+ i 1) (+ u cb))
+                                                     (begin
+                                                       (when (> i start)
+                                                         (set! chunks (cons (substring str start i) chunks))
+                                                         (set! used u))
+                                                       (set! truncated? #t)))))))
+                                       (set! truncated? #t))
+                                   #f))))))
                     (when forward?
                       (false-if-exception (put-string outer-port str start count))))
                   (false-if-exception (put-string outer-port str start count)))
@@ -657,16 +660,18 @@
       (set-port-conversion-strategy! port 'substitute)
       (define (get-text!)
         (false-if-exception (force-output port))
-        (with-mutex lock
-          (let ((base (image-join-rev-chunks chunks)))
-            (if truncated?
-                (string-append base %image-truncation-notice)
-                base))))
+        (with-nonblocking-lock lock
+          (lambda ()
+            (let ((base (image-join-rev-chunks chunks)))
+              (if truncated?
+                  (string-append base %image-truncation-notice)
+                  base)))))
       (define (detach!)
         (atomic-box-set! active-box #f)
-        (with-mutex lock
-          (set! chunks '())
-          (set! used 0)))
+        (with-nonblocking-lock lock
+          (lambda ()
+            (set! chunks '())
+            (set! used 0))))
       (define (deactivate!)
         (false-if-exception (force-output port))
         (detach!))
@@ -965,8 +970,9 @@
 (define (eval-handle-remove-active! handle)
   (let ((img (eval-handle-image handle))
         (id (eval-handle-id handle)))
-    (with-mutex (live-image-lock img)
-      (hashv-remove! (live-image-active-evals-table img) id))))
+    (with-nonblocking-lock (live-image-lock img)
+      (lambda ()
+        (hashv-remove! (live-image-active-evals-table img) id)))))
 
 (define (eval-handle-detach-ports! handle)
   (let ((fns (atomic-box-swap! (eval-handle-detach-box handle) '())))
@@ -1027,9 +1033,10 @@
 
 (define (image-active-evals img)
   (assert-live-image 'image-active-evals img)
-  (with-mutex (live-image-lock img)
-    (hash-map->list (lambda (_k v) v)
-                    (live-image-active-evals-table img))))
+  (with-nonblocking-lock (live-image-lock img)
+    (lambda ()
+      (hash-map->list (lambda (_k v) v)
+                      (live-image-active-evals-table img)))))
 
 (define (image-lookup-eval img id)
   (assert-live-image 'image-lookup-eval img)
@@ -1037,8 +1044,9 @@
     (raise-assertion-error
      'image-lookup-eval
      (format #f "eval id must be a positive exact integer, got ~s" id)))
-  (with-mutex (live-image-lock img)
-    (hashv-ref (live-image-active-evals-table img) id #f)))
+  (with-nonblocking-lock (live-image-lock img)
+    (lambda ()
+      (hashv-ref (live-image-active-evals-table img) id #f))))
 
 (define (image-spawn-cancellable-eval! img mod-name filename line thunk)
   (let* ((id (atomic-next-id! (live-image-next-eval-id img)))
@@ -1052,19 +1060,22 @@
          (handle (%make-eval-handle id img mod-name filename line started-ns
                                     cancel-box cancel-cond coop-used-box done-box done-cond
                                     detach-box)))
-    (with-mutex (live-image-lock img)
-      (hashv-set! (live-image-active-evals-table img) id handle))
+    (with-nonblocking-lock (live-image-lock img)
+      (lambda ()
+        (hashv-set! (live-image-active-evals-table img) id handle)))
     (spawn-fiber
      (lambda ()
-       (let ((cleanup-box (make-atomic-box '())))
+       (let ((cleanup-box (make-atomic-box '()))
+             (defer-box (make-atomic-box 0)))
          (define (run-cleanup!)
            (let ((fns (atomic-box-swap! cleanup-box '())))
              (for-each (lambda (fn) (false-if-exception (fn))) fns)))
          (define (finish! res)
            (run-cleanup!)
            (atomic-box-set! detach-box '())
-           (with-mutex (live-image-lock img)
-             (hashv-remove! (live-image-active-evals-table img) id))
+           (with-nonblocking-lock (live-image-lock img)
+             (lambda ()
+               (hashv-remove! (live-image-active-evals-table img) id)))
            (atomic-box-compare-and-swap! done-box #f res)
            (signal-condition! done-cond))
          (let ((res
@@ -1083,30 +1094,33 @@
                         (make-interrupted-error started-ns)
                         (let ((cancel-tag (make-prompt-tag 'gm-eval-cancel)))
                           (define (check-cancel-abort!)
-                            (let ((cns (atomic-box-ref cancel-box)))
-                              (when (and cns
-                                         (or (not (atomic-box-ref coop-used-box))
-                                             (>= (- (monotonic-ns) cns)
-                                                 %cancel-preempt-grace-ns)))
-                                (abort-to-prompt cancel-tag 'interrupted))))
+                            (when (= (atomic-box-ref defer-box) 0)
+                              (let ((cns (atomic-box-ref cancel-box)))
+                                (when (and cns
+                                           (or (not (atomic-box-ref coop-used-box))
+                                               (>= (- (monotonic-ns) cns)
+                                                   %cancel-preempt-grace-ns)))
+                                  (abort-to-prompt cancel-tag 'interrupted)))))
                           (define (check-eof-cancel!)
-                            (when (atomic-box-ref cancel-box)
+                            (when (and (= (atomic-box-ref defer-box) 0)
+                                       (atomic-box-ref cancel-box))
                               (abort-to-prompt cancel-tag 'interrupted)))
-                          (parameterize ((%image-cancel-cell
-                                          (cons (wait-operation cancel-cond) coop-used-box))
-                                         (%image-eval-cleanup-box cleanup-box)
-                                         (%image-eval-detach-box detach-box)
-                                         (%image-eval-abort-check check-cancel-abort!)
-                                         (%image-eval-eof-cancel-check check-eof-cancel!))
-                            (call-with-prompt cancel-tag
-                              (lambda ()
+                          (call-with-prompt cancel-tag
+                            (lambda ()
+                              (parameterize ((%image-cancel-cell
+                                              (cons (wait-operation cancel-cond) coop-used-box))
+                                             (%image-eval-cleanup-box cleanup-box)
+                                             (%eval-cancel-defer-box defer-box)
+                                             (%image-eval-detach-box detach-box)
+                                             (%image-eval-abort-check check-cancel-abort!)
+                                             (%image-eval-eof-cancel-check check-eof-cancel!))
                                 (dynamic-wind
                                   check-cancel-abort!
                                   thunk
-                                  (lambda () #f)))
-                              (lambda (_k _reason)
-                                (run-cleanup!)
-                                (make-interrupted-error started-ns)))))))
+                                  (lambda () #f))))
+                            (lambda (_k _reason)
+                              (run-cleanup!)
+                              (make-interrupted-error started-ns))))))
                   #:unwind? #t)))
            (finish! res)))))
     handle))
@@ -1530,45 +1544,45 @@
   (let ((in-fibers? (and (current-scheduler) #t))
         (tbl (live-image-reload-active img))
         (lock (live-image-lock img))
-        (cvar (live-image-reload-cvar img))
         (cbox (%image-eval-cleanup-box)))
     (let loop ()
       (let ((action #f)
             (acquired-entry #f))
-        (with-mutex lock
-          (let ((entry (hash-ref tbl mod-name #f)))
-            (cond
-             ((not entry)
-              (let ((my-entry (cons (and in-fibers? (make-condition))
-                                    (make-atomic-box #f))))
-                (hash-set! tbl mod-name my-entry)
-                (set! acquired-entry my-entry)
-                (set! action 'acquired)))
-             (in-fibers?
-              (unless (car entry)
-                (set-car! entry (make-condition)))
-              (set! action (car entry)))
-             (else
-              (wait-condition-variable cvar lock)
-              (set! action 'retry)))))
+        (with-nonblocking-lock lock
+          (lambda ()
+            (let ((entry (hash-ref tbl mod-name #f)))
+              (cond
+               ((not entry)
+                (let ((my-entry (cons (and in-fibers? (make-condition))
+                                      (make-atomic-box #f))))
+                  (hash-set! tbl mod-name my-entry)
+                  (set! acquired-entry my-entry)
+                  (set! action 'acquired)))
+               (in-fibers?
+                (unless (car entry)
+                  (set-car! entry (make-condition)))
+                (set! action (car entry)))
+               (else
+                (set! action 'wait-os))))))
         (cond
          ((eq? action 'acquired)
           (let ((released-box (cdr acquired-entry)))
             (define (release!)
               (when (not (atomic-box-compare-and-swap! released-box #f #t))
                 (let ((fcond #f))
-                  (with-mutex lock
-                    (let ((cur (hash-ref tbl mod-name #f)))
-                      (when (eq? cur acquired-entry)
-                        (set! fcond (car cur))
-                        (hash-remove! tbl mod-name)))
-                    (broadcast-condition-variable cvar))
+                  (with-nonblocking-lock lock
+                    (lambda ()
+                      (let ((cur (hash-ref tbl mod-name #f)))
+                        (when (eq? cur acquired-entry)
+                          (set! fcond (car cur))
+                          (hash-remove! tbl mod-name)))))
                   (when fcond
                     (signal-condition! fcond)))
                 (image-box-remove! cbox release!)))
             (image-box-push! cbox release!)
             release!))
-         ((eq? action 'retry)
+         ((eq? action 'wait-os)
+          (usleep 200)
           (loop))
          (else
           (let ((cancel-cell (%image-cancel-cell)))
@@ -1652,8 +1666,9 @@
                                                  (eval-outcome-warnings outcome)
                                                  (max 0 (- now-ns start-ns))
                                                  now-ns)))
-                                   (with-mutex (live-image-lock img)
-                                     (hash-set! (live-image-reloads-table img) mod-name report))
+                                   (with-nonblocking-lock (live-image-lock img)
+                                     (lambda ()
+                                       (hash-set! (live-image-reloads-table img) mod-name report)))
                                    (ok report)))
                                (result-and-then
                                 (read-utf8-source-file 'image-reload-module! ospath pool max-file-bytes)

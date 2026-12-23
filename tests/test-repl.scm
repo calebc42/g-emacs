@@ -3727,7 +3727,124 @@
             (waitpid pid)
             (test-assert "--repl under RLIMIT_RTTIME=0 emits startup warning to stderr"
                          (and (string? err-out)
-                              (string-contains-sub? err-out "RLIMIT_RTTIME"))))))))
+                              (string-contains-sub? err-out "RLIMIT_RTTIME")))))))
+
+  ;; 10.8 H1: repl-client-notify! + immediate repl-client-close! flush barrier (0 dropped frames)
+  (let* ((sock (string-append %fibers-tmp-root "/h1-flush.sock"))
+         (img (make-live-image))
+         (reg (make-builtin-rpc-registry))
+         (seen (make-atomic-box 0)))
+    (register-rpc-notification!
+     'h1/ping-note
+     (lambda (_ctx _params)
+       (let lp ()
+         (let ((v (atomic-box-ref seen)))
+           (unless (= (atomic-box-compare-and-swap! seen v (+ v 1)) v)
+             (lp)))))
+     #:registry reg
+     #:mode 'sync)
+    (run-fibers
+     (lambda ()
+       (call-with-repl-server
+        (lambda (_srv)
+          (do ((i 0 (+ i 1))) ((>= i 30))
+            (let ((r (call-with-repl-client
+                      (lambda (c)
+                        (repl-client-notify! c 'h1/ping-note `((n . ,i))))
+                      sock)))
+              (unless (ok? r)
+                (error "notify failed" r))))
+          (let wait ((k 0))
+            (when (and (< k 400) (< (atomic-box-ref seen) 30))
+              (perform-operation (sleep-operation 0.005))
+              (wait (+ k 1))))
+          (test-equal "H1 repl-client-close! flushed all 30/30 notifications"
+            30 (atomic-box-ref seen)))
+        #:image img
+        #:registry reg
+        #:socket-path sock))
+     #:drain? #f))
+
+  ;; 10.9 H1: Built-in one-shot CLI `--rpc' and `--connect --eval'
+  (let* ((sock (string-append %fibers-tmp-root "/h1-cli.sock"))
+         (pid (primitive-fork)))
+    (if (= pid 0)
+        (begin
+          (execl %guixmacs-bin %guixmacs-bin "--daemon" (string-append "--socket=" sock))
+          (primitive-exit 127))
+        (with-exception-handler
+          (lambda (ex)
+            (false-if-exception (kill pid SIGTERM))
+            (false-if-exception (waitpid pid))
+            (raise-exception ex))
+          (lambda ()
+            (let wait-sock ((k 0))
+              (when (and (< k 500) (not (file-exists? sock)))
+                (usleep 10000)
+                (wait-sock (+ k 1))))
+            (test-assert "H1 CLI daemon socket ready" (file-exists? sock))
+            ;; 1. --rpc rpc/ping
+            (let* ((r (run-shell-capture
+                       (string-append (shell-quote %guixmacs-bin)
+                                      " --rpc rpc/ping --socket=" (shell-quote sock))))
+                   (datum (and (= (car r) 0)
+                               (false-if-exception (call-with-input-string (cdr r) read)))))
+              (test-equal "H1 --rpc rpc/ping exit 0" 0 (car r))
+              (test-assert "H1 --rpc rpc/ping returns pong alist"
+                (and (list? datum) (eq? (assq-ref datum 'pong) #t))))
+            ;; 2. --rpc unknown/method -> exit 1
+            (let ((r (run-shell-capture
+                      (string-append (shell-quote %guixmacs-bin)
+                                     " --rpc unknown/method --socket=" (shell-quote sock) " 2>&1"))))
+              (test-equal "H1 --rpc unknown/method exits 1" 1 (car r)))
+            ;; 3. Malformed --rpc args -> exit 2
+            (let ((r1 (run-shell-capture
+                       (string-append (shell-quote %guixmacs-bin) " --rpc badmethod 2>&1")))
+                  (r2 (run-shell-capture
+                       (string-append (shell-quote %guixmacs-bin) " --rpc rpc/ping '(unclosed' 2>&1")))
+                  (r3 (run-shell-capture
+                       (string-append (shell-quote %guixmacs-bin) " --connect --sexp 2>&1"))))
+              (test-equal "H1 --rpc badmethod exits 2" 2 (car r1))
+              (test-equal "H1 --rpc unclosed params exits 2" 2 (car r2))
+              (test-equal "H1 --connect --sexp without --eval exits 2" 2 (car r3)))
+            ;; 4. --connect --eval (human + --sexp)
+            (let* ((r-hum (run-shell-capture
+                           (string-append (shell-quote %guixmacs-bin)
+                                          " --connect --socket=" (shell-quote sock)
+                                          " --eval '(+ 20 22)'")))
+                   (r-sexp (run-shell-capture
+                            (string-append (shell-quote %guixmacs-bin)
+                                           " --connect=" (shell-quote sock)
+                                           " --eval '(+ 20 22)' --sexp")))
+                   (sdatum (and (= (car r-sexp) 0)
+                                (false-if-exception (call-with-input-string (cdr r-sexp) read)))))
+              (test-equal "H1 --connect --eval exit 0" 0 (car r-hum))
+              (test-assert "H1 --connect --eval prints 42"
+                (string-contains-sub? (cdr r-hum) "42"))
+              (test-equal "H1 --connect=SOCK --eval --sexp exit 0" 0 (car r-sexp))
+              (test-assert "H1 --connect=SOCK --eval --sexp returns canonical alist"
+                (and (list? sdatum) (pair? (assq-ref sdatum 'values)))))
+            ;; 5. --connect --eval runtime error writes to stderr (not stdout) and exits 1
+            (let* ((err-file (string-append %fibers-tmp-root "/h1-cli-err.txt"))
+                   (r-err (run-shell-capture
+                           (string-append (shell-quote %guixmacs-bin)
+                                          " --connect --socket=" (shell-quote sock)
+                                          " --eval '(error \"h1-cli-boom\")' 2>"
+                                          (shell-quote err-file))))
+                   (err-txt (if (file-exists? err-file)
+                                (call-with-input-file err-file get-string-all)
+                                "")))
+              (test-equal "H1 --connect --eval runtime error exits 1" 1 (car r-err))
+              (test-equal "H1 --connect --eval runtime error stdout empty" "" (cdr r-err))
+              (test-assert "H1 --connect --eval runtime error printed to stderr"
+                (string-contains-sub? err-txt "ERROR")))
+            ;; 6. Clean shutdown via --rpc rpc/shutdown
+            (let ((r-sd (run-shell-capture
+                         (string-append (shell-quote %guixmacs-bin)
+                                        " --rpc rpc/shutdown --socket=" (shell-quote sock)))))
+              (test-equal "H1 --rpc rpc/shutdown exits 0" 0 (car r-sd)))
+            (waitpid pid))
+          #:unwind? #t))))
 
 ;;; --- Cleanup & Exit ---
 

@@ -1,16 +1,15 @@
 ;;; guixmacs --- Deterministic single-file core.go ELF bytecode bundler
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;
-;;; Compiles each manifest module independently to an ELF bytecode image with
+;;; Compiles each manifest module in a single pass via `read-and-compile' with
 ;;; authentic `guixmacs/<path>.scm' source locations (INV-B4), then links a
-;;; single mmap'd `core.go' driver that loads each embedded `.rodata' ELF image
-;;; zero-copy via `(system vm loader) load-thunk-from-memory'. This scales
-;;; linearly O(sum |m_i|) on both Guile 3.0.11 and Guile 4.0 Whippet.
+;;; single `core.go' driver that loads each embedded module ELF bytevector via
+;;; `(system vm loader) load-thunk-from-memory'. Scales linearly O(sum |m_i|)
+;;; on both Guile 3.0.11 and Guile 4.0 Whippet.
 
 (use-modules (rnrs io ports)
              (ice-9 ftw)
              (ice-9 ports)
-             (ice-9 receive)
              (srfi srfi-1)
              (system base compile)
              (system base language))
@@ -24,7 +23,6 @@
 (define (compile-manifest-to-bytecode manifest-entries scm-dir)
   (let* ((root (strip-trailing-slashes scm-dir))
          (from (lookup-language 'scheme))
-         (joint (lookup-language 'tree-il))
          (to (lookup-language 'bytecode))
          (printer (language-printer to))
          (warning-types '(arity-mismatch
@@ -32,13 +30,8 @@
                           unused-variable
                           shadowed-toplevel
                           format))
-         (opts (list #:to-file? #t #:warnings warning-types))
-         (compile1 (compute-compiler from joint 2 (default-warning-level) opts))
-         (analyze1 ((language-analyzer joint) (default-warning-level) warning-types))
-         (lower1 ((language-lowerer joint) 2 opts))
-         (reader (language-reader from))
-         (joiner (language-joiner joint)))
-    (let flp ((rest manifest-entries) (mod-bvs '()) (last-env #f))
+         (opts (list #:to-file? #t #:warnings warning-types)))
+    (let flp ((rest manifest-entries) (mod-bvs '()))
       (if (null? rest)
           (begin
             (when (null? mod-bvs)
@@ -53,36 +46,25 @@
                        #:opts '(#:to-file? #t #:warnings ()))))
           (let* ((rel (car rest))
                  (full (string-append root "/" rel)))
-            (receive (fexps env*)
-                (call-with-input-file full
-                  (lambda (in)
-                    (set-port-encoding! in "UTF-8")
-                    (set-port-filename! in rel)
-                    (let rlp ((fexps '())
-                              (env last-env)
-                              (cenv (default-environment from)))
-                      (let ((form (reader in cenv)))
-                        (if (eof-object? form)
-                            (values (reverse fexps) env)
-                            (receive (exp env* cenv*) (compile1 form cenv)
-                              (rlp (cons exp fexps) env* cenv*)))))))
-              (let* ((menv (or env* (default-environment joint)))
-                     (mtil (joiner fexps menv)))
-                (analyze1 mtil menv)
-                (let ((bc (compile (lower1 mtil menv)
-                                   #:from joint
-                                   #:to to
-                                   #:env menv
-                                   #:optimization-level 2
-                                   #:opts '(#:to-file? #t #:warnings ()))))
+            (call-with-input-file full
+              (lambda (in)
+                (set-port-encoding! in "UTF-8")
+                (set-port-filename! in rel)
+                (let ((bc (read-and-compile in
+                                            #:from from
+                                            #:to to
+                                            #:env (default-environment from)
+                                            #:optimization-level 2
+                                            #:warning-level (default-warning-level)
+                                            #:opts opts)))
                   (call-with-values (lambda () (open-bytevector-output-port))
                     (lambda (port get-bv)
                       (printer bc port)
-                      (flp (cdr rest) (cons (get-bv) mod-bvs) menv)))))))))))
+                      (flp (cdr rest) (cons (get-bv) mod-bvs))))))))))))
 
 (define (bundle-core! manifest-path scm-dir output-go)
   (let* ((entries (read-manifest manifest-path fail))
-         (tmp-go (string-append output-go ".tmp"))
+         (tmp-go (format #f "~a.~a.tmp" output-go (getpid)))
          (printer (language-printer (lookup-language 'bytecode))))
     (validate-manifest-completeness entries scm-dir fail)
     (dynamic-wind

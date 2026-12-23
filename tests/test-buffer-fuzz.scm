@@ -5,6 +5,7 @@
              (srfi srfi-64)
              (rnrs bytevectors)
              (ice-9 atomic)
+             (ice-9 exceptions)
              (fibers)
              (fibers channels)
              (fibers scheduler)
@@ -375,9 +376,12 @@
                            (p (snapshot-resolve-anchor snap a)))
                       (when (or (< p 0) (> p len))
                         (atomic-box-set! %fuzz-errors (+ (atomic-box-ref %fuzz-errors) 1)))))
-                   ;; Anchor creation (10%)
+                   ;; Anchor creation (10%) — aligned to UTF-8 boundary (INV-R1, B-02)
                    ((< r 65)
-                    (let* ((off (if (= len 0) 0 (rng (+ len 1))))
+                    (let* ((raw-off (if (= len 0) 0 (rng (+ len 1))))
+                           (off (let align ((b raw-off))
+                                  (if (or (= b 0) (rope-valid-char-boundary? rope b))
+                                      b (align (- b 1)))))
                            (bias (if (even? (rng 2)) 'left 'right)))
                       (vector-set! anchor-pool (rng 16) (buffer-anchor-at snap off bias))))
                    ;; Edit / replace (20%)
@@ -466,4 +470,234 @@
       (and (ok? sr) (eq? (description-kind (ok-value sr)) 'buffer-snapshot)))))
 
 (test-end "concurrent-1m-fiber-fuzz")
+
+;;; ============================================================================
+;;; 5. Slice H4 Adversarial Tests (B-01..B-06, M-02, Display Delta Ring)
+;;; ============================================================================
+
+(test-begin "h4-buffer-adversarial")
+
+(define c-lang (result-unwrap! (ts-load-language 'c)))
+
+;; B-01: Caught inner-tx rollback, staged visibility, undo-in-tx rejection,
+;;       concurrent multi-Fiber transaction isolation & M-02 prompt-abort cleanup
+(let ((buf (make-buffer "start")))
+  ;; Caught inner exception rolls back strictly inner edits; outer commits!
+  (call-with-buffer-transaction buf
+    (lambda ()
+      (buffer-insert! buf (buffer-byte-length buf) "-outer1")
+      (test-equal "owning Fiber sees staged outer1" "start-outer1" (buffer-text buf))
+      (guard (ex (else #t))
+        (call-with-buffer-transaction buf
+          (lambda ()
+            (buffer-insert! buf (buffer-byte-length buf) "-BAD")
+            (test-equal "owning Fiber sees staged inner BAD" "start-outer1-BAD" (buffer-text buf))
+            (error "inner-boom"))))
+      (test-equal "caught inner exception rolled back strictly inner frame (B-01)"
+        "start-outer1" (buffer-text buf))
+      (test-assert "buffer-undo! forbidden inside active tx (B-01)"
+        (raises-assertion? (lambda () (buffer-undo! buf))))
+      (test-assert "buffer-redo! forbidden inside active tx (B-01)"
+        (raises-assertion? (lambda () (buffer-redo! buf))))
+      (test-assert "buffer-switch-undo-branch! forbidden inside active tx (B-01)"
+        (raises-assertion? (lambda () (buffer-switch-undo-branch! buf 0))))
+      (test-assert "buffer-set-language! forbidden inside active tx (B-01)"
+        (raises-assertion? (lambda () (buffer-set-language! buf scheme-lang))))
+      (buffer-insert! buf (buffer-byte-length buf) "-outer2")))
+  (test-equal "outer tx committed cleanly after inner rollback (B-01)"
+    "start-outer1-outer2" (buffer-text buf))
+  (test-assert "single undo reverts entire committed outer tx" (buffer-undo! buf))
+  (test-equal "reverted to start" "start" (buffer-text buf)))
+
+;; Concurrent multi-Fiber transactions + uncommitted read isolation (B-01)
+(let ((leak-seen (make-atomic-box #f))
+      (tx-errors (make-atomic-box 0)))
+  (run-fibers
+   (lambda ()
+     (let ((buf (make-buffer ""))
+           (done (make-channel))
+           (stop-reader (make-atomic-box #f)))
+       ;; Reader Fiber asserts committed text is ALWAYS a multiple of 4 bytes ("ABCD")
+       (spawn-fiber
+        (lambda ()
+          (let loop ()
+            (unless (atomic-box-ref stop-reader)
+              (let ((len (buffer-byte-length buf)))
+                (unless (= (modulo len 4) 0)
+                  (atomic-box-set! leak-seen #t)))
+              (yield-current-task)
+              (loop)))
+          (put-message done 'reader)))
+       ;; 4 Writer Fibers each run 25 two-step transactions inserting "AB" then "CD"
+       (for-each
+        (lambda (_wid)
+          (spawn-fiber
+           (lambda ()
+             (guard (ex (else (atomic-box-set! tx-errors (+ (atomic-box-ref tx-errors) 1))))
+               (do ((i 0 (+ i 1))) ((>= i 25))
+                 (call-with-buffer-transaction buf
+                   (lambda ()
+                     (buffer-insert! buf (buffer-byte-length buf) "AB")
+                     (yield-current-task)
+                     (buffer-insert! buf (buffer-byte-length buf) "CD")))))
+             (put-message done 'writer))))
+        '(0 1 2 3))
+       (do ((k 0 (+ k 1))) ((>= k 4)) (get-message done))
+       (atomic-box-set! stop-reader #t)
+       (get-message done)
+       (test-equal "4x25 concurrent multi-Fiber transactions produced exact 400 bytes (B-01)"
+         400 (buffer-byte-length buf))))
+   #:drain? #f)
+  (test-assert "reader Fiber never observed uncommitted half-transaction (B-01)"
+    (not (atomic-box-ref leak-seen)))
+  (test-equal "0 errors in concurrent multi-Fiber transaction stress (B-01)"
+    0 (atomic-box-ref tx-errors)))
+
+;; M-02: Async abort-to-prompt cancellation inside call-with-buffer-transaction
+(let ((img (make-live-image))
+      (buf (make-buffer "clean")))
+  (run-fibers
+   (lambda ()
+     (let ((mod (make-fresh-user-module))
+           (entered (make-channel)))
+       (module-define! mod 'h4-buf buf)
+       (module-define! mod 'h4-entered entered)
+       (let ((h (image-eval-async
+                 img
+                 "(use-modules (guixmacs buffer) (fibers channels) (fibers scheduler))
+                  (call-with-buffer-transaction h4-buf
+                    (lambda ()
+                      (buffer-insert! h4-buf 5 \"-ABORTED\")
+                      (put-message h4-entered 'in)
+                      (let lp () (yield-current-task) (lp))))"
+                 #:module mod)))
+         (get-message entered)
+         (test-equal "uncommitted staged edit invisible to other Fibers before abort (B-01)"
+           "clean" (buffer-text buf))
+         (eval-handle-interrupt! h)
+         (eval-handle-await h)
+         ;; Wait for abort-to-prompt cleanup & edit right away via tx gate wakeup!
+         (buffer-insert! buf 5 "-ok"))))
+   #:parallelism 1 #:hz 100 #:drain? #f)
+  (test-equal "prompt-abort rolled back uncommitted transaction and unlocked gate (M-02)"
+    "clean-ok" (buffer-text buf)))
+
+;; B-02 & B-06: Cross-buffer anchor rejection, UTF-8 boundary check & strict total order
+(let* ((b1 (make-buffer "aλ😀z"))
+       (b2 (make-buffer "hello"))
+       (a1 (buffer-anchor-at b1 1 'left))
+       (a2 (buffer-anchor-at b2 1 'left)))
+  (test-equal "anchor carries buffer-id (B-02)" (buffer-id b1) (anchor-buffer-id a1))
+  (test-equal "universal %anchor-min has buffer-id #f" #f (anchor-buffer-id %anchor-min))
+  (test-assert "snapshot-resolve-anchor rejects cross-buffer anchor (B-02)"
+    (raises-assertion? (lambda () (snapshot-resolve-anchor b2 a1))))
+  (test-assert "anchor<? rejects cross-buffer anchor (B-02)"
+    (raises-assertion? (lambda () (anchor<? b2 a1 a2))))
+  (test-assert "buffer-anchor-at rejects mid-λ offset (B-02)"
+    (raises-assertion? (lambda () (buffer-anchor-at b1 2 'right))))
+  (test-assert "buffer-anchor-at rejects mid-😀 offset (B-02)"
+    (raises-assertion? (lambda () (buffer-anchor-at b1 5 'left))))
+  ;; Total order across %anchor-min, equal-offset 'left/'right, tombstones, and %anchor-max
+  (let* ((bt (make-buffer "abcdef"))
+         (al2 (buffer-anchor-at bt 2 'left))
+         (ar2 (buffer-anchor-at bt 2 'right))
+         (al3 (buffer-anchor-at bt 3 'left))
+         (ar3 (buffer-anchor-at bt 3 'right))
+         (al4 (buffer-anchor-at bt 4 'left))
+         (_ (buffer-delete! bt 1 5)) ; collapse all interior anchors to offset 1
+         (ordered (list %anchor-min al2 ar2 al3 ar3 al4 %anchor-max))
+         (ok-order? #t))
+    (let outer ((xs ordered) (i 0))
+      (when (pair? xs)
+        (let inner ((ys ordered) (j 0))
+          (when (pair? ys)
+            (let ((lt (anchor<? bt (car xs) (car ys))))
+              (unless (eq? lt (< i j))
+                (set! ok-order? #f)))
+            (inner (cdr ys) (+ j 1))))
+        (outer (cdr xs) (+ i 1))))
+    (test-assert "anchor<? is a strict total order on collapsed & biased anchors (B-06)"
+      ok-order?)))
+
+;; B-03: 20,000 BOF prepends (O(1) locus depth) & 20,000 sequential keystrokes (F = 1)
+(let ((bof-buf (make-buffer "tail" #:max-undo-entries 0)))
+  (let ((a-tail (buffer-anchor-at bof-buf 0 'right)))
+    (do ((i 0 (+ i 1))) ((>= i 20000))
+      (buffer-insert! bof-buf 0 "x"))
+    (test-equal "20,000 BOF prepends exact length (B-03)" 20004 (buffer-byte-length bof-buf))
+    (test-equal "tail anchor shifted by 20,000 (B-03)" 20000 (snapshot-resolve-anchor bof-buf a-tail))
+    ;; Verify every locus key stays shallow (depth <= 2 = 1 base + 1 offset)
+    (let* ((a-head (buffer-anchor-at bof-buf 0 'right))
+           (frags (buffer-snapshot-fragments (buffer-snapshot bof-buf))))
+      (test-assert "20,000 BOF prepends fragment invariants clean" (sumtree-check-invariants! frags))
+      (test-equal "BOF head anchor resolves to 0" 0 (snapshot-resolve-anchor bof-buf a-head)))))
+
+(let ((seq-buf (make-buffer "" #:max-undo-entries 100)))
+  (do ((i 0 (+ i 1))) ((>= i 20000))
+    (buffer-insert! seq-buf i "a"))
+  (test-equal "20,000 forward sequential keystrokes stay F = 1 fragment (B-03)"
+    1 (sumtree-item-count (buffer-snapshot-fragments (buffer-snapshot seq-buf))))
+  ;; Verify undo + alternate branch typing does not collide with abandoned branch anchor
+  (let ((anc-branch1 (buffer-anchor-at seq-buf 19995 'left)))
+    (do ((k 0 (+ k 1))) ((>= k 10)) (buffer-undo! seq-buf))
+    (buffer-insert! seq-buf (buffer-byte-length seq-buf) "😀😀😀")
+    (let ((pos (snapshot-resolve-anchor seq-buf anc-branch1)))
+      (test-assert "abandoned branch anchor stays on valid UTF-8 boundary on new branch (B-03)"
+        (rope-valid-char-boundary? (buffer-snapshot-rope (buffer-snapshot seq-buf)) pos)))))
+
+;; B-06: Bounded #:max-undo-entries (linear + branching + disabled)
+(let ((b50 (make-buffer "" #:max-undo-entries 50)))
+  (do ((i 0 (+ i 1))) ((>= i 200))
+    (buffer-insert! b50 i "x"))
+  (let loop ((undone 0))
+    (if (buffer-undo! b50)
+        (loop (+ undone 1))
+        (test-equal "bounded undo=50 allows at most 50 linear undos (B-06)" 50 undone))))
+
+(let ((b0 (make-buffer "hi" #:max-undo-entries 0)))
+  (buffer-insert! b0 2 "!")
+  (test-assert "max-undo-entries=0 disables undo cleanly (B-06)"
+    (not (buffer-can-undo? b0))))
+
+;; B-04 & B-05: Language switch mid-parse, rapid stop/restart & #:drain? #t
+(let ((c-root-type (make-atomic-box #f)))
+  (run-fibers
+   (lambda ()
+     (let ((buf (make-buffer "int main(void) { return 0; }\n" #:language scheme-lang)))
+       ;; Rapid 20x stop/restart leaves zero duplicate Fibers
+       (do ((i 0 (+ i 1))) ((>= i 20))
+         (start-buffer-syntax-fiber! buf #:slice-budget-us 500)
+         (stop-buffer-syntax-fiber! buf))
+       (test-assert "not running after stop" (not (buffer-syntax-fiber-running? buf)))
+       (let ((c-done (make-channel)))
+         (start-buffer-syntax-fiber!
+          buf
+          #:slice-budget-us 500
+          #:on-parse (lambda (_ver tree _changed)
+                       (when (eq? (ts-tree-language tree) c-lang)
+                         (atomic-box-set! c-root-type (ts-node-type (ts-tree-root-node tree)))
+                         (put-message c-done 'ok))))
+         (buffer-set-language! buf c-lang)
+         (get-message c-done)
+         (stop-buffer-syntax-fiber! buf))))
+   #:drain? #t)
+  (test-equal "language switch scheme->c published valid C tree & drained cleanly (B-04, B-05)"
+    "translation_unit" (atomic-box-ref c-root-type)))
+
+;; H5 seam: buffer-deltas-since contiguous ring across edits, tx, undo, language switch
+(let* ((buf (make-buffer "abc"))
+       (v0 (buffer-version buf)))
+  (buffer-insert! buf 3 "def")
+  (call-with-buffer-transaction buf
+    (lambda ()
+      (buffer-insert! buf 6 "g")
+      (buffer-insert! buf 7 "h")))
+  (buffer-undo! buf)
+  (buffer-set-language! buf scheme-lang)
+  (let* ((v1 (buffer-version buf))
+         (ds (buffer-deltas-since buf v0 v1)))
+    (test-assert "buffer-deltas-since returns contiguous list across edits/tx/undo/lang"
+      (and (list? ds) (= (length ds) 5)))))
+
+(test-end "h4-buffer-adversarial")
 (finish-test-suite! "guixmacs-buffer")

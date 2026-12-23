@@ -5,6 +5,8 @@
 #include "kernel.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -13,6 +15,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -685,9 +688,196 @@ gm_timerfd_read_x (SCM s_fd)
   return scm_from_uint64 (expirations);
 }
 
+/* --- Lossless bounded regular-file reader (S-05, INV-C2, INV-C5) --- */
+
+#define GM_READ_FILE_HARD_MAX_BYTES (512U * 1024U * 1024U)
+
+typedef struct
+{
+  const char *path;
+  size_t max_bytes;
+  uint8_t *buf;
+  size_t len;
+  int err_code;
+} gm_read_file_req_t;
+
+static void *
+read_regular_file_without_guile (void *arg)
+{
+  gm_read_file_req_t *req = (gm_read_file_req_t *) arg;
+  req->buf = NULL;
+  req->len = 0U;
+  req->err_code = 0;
+
+  int fd;
+  GM_RETRY_EINTR (fd, open (req->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (fd < 0)
+    {
+      req->err_code = errno;
+      return NULL;
+    }
+
+  struct stat st;
+  if (fstat (fd, &st) != 0)
+    {
+      req->err_code = errno;
+      close (fd);
+      return NULL;
+    }
+  if (!S_ISREG (st.st_mode))
+    {
+      req->err_code = EINVAL;
+      close (fd);
+      return NULL;
+    }
+  if (st.st_size < 0 || (uint64_t) st.st_size > (uint64_t) req->max_bytes)
+    {
+      req->err_code = EFBIG;
+      close (fd);
+      return NULL;
+    }
+
+  size_t cap = (st.st_size > 0) ? (size_t) st.st_size : 4096U;
+  if (cap > req->max_bytes)
+    cap = req->max_bytes;
+
+  uint8_t *buf = NULL;
+  if (cap > 0U)
+    {
+      buf = (uint8_t *) malloc (cap);
+      if (!buf)
+        {
+          req->err_code = ENOMEM;
+          close (fd);
+          return NULL;
+        }
+    }
+
+  size_t total = 0U;
+  for (;;)
+    {
+      if (total == cap)
+        {
+          if (total == req->max_bytes)
+            {
+              uint8_t extra = 0U;
+              ssize_t r;
+              GM_RETRY_EINTR (r, read (fd, &extra, 1U));
+              if (r < 0)
+                {
+                  req->err_code = errno;
+                  free (buf);
+                  close (fd);
+                  return NULL;
+                }
+              if (r == 0)
+                break;
+              req->err_code = EFBIG;
+              free (buf);
+              close (fd);
+              return NULL;
+            }
+          size_t new_cap = (cap == 0U)
+                             ? 4096U
+                             : ((cap <= req->max_bytes / 2U) ? (cap * 2U) : req->max_bytes);
+          if (new_cap > req->max_bytes)
+            new_cap = req->max_bytes;
+          uint8_t *nb = (uint8_t *) realloc (buf, new_cap);
+          if (!nb)
+            {
+              req->err_code = ENOMEM;
+              free (buf);
+              close (fd);
+              return NULL;
+            }
+          buf = nb;
+          cap = new_cap;
+        }
+
+      ssize_t n;
+      GM_RETRY_EINTR (n, read (fd, buf + total, cap - total));
+      if (n < 0)
+        {
+          req->err_code = errno;
+          free (buf);
+          close (fd);
+          return NULL;
+        }
+      if (n == 0)
+        break;
+      total += (size_t) n;
+    }
+
+  /* INV-C5: never retry close(2). */
+  close (fd);
+  req->buf = buf;
+  req->len = total;
+  return NULL;
+}
+
+static SCM
+gm_read_regular_file_bounded (SCM s_path_bv, SCM s_max_bytes)
+{
+  static const char fn[] = "gm-read-regular-file-bounded";
+  if (!scm_is_bytevector (s_path_bv))
+    scm_wrong_type_arg_msg (fn, 1, s_path_bv, "bytevector");
+  size_t plen = SCM_BYTEVECTOR_LENGTH (s_path_bv);
+  if (plen == 0U)
+    scm_misc_error (fn, "path bytevector must not be empty", SCM_EOL);
+
+  uint64_t max64 = scm_to_uint64 (s_max_bytes);
+  if (max64 > (uint64_t) GM_READ_FILE_HARD_MAX_BYTES)
+    scm_out_of_range (fn, s_max_bytes);
+
+  scm_dynwind_begin (0);
+  char stack_path[4096];
+  char *cpath = stack_path;
+  if (plen >= sizeof (stack_path))
+    {
+      if (plen == SIZE_MAX)
+        scm_misc_error (fn, "out of memory", SCM_EOL);
+      cpath = (char *) malloc (plen + 1U);
+      if (!cpath)
+        scm_misc_error (fn, "out of memory", SCM_EOL);
+      scm_dynwind_free (cpath);
+    }
+  memcpy (cpath, SCM_BYTEVECTOR_CONTENTS (s_path_bv), plen);
+  cpath[plen] = '\0';
+  scm_remember_upto_here_1 (s_path_bv);
+
+  if (memchr (cpath, '\0', plen) != NULL)
+    scm_misc_error (fn, "path bytevector contains NUL byte", SCM_EOL);
+
+  gm_read_file_req_t req;
+  memset (&req, 0, sizeof (req));
+  req.path = cpath;
+  req.max_bytes = (size_t) max64;
+
+  scm_without_guile (read_regular_file_without_guile, &req);
+
+  if (req.err_code != 0)
+    {
+      int err = req.err_code;
+      scm_dynwind_end ();
+      return scm_from_int (-err);
+    }
+
+  if (req.buf)
+    scm_dynwind_free (req.buf);
+
+  SCM bv = scm_c_make_bytevector (req.len);
+  if (req.len > 0U && req.buf != NULL)
+    memcpy (SCM_BYTEVECTOR_CONTENTS (bv), req.buf, req.len);
+  scm_remember_upto_here_1 (bv);
+
+  scm_dynwind_end ();
+  return bv;
+}
+
 void
 gm_init_fds (void)
 {
+  GM_DEF_GSUBR ("gm-read-regular-file-bounded", 2, 0, 0, gm_read_regular_file_bounded);
   GM_DEF_GSUBR ("gm-eventfd-create", 0, 1, 0, gm_eventfd_create);
   GM_DEF_GSUBR ("gm-eventfd-signal!", 1, 1, 0, gm_eventfd_signal_x);
   GM_DEF_GSUBR ("gm-eventfd-drain!", 1, 0, 0, gm_eventfd_drain_x);

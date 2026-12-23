@@ -75,7 +75,7 @@
 
 ;;; --- Structured <rpc-error> ---
 
-(define-record-type <rpc-error>
+(define-hot-record-type <rpc-error>
   (%make-rpc-error code message data)
   rpc-error?
   (code rpc-error-code)
@@ -256,7 +256,7 @@
 
 ;;; --- Lock-Free <rpc-registry> ---
 
-(define-record-type <rpc-registry>
+(define-hot-record-type <rpc-registry>
   (%make-rpc-registry state-box)
   rpc-registry?
   (state-box %rpc-registry-state-box))
@@ -268,7 +268,7 @@
 (define (make-rpc-registry)
   (%make-rpc-registry (make-atomic-box (cons '() '()))))
 
-(define %default-rpc-registry (make-rpc-registry))
+(define-once %default-rpc-registry (make-rpc-registry))
 
 (define (default-rpc-registry)
   %default-rpc-registry)

@@ -8,12 +8,11 @@
   #:use-module (ice-9 binary-ports)
   #:use-module (ice-9 exceptions)
   #:use-module (ice-9 ports)
-  #:use-module (ice-9 threads)
   #:use-module ((guixmacs kernel raw) #:select (GM_EINVAL GM_EFBIG))
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
   ;; INV-B5: strictly lazy autoloads; never import (srfi srfi-13) or (ice-9 textual-ports).
-  #:autoload (fibers scheduler) (current-scheduler)
+  #:autoload (fibers scheduler) (current-scheduler yield-current-task)
   #:autoload (ice-9 pretty-print) (truncated-print)
   #:re-export (validate-bv-slice)
   #:export (;; Numeric, string & alist validation
@@ -50,12 +49,20 @@
             read-port-bounded
             read-regular-file-bounded
             read-regular-file-utf8
-            ;; Concurrency, scoped cleanup, dual-Guile GC guardian pump & source locs
+            ;; Concurrency, Fibers-safe locks, prompt-abort cleanup, GC cohort & hot records
             require-fibers-scheduler
             atomic-next-id!
+            make-nonblocking-lock
+            with-nonblocking-lock
+            %eval-cleanup-box
+            %eval-cancel-defer-box
+            %eval-abort-check
+            call-with-eval-cleanup
             call-with-managed-resource
             register-after-gc-callback!
             make-guardian-pump
+            ensure-hot-record-type!
+            define-hot-record-type
             extract-guile-source-loc))
 
 ;;; ============================================================================
@@ -180,22 +187,23 @@
                          seg
                          (string-append acc "/" seg))))))))
 
-(define %user-module-init-lock (make-mutex))
+(define-once %user-module-init-lock (make-atomic-box #f))
 
 (define (resolve-user-module! mod)
   "Resolve MOD (`#f' for `(guile-user)', an existing module, or a module-name
 list) and safely initialize freshly created empty modules via
-`beautify-user-module!' under a single process-wide lock."
+`beautify-user-module!' under a Fibers-safe non-blocking lock."
   (cond
    ((not mod) (resolve-module '(guile-user)))
    ((module? mod) mod)
    (else
     (let ((m (resolve-module mod)))
-      (with-mutex %user-module-init-lock
-        (when (and (null? (module-uses m))
-                   (not (module-public-interface m))
-                   (not (equal? (module-name m) '(guile))))
-          (beautify-user-module! m)))
+      (with-nonblocking-lock %user-module-init-lock
+        (lambda ()
+          (when (and (null? (module-uses m))
+                     (not (module-public-interface m))
+                     (not (equal? (module-name m) '(guile))))
+            (beautify-user-module! m))))
       m))))
 
 ;;; ============================================================================
@@ -486,38 +494,127 @@ inside MAX-WIRE-BYTES so the truncated output itself stays within the cap."
           next
           (loop)))))
 
+(define (make-nonblocking-lock)
+  "Create a Fibers- and multi-pthread-safe non-blocking atomic lock (INV-F1)."
+  (make-atomic-box #f))
+
+(define-once %eval-cleanup-box (make-parameter #f))
+(define-once %eval-cancel-defer-box (make-parameter #f))
+(define-once %eval-abort-check (make-parameter #f))
+
+(define (with-nonblocking-lock lock thunk)
+  "Execute strictly non-suspending THUNK while holding atomic LOCK.
+Uses a Fiber-local `%eval-cancel-defer-box' counter (avoiding Guile's C
+`call-with-blocked-asyncs' / `scm_dynwind_end' frame, which triggers upstream
+Guile 4.0 Whippet's `scm_async_tick' `pending_asyncs' self-cycle when GC or
+finalizers run inside blocked asyncs) so `abort-to-prompt' eval cancellation is
+deferred until the lock is released, while contended waiters cooperatively yield
+via `yield-current-task'. Preserves multiple return values and introduces zero
+`dynamic-wind' barriers (INV-F1)."
+  (let ((dbox (%eval-cancel-defer-box)))
+    (let acquire ((spins 0))
+      (when dbox
+        (atomic-box-set! dbox (+ (atomic-box-ref dbox) 1)))
+      (if (eq? (atomic-box-compare-and-swap! lock #f #t) #f)
+          (call-with-values
+            (lambda ()
+              (with-exception-handler
+                (lambda (ex)
+                  (atomic-box-set! lock #f)
+                  (when dbox
+                    (atomic-box-set! dbox (- (atomic-box-ref dbox) 1)))
+                  (raise-exception ex))
+                thunk
+                #:unwind? #t))
+            (lambda vals
+              (atomic-box-set! lock #f)
+              (when dbox
+                (let ((rem (- (atomic-box-ref dbox) 1)))
+                  (atomic-box-set! dbox rem)
+                  (when (= rem 0)
+                    (let ((chk (%eval-abort-check)))
+                      (when chk (chk))))))
+              (apply values vals)))
+          (begin
+            (when dbox
+              (let ((rem (- (atomic-box-ref dbox) 1)))
+                (atomic-box-set! dbox rem)
+                (when (= rem 0)
+                  (let ((chk (%eval-abort-check)))
+                    (when chk (chk))))))
+            (cond
+             ((current-scheduler) (yield-current-task))
+             ((>= spins 16) (usleep 50)))
+            (acquire (+ spins 1)))))))
+
+(define (eval-cleanup-push! box fn)
+  (when box
+    (let loop ()
+      (let ((cur (atomic-box-ref box)))
+        (unless (eq? (atomic-box-compare-and-swap! box cur (cons fn cur)) cur)
+          (loop))))))
+
+(define (eval-cleanup-remove! box fn)
+  (when box
+    (let loop ()
+      (let* ((cur (atomic-box-ref box))
+             (next (let rm ((xs cur) (acc '()))
+                     (cond
+                      ((null? xs) (reverse acc))
+                      ((eq? (car xs) fn) (append (reverse acc) (cdr xs)))
+                      (else (rm (cdr xs) (cons (car xs) acc)))))))
+        (unless (eq? (atomic-box-compare-and-swap! box cur next) cur)
+          (loop))))))
+
+(define (call-with-eval-cleanup cleanup! thunk)
+  "Run THUNK and guarantee CLEANUP! runs at most once on normal return,
+exception unwind, or `abort-to-prompt' cancellation inside an async eval
+(INV-F1: zero `dynamic-wind' barriers; preserves multiple return values)."
+  (let* ((ran-box (make-atomic-box #f))
+         (cbox (%eval-cleanup-box))
+         (once-cleanup!
+          (lambda ()
+            (when (eq? (atomic-box-compare-and-swap! ran-box #f #t) #f)
+              (cleanup!)))))
+    (eval-cleanup-push! cbox once-cleanup!)
+    (call-with-values
+      (lambda ()
+        (with-exception-handler
+          (lambda (ex)
+            (eval-cleanup-remove! cbox once-cleanup!)
+            (once-cleanup!)
+            (raise-exception ex))
+          thunk
+          #:unwind? #t))
+      (lambda vals
+        (eval-cleanup-remove! cbox once-cleanup!)
+        (once-cleanup!)
+        (apply values vals)))))
+
 (define (call-with-managed-resource make-res close-res proc)
   "Fibers-safe scoped cleanup helper (never uses `dynamic-wind', preserving INV-F1).
 Calls `(make-res)'; if `(err e)' returns it unchanged, otherwise invokes
-`(proc obj)' and guarantees `(close-res obj)' runs at most once on return or unwind."
+`(proc obj)' and guarantees `(close-res obj)' runs at most once on return,
+exception unwind, or `abort-to-prompt' eval cancellation."
   (result-match (make-res)
     ((err e) (err e))
     ((ok obj)
-     (let ((closed? #f))
-       (define (cleanup!)
-         (unless closed?
-           (set! closed? #t)
-           (close-res obj)))
-       (let ((res (with-exception-handler
-                    (lambda (ex)
-                      (cleanup!)
-                      (raise-exception ex))
-                    (lambda () (proc obj))
-                    #:unwind? #t)))
-         (cleanup!)
-         res)))))
+     (call-with-eval-cleanup
+       (lambda () (close-res obj))
+       (lambda () (proc obj))))))
 
-(define %after-gc-callbacks-box (make-atomic-box '()))
-(define %after-gc-armed-box (make-atomic-box #f))
+(define-once %after-gc-callbacks-box (make-atomic-box '()))
+(define-once %after-gc-armed-box (make-atomic-box #f))
+(define %whippet-sentinel-cohort-size 4)
 
 (define (register-after-gc-callback! thunk)
   "Portable Guile 3.0 (BDW-GC) / Guile 4.0 (Whippet) after-GC registration
 without triggering `-Wunbound-variable' on either matrix cell.
-On Guile 3.0, attaches THUNK to `after-gc-hook'. On Guile 4.0 Whippet, uses a
-self-rearming `(system finalizers)' sentinel (`%default-finalizer-priority' = 0,
-running immediately after `%guardian-finalizer-priority' = 1) rather than
-`add-after-gc-callback!', avoiding upstream Whippet's `pending_asyncs' self-cycle
-when multiple GCs occur inside a single C primitive."
+On Guile 3.0, attaches THUNK to `after-gc-hook'. On Guile 4.0 Whippet, arms a
+4-sentinel pre-rearming `(system finalizers)' generation cohort (`%default-finalizer-priority'
+= 0, running after `%guardian-finalizer-priority' = 1), defeating upstream
+Whippet's `pending_asyncs' self-cycle, unarmed callback windows, concurrent
+`(gc)' LIFO pop races, and single-cell conservative-stack false pinning."
   (let ((guile-mod (resolve-module '(guile))))
     (if (module-bound? guile-mod 'after-gc-hook)
         (add-hook! (module-ref guile-mod 'after-gc-hook) thunk)
@@ -532,52 +629,146 @@ when multiple GCs occur inside a single C primitive."
                   (cas-loop)))))
           (when (and add-fin!
                      (eq? (atomic-box-compare-and-swap! %after-gc-armed-box #f #t) #f))
-            (letrec ((arm!
+            (letrec ((arm-generation!
                       (lambda ()
-                        (add-fin! (cons 'gc-pump '())
-                                  (lambda (_sentinel)
-                                    (for-each (lambda (cb) (false-if-exception (cb)))
-                                              (atomic-box-ref %after-gc-callbacks-box))
-                                    (arm!)))
+                        (let ((rearmed? (make-atomic-box #f)))
+                          (let loop ((i 0))
+                            (when (< i %whippet-sentinel-cohort-size)
+                              (add-fin! (vector 'gc-pump i)
+                                        (lambda (_sentinel)
+                                          ;; Pre-rearm next generation BEFORE running pumps
+                                          (when (eq? (atomic-box-compare-and-swap!
+                                                      rearmed? #f #t)
+                                                     #f)
+                                            (arm-generation!))
+                                          (for-each (lambda (cb) (false-if-exception (cb)))
+                                                    (atomic-box-ref %after-gc-callbacks-box))))
+                              (loop (+ i 1)))))
                         #f)))
-              (arm!)))))))
+              (arm-generation!)))))))
 
 (define* (make-guardian-pump guardian finalize!
                              #:optional (state-box (make-atomic-box 'idle)))
   "Return a non-blocking, re-entrancy-safe 3-state CAS guardian pump thunk
 (`idle' -> `pumping' -> `again'). Safe to invoke from Guile 3.0 `after-gc-hook'
-or Guile 4.0 `add-after-gc-callback!'."
+or Guile 4.0 Whippet finalizer callbacks (INV-F1 / INV-F3: zero `dynamic-wind')."
   (define (drain-once!)
     (let loop ()
       (let ((obj (guardian)))
         (when obj
-          (finalize! obj)
+          (false-if-exception (finalize! obj))
           (loop)))))
   (lambda ()
     (let try-claim ()
       (let ((prev (atomic-box-compare-and-swap! state-box 'idle 'pumping)))
         (cond
          ((eq? prev 'idle)
-          (let ((clean-exit? #f))
-            (dynamic-wind
-              (lambda () #f)
-              (lambda ()
-                (let pump-loop ()
-                  (drain-once!)
-                  (let ((st (atomic-box-compare-and-swap! state-box 'pumping 'idle)))
-                    (if (eq? st 'pumping)
-                        (set! clean-exit? #t)
-                        (begin
-                          (atomic-box-set! state-box 'pumping)
-                          (pump-loop))))))
-              (lambda ()
-                (unless clean-exit?
-                  (atomic-box-set! state-box 'idle))))))
+          (with-exception-handler
+            (lambda (ex)
+              (atomic-box-set! state-box 'idle)
+              (raise-exception ex))
+            (lambda ()
+              (let pump-loop ()
+                (drain-once!)
+                (let ((st (atomic-box-compare-and-swap! state-box 'pumping 'idle)))
+                  (unless (eq? st 'pumping)
+                    (atomic-box-set! state-box 'pumping)
+                    (pump-loop)))))
+            #:unwind? #t))
          ((eq? prev 'pumping)
           (let ((prev2 (atomic-box-compare-and-swap! state-box 'pumping 'again)))
             (when (eq? prev2 'idle)
               (try-claim))))
          (else #f))))))
+
+;;; ============================================================================
+;;; 8. Hot-reloadable non-generative record types
+;;; ============================================================================
+
+(define (ensure-hot-record-type! mod type-name fields)
+  "Return an existing `record-type?' RTD bound to TYPE-NAME in MOD when its
+field list matches FIELDS, preserving live instance predicates across
+`module/reload'; otherwise mint a fresh `make-record-type'."
+  (let* ((var (and mod (module-local-variable mod type-name)))
+         (prev (and var (variable-bound? var) (variable-ref var))))
+    (if (and prev
+             (record-type? prev)
+             (equal? (record-type-fields prev) fields))
+        prev
+        (make-record-type type-name fields))))
+
+(define-syntax define-hot-record-type
+  (lambda (stx)
+    (syntax-case stx ()
+      ((_ type-name (ctor ctor-arg ...) pred field-spec ...)
+       (let* ((field-specs #'(field-spec ...))
+              (field-names
+               (map (lambda (fs)
+                      (syntax-case fs ()
+                        ((fname getter) (syntax->datum #'fname))
+                        ((fname getter setter) (syntax->datum #'fname))))
+                    field-specs))
+              (ctor-args #'(ctor-arg ...))
+              (ctor-arg-syms (map syntax->datum ctor-args))
+              (ctor-arg-alist (map cons ctor-arg-syms ctor-args))
+              (check-ctor-arg
+               (lambda (sym)
+                 (unless (memq sym field-names)
+                   (syntax-violation 'define-hot-record-type
+                                     "constructor argument not in record fields"
+                                     stx sym))))
+              (init-exprs
+               (map (lambda (fn)
+                      (let ((pair (assq fn ctor-arg-alist)))
+                        (if pair
+                            (cdr pair)
+                            #'(if #f #f))))
+                    field-names))
+              (accessor-defs
+               (let lp ((specs field-specs) (idx 0) (acc '()))
+                 (if (null? specs)
+                     (reverse acc)
+                     (let ((fs (car specs))
+                           (idx-stx (datum->syntax stx idx)))
+                       (syntax-case fs ()
+                         ((_fname getter)
+                          (lp (cdr specs) (+ idx 1)
+                              (cons
+                               #`(define (getter s)
+                                   (if (and (struct? s) (eq? (struct-vtable s) type-name))
+                                       (struct-ref s #,idx-stx)
+                                       (scm-error 'wrong-type-arg 'getter
+                                                  "Wrong type argument: ~S"
+                                                  (list s) (list s))))
+                               acc)))
+                         ((_fname getter setter)
+                          (lp (cdr specs) (+ idx 1)
+                              (cons
+                               #`(begin
+                                   (define (getter s)
+                                     (if (and (struct? s) (eq? (struct-vtable s) type-name))
+                                         (struct-ref s #,idx-stx)
+                                         (scm-error 'wrong-type-arg 'getter
+                                                    "Wrong type argument: ~S"
+                                                    (list s) (list s))))
+                                   (define (setter s v)
+                                     (if (and (struct? s) (eq? (struct-vtable s) type-name))
+                                         (struct-set! s #,idx-stx v)
+                                         (scm-error 'wrong-type-arg 'setter
+                                                    "Wrong type argument: ~S"
+                                                    (list s) (list s)))))
+                               acc)))))))))
+         (for-each check-ctor-arg ctor-arg-syms)
+         #`(begin
+             (define type-name
+               (ensure-hot-record-type! (current-module)
+                                        'type-name
+                                        '#,(datum->syntax stx field-names)))
+             (define (ctor ctor-arg ...)
+               (make-struct/simple type-name #,@init-exprs))
+             (define (pred obj)
+               (and (struct? obj) (eq? (struct-vtable obj) type-name)))
+             #,@accessor-defs))))))
 
 (define (extract-guile-source-loc src)
   "Normalize Guile source tuples `(offset file line . col)' and `#(file line col)'

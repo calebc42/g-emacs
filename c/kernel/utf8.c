@@ -597,6 +597,18 @@ gm_copy_process_environ (void)
   return copy;
 }
 
+char *
+gm_getenv_dup (const char *name)
+{
+  if (!name || name[0] == '\0' || strchr (name, '=') != NULL)
+    return NULL;
+  pthread_mutex_lock (&g_env_lock);
+  const char *val = getenv (name);
+  char *copy = val ? strdup (val) : NULL;
+  pthread_mutex_unlock (&g_env_lock);
+  return copy;
+}
+
 static SCM
 gm_getenv_bytes (SCM s_name)
 {

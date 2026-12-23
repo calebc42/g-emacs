@@ -11,6 +11,7 @@
 
 #include <limits.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define GM_CHUNK_BLOCK_BYTES     128U
@@ -396,6 +397,11 @@ gm_chunk_analyze_x (SCM s_bytes, SCM s_masks, SCM s_summary_out)
   if (SCM_BYTEVECTOR_LENGTH (s_summary_out) != GM_CHUNK_SUMMARY_BYTES)
     scm_misc_error (fn, "summary output bytevector must be 88 bytes", SCM_EOL);
 
+  if (scm_is_eq (s_bytes, s_masks)
+      || scm_is_eq (s_bytes, s_summary_out)
+      || scm_is_eq (s_masks, s_summary_out))
+    scm_misc_error (fn, "bytevector arguments must not alias", SCM_EOL);
+
   const uint8_t *bytes = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_bytes);
   uint8_t *masks_ptr = (uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_masks);
   uint8_t *summary_ptr = (uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_summary_out);
@@ -452,15 +458,21 @@ gm_chunk_point_to_byte (SCM s_masks, SCM s_row, SCM s_col, SCM s_chunk_len)
   uint32_t line_start = (row == 0U)
                           ? 0U
                           : (masks_nth_set_bit (blocks, nb, GM_MASK_NEWLINES, row - 1U) + 1U);
+  if (line_start > chunk_len)
+    line_start = chunk_len;
   uint32_t line_end = (row < total_nl)
                         ? masks_nth_set_bit (blocks, nb, GM_MASK_NEWLINES, row)
                         : chunk_len;
+  if (line_end > chunk_len)
+    line_end = chunk_len;
 
   uint32_t max_col = (line_end > line_start) ? (line_end - line_start) : 0U;
   uint32_t clamped_col = (target_col > (uint64_t) max_col)
                            ? max_col
                            : (uint32_t) target_col;
   uint32_t raw_byte = line_start + clamped_col;
+  if (raw_byte > chunk_len)
+    raw_byte = chunk_len;
   if (raw_byte < chunk_len)
     {
       while (raw_byte > line_start
@@ -519,6 +531,8 @@ gm_chunk_count_to_byte (SCM s_masks, SCM s_kind, SCM s_target, SCM s_chunk_len)
       if (b >= 2U)
         b -= 2U;
     }
+  if (b > chunk_len)
+    b = chunk_len;
   return scm_from_uint32 (b);
 }
 
@@ -594,6 +608,22 @@ gm_chunk_build_masks (SCM s_bytes)
   return s_masks;
 }
 
+typedef struct
+{
+  uint16_t *heap_ptr;
+} gm_chunk_cuts_guard_t;
+
+static void
+chunk_cuts_guard_free (void *data)
+{
+  gm_chunk_cuts_guard_t *g = (gm_chunk_cuts_guard_t *) data;
+  if (g->heap_ptr)
+    {
+      free (g->heap_ptr);
+      g->heap_ptr = NULL;
+    }
+}
+
 static SCM
 gm_rope_chunk_bytevector (SCM s_src, SCM s_start, SCM s_count)
 {
@@ -609,15 +639,48 @@ gm_rope_chunk_bytevector (SCM s_src, SCM s_start, SCM s_count)
       return scm_cons (empty_vec, empty_bv);
     }
 
+  uint16_t stack_cuts[256];
+  uint16_t *cuts = stack_cuts;
+  size_t cuts_cap = 256U;
   size_t n_chunks = 0U;
+  gm_chunk_cuts_guard_t cg = { NULL };
+
+  scm_dynwind_begin (0);
+  scm_dynwind_unwind_handler (chunk_cuts_guard_free, &cg, SCM_F_WIND_EXPLICITLY);
+
   {
     const uint8_t *base = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_src) + start;
     size_t off = 0U;
     while (off < count)
       {
         size_t cut = chunk_next_cut_len (base + off, count - off);
+        if (cut == 0U || cut > GM_CHUNK_MAX_BYTES)
+          scm_misc_error (fn, "internal chunk cut error", SCM_EOL);
+        if (n_chunks == cuts_cap)
+          {
+            if (cuts_cap > SIZE_MAX / (2U * sizeof (uint16_t)))
+              scm_misc_error (fn, "chunk count overflow", SCM_EOL);
+            size_t new_cap = cuts_cap * 2U;
+            uint16_t *nc;
+            if (!cg.heap_ptr)
+              {
+                nc = (uint16_t *) malloc (new_cap * sizeof (uint16_t));
+                if (!nc)
+                  scm_misc_error (fn, "out of memory", SCM_EOL);
+                memcpy (nc, stack_cuts, n_chunks * sizeof (uint16_t));
+              }
+            else
+              {
+                nc = (uint16_t *) realloc (cg.heap_ptr, new_cap * sizeof (uint16_t));
+                if (!nc)
+                  scm_misc_error (fn, "out of memory", SCM_EOL);
+              }
+            cg.heap_ptr = nc;
+            cuts = nc;
+            cuts_cap = new_cap;
+          }
+        cuts[n_chunks++] = (uint16_t) cut;
         off += cut;
-        n_chunks++;
       }
     scm_remember_upto_here_1 (s_src);
   }
@@ -631,13 +694,7 @@ gm_rope_chunk_bytevector (SCM s_src, SCM s_start, SCM s_count)
   size_t off = 0U;
   for (size_t i = 0U; i < n_chunks; i++)
     {
-      size_t cut;
-      {
-        const uint8_t *base = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_src) + start;
-        cut = chunk_next_cut_len (base + off, count - off);
-        scm_remember_upto_here_1 (s_src);
-      }
-
+      size_t cut = (size_t) cuts[i];
       SCM cbv = scm_c_make_bytevector (cut);
 
       {
@@ -659,6 +716,7 @@ gm_rope_chunk_bytevector (SCM s_src, SCM s_start, SCM s_count)
       off += cut;
     }
 
+  scm_dynwind_end ();
   scm_remember_upto_here_2 (chunks_vec, summaries_bv);
   scm_remember_upto_here_1 (s_src);
   return scm_cons (chunks_vec, summaries_bv);

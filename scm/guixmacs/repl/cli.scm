@@ -42,7 +42,8 @@
                                         current-read-waiter)
   #:export (run-interactive-repl
             run-repl-daemon
-            run-repl-client))
+            run-repl-client
+            run-repl-oneshot))
 
 (define %repl-stdin-wb-tag (make-prompt-tag 'gm-repl-stdin-would-block))
 
@@ -201,13 +202,13 @@
           (when (and (list? d) (string? (assq-ref d 'stdout))
                      (> (string-length (assq-ref d 'stdout)) 0))
             (display (assq-ref d 'stdout)))
-          (format #t "ERROR (~a): ~a~a~%"
+          (format (current-error-port) "ERROR (~a): ~a~a~%"
                   (rpc-error-code e)
                   (rpc-error-message e)
                   (if eid (format #f "  [error $~a; use ,bt or ,locals]" eid) ""))))
       (unless (rpc-error? e)
-        (format #t "ERROR: ~a~%" (repl-format-any-error e)))
-      (force-output)))))
+        (format (current-error-port) "ERROR: ~a~%" (repl-format-any-error e)))
+      (force-output (current-error-port))))))
 
 (define (repl-print-meta-help)
   (display
@@ -888,53 +889,57 @@
              (choice-operation (get-operation line-chan)
                                (get-operation sigint-chan)
                                stop-op))))
-      (with-exception-handler
-        (lambda (ex)
-          (trigger-stop!)
-          (restore-stdin!)
-          (when watcher (close-signal-watcher! watcher))
-          (raise-exception ex))
-        (lambda ()
-          (let loop ((accum ""))
-            (print-prompt! (not (string-null? accum)))
-            (let ((ev (next-event)))
-              (cond
-               ((or (eq? ev 'eof) (eq? ev 'stopped))
-                (unless (string-null? (repl-trim-string accum))
-                  (repl-print-eval-result ((repl-be-eval-region be) accum #f) last-err-box))
-                (when tty? (newline) (force-output)))
-               ((eq? ev 'sigint)
-                (when tty? (display "\n(interrupted)\n") (force-output))
-                (loop ""))
-               ((and (pair? ev) (eq? (car ev) 'line))
-                (let* ((line (cdr ev))
-                       (trimmed (repl-trim-string line)))
-                  (cond
-                   ((and (string-null? accum) (string-null? trimmed))
-                    (loop ""))
-                   ((and (string-null? accum) (char=? (string-ref trimmed 0) #\,))
-                    (if (eq? (repl-dispatch-meta-command! be trimmed last-err-box) 'quit)
-                        (trigger-stop!)
-                        (loop "")))
-                   (else
-                    (let ((next-accum (if (string-null? accum)
-                                          line
-                                          (string-append accum "\n" line))))
-                      (if (repl-sexp-incomplete? next-accum)
-                          (loop next-accum)
-                          (let ((ccond (make-condition)))
-                            (atomic-box-set! active-cancel-box ccond)
-                            (let ((res ((repl-be-eval-region be)
-                                        next-accum (wait-operation ccond))))
-                              (atomic-box-set! active-cancel-box #f)
-                              (repl-print-eval-result res last-err-box))
-                            (loop ""))))))))
-               (else (loop accum))))))
-        #:unwind? #t))
-    (trigger-stop!)
-    (restore-stdin!)
-    (when watcher (close-signal-watcher! watcher))
-    0))
+      (let ((stopped-by-remote? #f))
+        (with-exception-handler
+          (lambda (ex)
+            (trigger-stop!)
+            (restore-stdin!)
+            (when watcher (close-signal-watcher! watcher))
+            (raise-exception ex))
+          (lambda ()
+            (let loop ((accum ""))
+              (print-prompt! (not (string-null? accum)))
+              (let ((ev (next-event)))
+                (cond
+                 ((eq? ev 'eof)
+                  (unless (string-null? (repl-trim-string accum))
+                    (repl-print-eval-result ((repl-be-eval-region be) accum #f) last-err-box))
+                  (when tty? (newline) (force-output)))
+                 ((eq? ev 'stopped)
+                  (set! stopped-by-remote? #t)
+                  (when tty? (newline) (force-output)))
+                 ((eq? ev 'sigint)
+                  (when tty? (display "\n(interrupted)\n") (force-output))
+                  (loop ""))
+                 ((and (pair? ev) (eq? (car ev) 'line))
+                  (let* ((line (cdr ev))
+                         (trimmed (repl-trim-string line)))
+                    (cond
+                     ((and (string-null? accum) (string-null? trimmed))
+                      (loop ""))
+                     ((and (string-null? accum) (char=? (string-ref trimmed 0) #\,))
+                      (if (eq? (repl-dispatch-meta-command! be trimmed last-err-box) 'quit)
+                          (trigger-stop!)
+                          (loop "")))
+                     (else
+                      (let ((next-accum (if (string-null? accum)
+                                            line
+                                            (string-append accum "\n" line))))
+                        (if (repl-sexp-incomplete? next-accum)
+                            (loop next-accum)
+                            (let ((ccond (make-condition)))
+                              (atomic-box-set! active-cancel-box ccond)
+                              (let ((res ((repl-be-eval-region be)
+                                          next-accum (wait-operation ccond))))
+                                (atomic-box-set! active-cancel-box #f)
+                                (repl-print-eval-result res last-err-box))
+                              (loop ""))))))))
+                 (else (loop accum))))))
+          #:unwind? #t)
+        (trigger-stop!)
+        (restore-stdin!)
+        (when watcher (close-signal-watcher! watcher))
+        (if (and stopped-by-remote? (not tty?)) 1 0)))))
 
 ;;; --- Top-level CLI runners ---
 
@@ -1066,8 +1071,101 @@
                                         (or (and (list? info) (assq-ref info 'guile-version)) "?")
                                         (or (and (list? info) (assq-ref info 'gc-backend)) "?")
                                         path)))
-                   (set! exit-code (repl-run-session-loop! be banner stop-cond closed-op))
+                   (let ((rc (repl-run-session-loop! be banner stop-cond closed-op)))
+                     (set! exit-code
+                           (if (and (= rc 0) (repl-client-last-error client)) 1 rc)))
                    (repl-client-close! client)))))
+         #:unwind? #t))
+     #:drain? #f)
+    exit-code))
+
+(define* (run-repl-oneshot #:key
+                           (socket-path #f)
+                           (mode 'eval)
+                           (code #f)
+                           (module '(guile-user))
+                           (sexp? #f)
+                           (method #f)
+                           (params '()))
+  "Run a one-shot RPC request (`mode = 'rpc') or remote evaluation (`mode = 'eval')
+against a running guixmacs daemon without touching stdin or leaving hanging Fibers."
+  (let ((exit-code 0))
+    (run-fibers
+     (lambda ()
+       (with-exception-handler
+         (lambda (ex)
+           (format (current-error-port) "guixmacs: fatal error: ~s~%" ex)
+           (set! exit-code 1))
+         (lambda ()
+           (repl-ignore-sigpipe!)
+           (let* ((path (or socket-path (default-repl-socket-path)))
+                  (watcher-res (make-signal-watcher (list GM_SIGINT GM_SIGTERM GM_SIGHUP)))
+                  (watcher (and (ok? watcher-res) (ok-value watcher-res)))
+                  (cancel-cond (make-condition))
+                  (done-cond (make-condition))
+                  (interrupted-box (make-atomic-box #f)))
+             (when watcher
+               (spawn-fiber
+                (lambda ()
+                  (let ((ev (perform-operation
+                             (choice-operation
+                              (wrap-operation (wait-operation done-cond) (lambda () 'done))
+                              (wrap-operation (signal-watcher-operation watcher)
+                                              (lambda (_s) 'signal))))))
+                    (when (eq? ev 'signal)
+                      (atomic-box-set! interrupted-box #t)
+                      (signal-condition! cancel-cond))))))
+             (let ((res
+                    (with-exception-handler
+                      (lambda (ex)
+                        (signal-condition! done-cond)
+                        (when watcher (false-if-exception (close-signal-watcher! watcher)))
+                        (raise-exception ex))
+                      (lambda ()
+                        (call-with-repl-client
+                         (lambda (client)
+                           (let ((cancel-op (wait-operation cancel-cond)))
+                             (if (eq? mode 'rpc)
+                                 (repl-client-request client method params
+                                                      #:cancel-operation cancel-op)
+                                 (repl-client-eval-region client code
+                                                          #:module module
+                                                          #:cancel-operation cancel-op))))
+                         path
+                         #:client-name "guixmacs-oneshot"))
+                      #:unwind? #t)))
+               (signal-condition! done-cond)
+               (when watcher (false-if-exception (close-signal-watcher! watcher)))
+               (cond
+                ((ok? res)
+                 (let ((val (ok-value res)))
+                   (cond
+                    ((or (eq? mode 'rpc) sexp?)
+                     (write val)
+                     (newline)
+                     (force-output))
+                    (else
+                     (repl-print-eval-result res (make-atomic-box #f)))))
+                 (set! exit-code 0))
+                (else
+                 (let ((e (err-error res)))
+                   (if (and (eq? mode 'eval) (not sexp?))
+                       (repl-print-eval-result res (make-atomic-box #f))
+                       (begin
+                         (if sexp?
+                             (begin
+                               (write (if (rpc-error? e)
+                                          `(err (code . ,(rpc-error-code e))
+                                                (message . ,(rpc-error-message e))
+                                                (data . ,(rpc-error-data e)))
+                                          `(err (message . ,(repl-format-any-error e))))
+                                      (current-error-port))
+                               (newline (current-error-port)))
+                             (format (current-error-port)
+                                     "guixmacs: ~a~%"
+                                     (repl-format-any-error e)))
+                         (force-output (current-error-port)))))
+                 (set! exit-code (if (atomic-box-ref interrupted-box) 130 1)))))))
          #:unwind? #t))
      #:drain? #f)
     exit-code))

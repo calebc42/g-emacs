@@ -90,6 +90,12 @@ gm_subr (gm_fn_t fn)
 int gm_set_nonblock_cloexec (int fd);
 
 static inline int
+gm_is_exact_foreign_type (SCM obj, SCM ftype)
+{
+  return SCM_STRUCTP (obj) && scm_is_eq (scm_struct_vtable (obj), ftype);
+}
+
+static inline int
 gm_is_mutable_bytevector (SCM bv)
 {
 #ifdef SCM_F_BYTEVECTOR_IMMUTABLE
@@ -137,6 +143,8 @@ typedef struct
 #define GM_HANDLE_NONE ((size_t) -1)
 #define GM_HANDLE_TABLE_INIT { NULL, 0U, GM_HANDLE_NONE }
 
+uint64_t gm_splitmix64 (uint64_t x);
+uint64_t gm_process_secret (void);
 void gm_handle_seed_init (void);
 uintptr_t gm_handle_register_locked (gm_handle_table_t *ht, void *ptr);
 void *gm_handle_lookup_locked (const gm_handle_table_t *ht, uintptr_t tok);
@@ -155,6 +163,7 @@ SCM gm_utf8_to_scm_lossy (const char *s, size_t len);
 char *gm_scm_to_c_bytes (SCM obj, const char *func_name, int arg_pos);
 char *gm_scm_string_to_c_nulfree (SCM obj, const char *func_name, int arg_pos);
 char **gm_copy_process_environ (void);
+char *gm_getenv_dup (const char *name);
 
 void gm_init_utf8 (void);
 void gm_init_fds (void);

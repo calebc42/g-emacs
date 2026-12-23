@@ -81,8 +81,14 @@ gm_bytevector_slice (SCM bv, int bv_arg_pos, SCM s_start, SCM s_count,
   size_t start = 0;
   size_t count = 0;
   gm_bytevector_slice_bounds (bv, bv_arg_pos, s_start, s_count, &start, &count, func_name);
+  if (count == 0U)
+    {
+      *out_ptr = NULL;
+      *out_len = 0U;
+      return;
+    }
   const uint8_t *base = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (bv);
-  *out_ptr = (count == 0) ? NULL : (base + start);
+  *out_ptr = base + start;
   *out_len = count;
 }
 
@@ -98,13 +104,19 @@ gm_bytevector_slice (SCM bv, int bv_arg_pos, SCM s_start, SCM s_count,
 
 static _Atomic uint64_t g_handle_salt = 0x9e3779b97f4a7c15ULL;
 
-static uint64_t
+uint64_t
 gm_splitmix64 (uint64_t x)
 {
   x += 0x9e3779b97f4a7c15ULL;
   x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
   x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
   return x ^ (x >> 31U);
+}
+
+uint64_t
+gm_process_secret (void)
+{
+  return atomic_load_explicit (&g_handle_salt, memory_order_relaxed);
 }
 
 void

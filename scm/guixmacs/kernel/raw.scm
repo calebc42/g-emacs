@@ -42,6 +42,7 @@
             gm-timerfd-create
             gm-timerfd-arm!
             gm-timerfd-read!
+            gm-read-regular-file-bounded
             ;; epoll & signal constants
             GM_EPOLL_MAX_BATCH
             GM_EPOLL_CTL_ADD
@@ -92,7 +93,7 @@
             gm-pool-begin-shutdown!
             gm-pool-destroy!
             gm-pool-destroy-detach-fd!
-            ;; M1A 128-byte Rope chunk C11 bitmask primitives
+            ;; M1A 1 KiB multi-block Rope chunk C11 bitmask primitives
             gm-chunk-analyze!
             gm-chunk-build-masks
             gm-chunk-byte->point

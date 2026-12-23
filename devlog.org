@@ -10610,6 +10610,871 @@ Changes Made
       packed queries (plus malformed UTF-8 / UINT32_MAX-boundary byte offsets), matching the adversarial hardening
       we did on M0's FDs/PTYs/worker pool.
 
+** Adversarial Review
+   Milestone 1 Adversarial Audit & Dogfood-Tooling Hardening Plan
+
+  Important
+  Purpose: Resolve every memory-safety, concurrency/preemption, UTF-8/raw-byte, scaling, and live-daemon dogfooding defect uncovered by a full line-by-line adversarial audit of Milestones 1A–1D and the M0.5 Fibers/REPL/hot-reload substrate before Milestone 2 builds the 120 Hz Compose SlotTable/MVCC
+  reactive loop and -nw TTY renderer on top.
+  ──────
+  1. Executive Audit Summary & Severity Matrix
+
+  A complete line-by-line audit across both Cell 1 (Guile 3.0.11 BDW-GC) and Cell 2 (Guile 4.0 guile-whippet parallel moving MMC) identified 41 deduplicated findings: 12 Critical, 16 High, 8 Medium, and 5 Low.
+
+  Verified Clean Baseline
+
+  • SWAR / u128 Bitmask Math (chunk.c): Zero __int128 UB; explicit 0/64/>=128 shift guards; exact nth_set_bit_u64.
+  • Whippet Bytevector Mutability Tags (kernel.h): Exact match on both Guile 3.0.11 and Guile 4.0 Whippet.
+  • Static Purity Invariants (INV-C1, INV-C3, INV-C5, INV-U1, INV-B5): Zero SCM fields in C structs; zero C-to-Scheme upcalls; 1-to-1 raw.scm export parity; associative 11-field <text-summary> monoid; algebraic B+ [6, 12] rebalancing verified across all fanout branches; buffer.scm copies <ts-tree> before ts-tree-apply-delta! so already-published MVCC snapshots are not mutated in place.
+  ──────
+  1.1 C11 Kernel & Launcher Findings (C-01 – C-14)
+
+   ID   │ Severity │ Invariant(s)     │ Location                                                             │ Root Cause
+  ──────┼──────────┼──────────────────┼──────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   C-01 │ CRITICAL │ INV-TS2, INV-C2  │ treesitter.c, treesitter.c                                           │ Missing _Atomic size_t refcount on gm_ts_parser_wrap_t / gm_ts_tree_wrap_t / gm_ts_query_wrap_t. Concurrent *-free! causes C-heap UAF and destroys locked qw->cursor_lock (POSIX UB); foreign-
+        │          │                  │                                                                      │ object slot-0 read/zero races outside g_ts_*_lock; no non-blocking concurrency guard against simultaneous TSParser / ts_tree_edit mutation.
+   C-02 │ CRITICAL │ INV-TS2          │ treesitter.c, treesitter.c, treesitter.c                             │ Pure-Scheme TSNode UAF: ts_tree_edit COW-replaces & frees Subtree* nodes along the edited spine while keeping outer TSTree* address identical, so pre-edit <ts-node>s pass node.tree == tw->tree
+        │          │                  │                                                                      │ and dereference freed memory. Also vulnerable to TSTree* malloc ABA reuse and mutable 32-byte POD pointer forgery.
+   C-03 │ CRITICAL │ INV-TS3          │ treesitter.c, treesitter.scm                                         │ Paused TSParser retains un-refcounted const Subtree * pointers into old_tree inside reusable_node. An exception/abort mid-slice or resuming with a freed/edited/different old_tree causes
+        │          │                  │                                                                      │ immediate C-heap UAF.
+   C-04 │ CRITICAL │ INV-TS1, INV-TS2 │ treesitter.c, treesitter.c, treesitter.c                             │ Missing language-equality checks (qw->lang == tw->lang, ow->lang == pw->lang, ow->lang == nw->lang) allow cross-grammar OOB symbol/field table indexing inside libtree-sitter.
+   C-05 │ CRITICAL │ INV-R2           │ treesitter.c, treesitter.c                                           │ Concurrent Scheme mutation TOCTOU on mutable chunks-vec / ends-u32 during the <= 1.5 ms ts_parser_parse_with_options slice can cause type confusion (SCM_BYTEVECTOR_CONTENTS on non-bv) or Whippet
+        │          │                  │                                                                      │ heap OOB read in ts_chunk_read.
+   C-06 │ CRITICAL │ INV-C3           │ treesitter.c, treesitter.c, treesitter.c                             │ SCM_IS_A_P / scm_assert_foreign_object_type accepts GOOPS indirect subclasses whose raw slot 0 holds a traced SCM pointer; zeroing slot 0 in *-free! corrupts the GC heap. (pty.c and pool.c
+        │          │                  │                                                                      │ already check exact vtable equality.)
+   C-07 │ HIGH     │ INV-R1           │ chunk.c                                                              │ Two-pass concurrent-mutation TOCTOU in gm_rope_chunk_bytevector: re-running chunk_next_cut_len in Pass 2 after counting n_chunks in Pass 1 can silently truncate tail bytes or emit a 0-byte chunk
+        │          │                  │                                                                      │ violating INV-R1.
+   C-08 │ HIGH     │ INV-TS2          │ treesitter.c, treesitter.c, treesitter.c, treesitter.c, treesitter.c │ 7 C-heap malloc / handle-table slot leaks when Guile throws a non-local exit (longjmp) out of scm_make_foreign_object_1, scm_make_u32vector, or gm_scm_string_to_c_nulfree.
+   C-09 │ HIGH     │ Memory Safety    │ treesitter.c, treesitter.c, treesitter.c                             │ 32-bit size_t multiplication overflow (new_cap * 8 * sizeof(uint32_t)) -> C heap buffer overflow; silently ignored malformed s_limits_u32; 64-bit uint32_t truncation of included_ranges count.
+   C-10 │ HIGH     │ INV-E2           │ treesitter.c, treesitter.scm                                         │ Unvalidated inverted TSInputEdit (old_end < start, new_end < start, inverted points, or > INT32_MAX) triggers uint32_t underflow inside libtree-sitter.
+   C-11 │ MEDIUM   │ INV-C2, INV-TS1  │ treesitter.c                                                         │ Blocking dlopen on mutator thread under g_ts_lang_lock without scm_without_guile; unsynchronized getenv; : cache-key collision; (int) dir_len truncation; uninitialized errbuf.
+   C-12 │ MEDIUM   │ UBSan            │ treesitter.c, treesitter.c, treesitter.c, kernel.c                   │ Empty #vu8() NULL pointer UBSan hazard passed to libtree-sitter; uint32_t truncation on child_by_field_name; NULL capture-name overread.
+   C-13 │ MEDIUM   │ INV-F5           │ main.c, main.c, main.c                                               │ Multi-threaded setenv race (gm_signal_watchdog_start() spawns a pthread before setenv / merge_env_path); readlink truncation check >= sizeof(exe) is dead code when capped at sizeof(exe) - 1.
+   C-14 │ LOW      │ INV-R1, INV-TS3  │ chunk.c, treesitter.c, treesitter.c, raw.scm                         │ Crafted s_masks OOB return & input/output aliasing in chunk.c; pre-allocation Whippet root registration order; zero-width MISSING node duplicated on adjacent half-open viewport queries.
+  ──────
+  1.2 SumTree, Rope, Tree-Sitter Scheme & Bundler Findings (S-01 – S-09)
+
+   ID   │ Severity │ Invariant(s)           │ Location                                    │ Root Cause
+  ──────┼──────────┼────────────────────────┼─────────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   S-01 │ HIGH     │ B+ Coalesce            │ sumtree.scm                                 │ join-nodes misses rightward cascading coalesces; coalesce-items-vector misses leftward cascading coalesces; both silently drop items >= 3 and crash on '().
+   S-02 │ HIGH     │ INV-R1, INV-R3         │ rope.scm, chunk.c                           │ coalesce-chunks rejects k = 3 (1023 + 512 + 513) when merging two 1024B chunks across a raw-lead + UTF-8-continuation seam, leaving valid multi-byte UTF-8 split across leaf chunks.
+   S-03 │ HIGH     │ INV-R1, INV-R3         │ rope.scm                                    │ rope-replace/delta single-chunk fast path only falls back on (= rel-start 0) / (= rel-end clen) instead of (< rel-start 3) / (> rel-end (- clen 3)), splitting newly formed 3/4-byte UTF-8 codepoints across seams.
+   S-04 │ HIGH     │ INV-TS3, INV-F1        │ treesitter.scm                              │ Concurrent <ts-parser> reuse across yielded Fibers corrupts TSParser*; ts-parse-rope fails to reset raw-parser at entry and on exception unwind (on-slice / cancel?).
+   S-05 │ HIGH     │ INV-U2, INV-E2         │ rope.scm                                    │ rope-read-file routes <os-path> through lossy os-path->display-string (U+FFFD substitution — can open the wrong file!) and lacks INV-E2 assertions on path and max-bytes.
+   S-06 │ HIGH     │ INV-F1, INV-F2, INV-F3 │ util.scm                                    │ Whippet single-pair finalizer sentinel has an unarmed GC window during callback execution, concurrent (gc) vs finalization_thread LIFO pop race, conservative-stack single-cell false-pinning deadzone, and dynamic-
+        │          │                        │                                             │ wind in make-guardian-pump.
+   S-07 │ MEDIUM   │ INV-R2 / MVCC          │ rope.scm                                    │ Non-atomic %set-chunk-masks! mutation on <chunk> across shared MVCC <rope> snapshots.
+   S-08 │ MEDIUM   │ INV-B4                 │ bundle-go.scm                               │ Double -O2 Tree-IL lowering per module, stale last-env leak on empty files, non-PID .tmp path, and inaccurate zero-copy comment.
+   S-09 │ LOW      │ INV-E2                 │ treesitter.scm, treesitter.scm, sumtree.scm │ Missing INV-E2 &assertion guards on manually constructed <rope-edit-delta>, %ts-max-buffer-bytes parameter converter, and sumtree-for-each* / sumtree-fold procedure args.
+  ──────
+  1.3 Buffer, DisplayMap & Inspector Findings (B-01 – B-06, D-01 – D-06, I-01 – I-02)
+
+   ID   │ Severity │ Invariant(s)     │ Location                                                           │ Root Cause
+  ──────┼──────────┼──────────────────┼────────────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   B-01 │ CRITICAL │ MVCC / INV-F1    │ buffer.scm, buffer.scm                                             │ call-with-buffer-transaction releases buffer-lock across (thunk) with buffer-global tx-depth/tx-state: concurrent Fibers alias/crash ((vector-set! #f ...)), caught inner transactions do not roll
+        │          │                  │                                                                    │ back, prompt-abort permanently wedges tx-depth, uncommitted edits leak into buffer-snap-box, and undo!/redo! are unguarded mid-transaction.
+   B-02 │ CRITICAL │ INV-R1, INV-E2   │ buffer.scm, buffer.scm                                             │ <anchor> omits buffer-id (allowing silent cross-buffer anchor forgery & mid-codepoint slicing), and buffer-anchor-at omits (rope-valid-char-boundary? rope byte-off).
+   B-03 │ HIGH     │ Complexity       │ buffer.scm, buffer.scm                                             │ locus-base-between halves 32768 (15 steps/level) on BOF prepending -> O(K) list depth (O(K^2) time/space); forward sequential typing allocates fresh bases per keystroke so frag-coalesce never
+        │          │                  │                                                                    │ coalesces (O(K) fragments).
+   B-04 │ HIGH     │ INV-TS1          │ buffer.scm, buffer.scm                                             │ buffer-set-language! does not bump version or check language in publish-syntax-tree!, allowing an in-flight lang-A parse to publish onto a lang-B snapshot, leaving the background syntax Fiber
+        │          │                  │                                                                    │ asleep on lang-B, and desyncing fiber-local prev-ver from buffer-reparse-now!.
+   B-05 │ HIGH     │ Fibers Lifecycle │ buffer.scm                                                         │ Stop + immediate restart spawns duplicate syntax Fibers (ABA on boolean syntax-running-box); unbuffered wake-ch/stop-ch spawn-fiber put-message piles up blocked Fibers and hangs run-fibers
+        │          │                  │                                                                    │ #:drain? #t.
+   B-06 │ MEDIUM   │ Order / Memory   │ buffer.scm, buffer.scm                                             │ anchor<? is not a strict total order on 'left vs 'right at equal byte offset or collapsed tombstones; undo table has no #:max-undo-entries cap.
+   D-01 │ CRITICAL │ INV-R1, INV-U3   │ display-map.scm, display-map.scm, display-map.scm, display-map.scm │ Lossy decoding turns 1 raw byte (0x80..0xFF) into 3-byte U+FFFD, causing char-utf8-byte-length to drift by +2B per raw byte across tab splits, wrap splits, and bidirectional buffer-byte <->
+        │          │                  │                                                                    │ display-point conversions.
+   D-02 │ CRITICAL │ 120 Hz Budget    │ display-map.scm, display-map.scm                                   │ project-display-snapshot rebuilds all 0..max-row lines (O(L)) with baked absolute row/byte indices on every edit — blowing M2's 8.33 ms frame budget on 100k+-line / 100 MiB buffers.
+   D-03 │ HIGH     │ Stage 2+5        │ display-map.scm, display-map.scm                                   │ Multi-line folds fusing start-r .. end-r only read above-tbl[start-r] and below-tbl[end-r], silently dropping visible 'below blocks on start-r .. end-r - 1 and visible 'above blocks on start-r + 1
+        │          │                  │                                                                    │ .. end-r.
+   D-04 │ HIGH     │ Stage 3+4+5      │ display-map.scm, display-map.scm, display-map.scm                  │ Tabs inside 'after inlays convert to 'tab-spaces and break row-byte->display-col & row-has-after-inlay-at?; tabs in virtual 'block-lines bypass TabMap (measured as width 0); wrapped non-buffer
+        │          │                  │                                                                    │ split-b inverts segment bounds.
+   D-05 │ HIGH     │ MVCC Cache       │ display-map.scm                                                    │ display-map-snapshot cache hit checks only buffer-snapshot-version (missing background Tree-sitter syntax-tree updates!) and uses unconditional atomic-box-set! (allowing stale overwrites).
+   D-06 │ MEDIUM   │ UX / Safety      │ display-map.scm, display-map.scm, display-map.scm                  │ Outward integer-fold biases ('left/'right) swallow edge typing into hidden folds; unvalidated dynamic render-lines return types; C0/C1/ANSI (\r, \x1b) allowed in virtual text.
+   I-01 │ HIGH     │ Introspection    │ inspect.scm, inspect.scm                                           │ All 10 slotted M1 describers missing from inspect-direct-slot-value, causing self-eviction under small object-limit and eager display-map-snapshot rebuilds when inspecting 'buffer.
+   I-02 │ LOW      │ Introspection    │ inspect.scm, inspect.scm                                           │ Secondary M1 records (<ts-parser>, <undo-node>, <inlay>, <fold-range>, <block-decoration>, <display-segment>) lack custom describers; %describer-lock uses POSIX with-mutex.
+  ──────
+  1.4 M0.5 Fibers Concurrency, Hot-Reload & Dogfooding CLI Findings (M-01 – M-04)
+
+   ID   │ Severity │ Invariant(s)           │ Location                                                   │ Root Cause
+  ──────┼──────────┼────────────────────────┼────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   M-01 │ CRITICAL │ INV-F1, INV-F2, INV-F3 │ reactor.scm, reactor.scm, image.scm, util.scm, inspect.scm │ 25 POSIX with-mutex (dynamic-wind) call sites prematurely unlock mid-critical-section when Fibers' 100 Hz preemption fires (exposing FD close/recycle races inside with-managed-fd and half-mutated
+        │          │                        │                                                            │ <live-image> tables), and pump-managed-fd-guardian! locks a mutex inside after-gc-hook (INV-F3).
+   M-02 │ CRITICAL │ INV-F1, INV-F2         │ image.scm, util.scm                                        │ abort-to-prompt during async eval cancellation bypasses with-exception-handler #:unwind? #t cleanups in call-with-managed-resource, buffer-reparse-now!, and call-with-buffer-transaction, leaking
+        │          │                        │                                                            │ FDs, TSParser*, and transaction locks unless registered on %image-eval-cleanup-box.
+   M-03 │ HIGH     │ Hot-Reload             │ All scm/guixmacs/*.scm                                     │ Generative SRFI-9 define-record-type invalidates predicates (buffer?, display-map?) on live objects across module/reload; non-define-once singletons reset %next-buffer-id, %fragments-spec, %anchor-
+        │          │                        │                                                            │ min/max, and duplicate GC pumps.
+   M-04 │ HIGH     │ Dogfooding CLI         │ boot.scm, cli.scm, cli.scm, client.scm                     │ Missing built-in one-shot --rpc & --connect --eval CLI flags (dogfood-rpc.scm boilerplate + run-fibers #:drain? #t hang footgun); repl-client-notify! + repl-client-close! drops unread write-chan
+        │          │                        │                                                            │ frames; REPL errors go to stdout and broken daemon sessions exit 0.
+  ──────
+  2. Sequential 5-Slice Hardening Architecture (H1 → H2 → H3 → H4 → H5)
+
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐ ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐ ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐ ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐ ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                     H1: Fibers Locks, Guardian Cohort, Hot-Reload & One-Shot CLI                                                       │ │                                                     H2: C11 Kernel & Launcher Safety                                                       │ │                                                 H3: SumTree, Rope, TS Scheme & Bundler                                                  │ │                                                H4: Buffer Isolation, O(1) Loci & Condition Syntax Fiber                                                  │ │                                                  H5: Incremental O(log R) DisplayMap & Raw-Byte Projection                                                  │
+│                                                                                                                                                                        │ │                                                                                                                                            │ │                                                                                                                                         │ │                                                                                                                                                          │ │                                                                                                                                                             │
+│                                                                                                                                                                        │ │                                                                                                                                            │ │                                                                                                                                         │ │                                                                                                                                                          │ │                                                                                                                                                             │
+│ ┌────────────────────────────────────────────┐   ┌────────────────────────────────┐   ┌──────────────────────────────────────┐   ┌───────────────────────────────────┐ │ ├──────────────────────────────────────┐   ┌────────────────────────────────────────────┐   ┌──────────────────────────────────────────────┐ │ ├────────────────────────────────────────┐   ┌────────────────────────────────────────────────┐   ┌─────────────────────────────────────┐ │ ├──────────────────────────────────────────────┐   ┌─────────────────────────────────────────────────┐   ┌───────────────────────────────────────────────┐ │ ├─────────────────────────────────────────────────┐   ┌─────────────────────────────────────────────┐   ┌───────────────────────────────────────────────────┐ │ ┌────┐
+│ │                                            │   │                                │   │                                      │   │                                   │ │ │                                      │   │                                            │   │                                              │ │ │                                        │   │                                                │   │                                     │ │ │                                              │   │                                                 │   │                                               │ │ │                                                 │   │                                             │   │                                                   │ │ │    │
+│ │           with-nonblocking-lock            │   │     call-with-eval-cleanup     │   │                                      │   │                                   │ │ │                                      │   │            56B gm_ts_node_pod_t            │   │                                              │ │ │                                        │   │                                                │   │                                     │ │ │                                              │   │                                                 │   │                                               │ │ │          Relative-summary rows-sumtree          │   │                                             │   │                                                   │ │ │    │
+│ │                                            │   │                                │   │ define-hot-record-type + define-once │   │ guixmacs --rpc / --connect --eval │ │ │ _Atomic refcount + busy/rw_state CAS │   │                                            │   │ Immutable C chunk spans + single-pass cuts[] │ │ │ Bidirectional k-way coalesce (k=0..3+) │   │ Lossless raw-byte gm-read-regular-file-bounded │   │ <ts-parser> busy-box + unwind reset │ │ │ Staged per-depth tx stack + fiber owner gate │   │ O(1) locus-base-between (2^48) + forward extend │   │ Per-session condition token (0 helper fibers) │ │ │                                                 │   │ u32vector byte-exact raw-byte offset mapper │   │ tests/test-m1-adversarial.scm + 100 MiB <2ms gate │ │ │ H1 │
+│ │ (yield -> call-with-blocked-asyncs -> CAS) │   │ (%image-eval-cleanup-box hook) │   │                                      │   │                                   │ │ │                                      │   │ (TSNode + tree_tok + edit_gen + keyed MAC) │   │                                              │ │ │                                        │   │                                                │   │                                     │ │ │                                              │   │                                                 │   │                                               │ │ │ (delta split + re-project dirty lines + concat) │   │                                             │   │                                                   │ │ │    │
+│ │                                            │   │                                │   │                                      │   │                                   │ │ │                                      │   │                                            │   │                                              │ │ │                                        │   │                                                │   │                                     │ │ │                                              │   │                                                 │   │                                               │ │ │                                                 │   │                                             │   │                                                   │ │ │    │
+│ └────────────────────────────────────────────┘   └────────────────────────────────┘   └──────────────────────────────────────┘   └───────────────────────────────────┘ │ ├──────────────────────────────────────┘   └────────────────────────────────────────────┘   └──────────────────────────────────────────────┘ │ ├────────────────────────────────────────┘   └────────────────────────────────────────────────┘   └─────────────────────────────────────┘ │ ├──────────────────────────────────────────────┘   └─────────────────────────────────────────────────┘   └───────────────────────────────────────────────┘ │ ├─────────────────────────────────────────────────┘   └─────────────────────────────────────────────┘   └───────────────────────────────────────────────────┘ │ └──┬─┘
+│                                                                                                                                                                        │ │                                                                                                                                            │ │                                                                                                                                         │ │                                                                                                                                                          │ │                                                                                                                                                             │    │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘ └─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘ └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘ └─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘    │
+  ┌────────────────────────────────────────────┐                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      │
+  │                                            │                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      │
+  │                     H2                     │◄─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  │                                            │
+  └──────────────────────┬─────────────────────┘
+                         │
+                         ▼
+  ┌────────────────────────────────────────────┐
+  │                                            │
+  │                     H3                     │
+  │                                            │
+  └──────────────────────┬─────────────────────┘
+                         │
+                         ▼
+  ┌────────────────────────────────────────────┐
+  │                                            │
+  │                     H4                     │
+  │                                            │
+  └──────────────────────┬─────────────────────┘
+                         │
+                         ▼
+  ┌────────────────────────────────────────────┐
+  │                                            │
+  │                     H5                     │
+  │                                            │
+  └────────────────────────────────────────────┘
+  ──────
+*** Slice H1 — Fibers-Safe Non-Blocking Locks, Whippet Guardian Cohort, Hot-Reload RTDs & One-Shot --rpc CLI
+
+  Addresses: M-01, M-02, M-03, M-04, S-06, I-02 (mutex portion)
+
+  1. with-nonblocking-lock in util.scm:
+      • Export make-nonblocking-lock ((make-atomic-box #f)) and with-nonblocking-lock.
+      • Acquire loop: before entering call-with-blocked-asyncs, if contended yield via (yield-current-task) (when (current-scheduler) is active) or (usleep 50) outside Fibers. Enter call-with-blocked-asyncs, attempt (atomic-box-compare-and-swap! box #f #t); if lost, exit call-with-blocked-asyncs, yield, and retry. While asyncs are blocked, run the strictly non-suspending critical section under with-exception-handler #:unwind? #t and preserve multiple values via call-with-values.
+      • Because asyncs are blocked across the sub-microsecond critical section, Fibers 100 Hz preemption can never suspend a lock holder or trigger dynamic-wind early unlock / prompt-abort lock leaks.
+  2. Eliminate all 25 POSIX with-mutex sites:
+      • Migrate reactor.scm (managed-fd-lock), image.scm (live-image-lock + capture-port lock; in non-Fibers acquire-module-reload-gate! replace wait-condition-variable with outside-lock (usleep 200) poll), and util.scm (%user-module-init-lock) to with-nonblocking-lock.
+      • Migrate inspect.scm %describer-lock to a single atomic box (cons seq entries) updated lock-free via CAS (removing (ice-9 threads) from inspect.scm).
+      • Fix INV-F3 in reactor.scm pump-managed-fd-guardian!: close unreachable FDs via lock-free (atomic-box-swap! (managed-fd-fd-box mfd) -1) + raw close-fdes without locking or signaling conditions inside GC callbacks.
+  3. Prompt-Abort Cleanup Registration (M-02):
+      • Export %eval-cleanup-box / call-with-eval-cleanup in util.scm (parameterized by image-spawn-cancellable-eval! in image.scm) and wire call-with-managed-resource to push/pop its cleanup thunk so abort-to-prompt deterministically closes FDs/resources.
+  4. Whippet 4-Sentinel Pre-Rearming Guardian Cohort (S-06):
+      • In util.scm, arm K = 4 distinct freshly allocated heap objects per generation sharing (rearmed? (make-atomic-box #f)). Each sentinel first CASes rearmed? #f -> #t to arm the next generation before running callbacks, then invokes all registered guardian pumps. Replace dynamic-wind in make-guardian-pump with with-exception-handler #:unwind? #t.
+  5. Hot-Reloadable Non-Generative Records (M-03):
+      • Add define-hot-record-type to util.scm: looks up any existing RTD bound in (current-module) with matching type name and field list, reusing it so live instances preserve (buffer? live-buf) => #t across module/reload.
+      • Convert process-lifetime singletons, ID counters, SumTree specs, guardians, and registries (%next-buffer-id, %fragments-spec, %anchor-min/max, %rope-sumtree-spec, %display-row-sumtree-spec, %describer-entries-box, %default-rpc-registry) to define-once.
+  6. First-Class One-Shot --rpc & --connect --eval CLI + Writer Flush (M-04):
+      • Add run-repl-oneshot in cli.scm (re-exported by repl.scm) using (run-fibers ... #:drain? #f) + SIGINT/SIGTERM cancellation forwarding.
+      • Wire in boot.scm:
+          • guixmacs --connect [--socket PATH] --eval EXPR [--module MOD] [--sexp]
+          • guixmacs --rpc METHOD [PARAMS-SEXP] [--socket PATH]
+      • Add a write-chan flush sentinel in repl-client-close! (client.scm) so repl-client-notify! + close never drops outbound frames; route REPL error printing to stderr and return non-zero on broken connections in piped mode; add make daemon dev target to Makefile.
+   Slice H1 Execution Plan: Fibers Locks, Whippet Guardian Cohort, Hot-Reload RTDs & One-Shot --rpc CLI
+
+  Important
+  Scope: Implements Slice H1 of m1-adversarial-and-dogfood-hardening-plan.md, resolving findings M-01, M-02, M-03, M-04, S-06, and I-02 (mutex) across both Guile 3.0.11 (BDW-GC) and Guile 4.0 (Whippet). Zero C11 changes are required in H1 (all C11 kernel/launcher hardening is isolated to Slice H2).
+  ──────
+  1. Exact Design & File-by-File Changes
+
+  1.1 scm/guixmacs/util.scm — Core Concurrency, Guardian Cohort & Hot-Reload Primitives
+
+  File: util.scm
+
+  1. Lazy Fibers autoloads (INV-B5 preserved):
+      • Extend #:autoload (fibers scheduler) from (current-scheduler) to (current-scheduler yield-current-task).
+      • Remove #:use-module (ice-9 threads) once %user-module-init-lock migrates off make-mutex/with-mutex.
+  2. Fibers-Safe Non-Blocking Lock (M-01):
+      • Export make-nonblocking-lock, with-nonblocking-lock.
+      • Implementation:
+          • (define (make-nonblocking-lock) (make-atomic-box #f))
+          • (with-nonblocking-lock lock thunk) runs a retry loop:
+              1. Enters call-with-blocked-asyncs (preventing Fibers 100 Hz preemption and check-cancel-abort! abort-to-prompt from firing while lock is held).
+              2. Attempts (atomic-box-compare-and-swap! lock #f #t).
+              3. On success, executes thunk under with-exception-handler #:unwind? #t (zero dynamic-wind per INV-F1), releases (atomic-box-set! lock #f) on both normal return and exception unwind, and preserves multiple return values via call-with-values.
+              4. On CAS contention, exits call-with-blocked-asyncs before yielding ((yield-current-task) when (current-scheduler) is active; brief spin 0..15 then (usleep 50) outside Fibers) and retries.
+
+      • Migrate %user-module-init-lock (util.scm) from (define ... (make-mutex)) / with-mutex to (define-once %user-module-init-lock (make-nonblocking-lock)) / with-nonblocking-lock.
+  3. Prompt-Abort Cleanup Chain (M-02):
+      • Define (define-once %eval-cleanup-box (make-parameter #f)) and export %eval-cleanup-box, call-with-eval-cleanup.
+      • (call-with-eval-cleanup cleanup! thunk):
+          • Wraps cleanup! in an atomic-box once-guard (ran-box) so cleanup! runs at most once even if both abort-to-prompt and normal unwind race.
+          • When (%eval-cleanup-box) is active (an atomic-box list installed by image-spawn-cancellable-eval!), CAS-pushes once-cleanup! before running thunk, runs thunk under with-exception-handler #:unwind? #t (preserving multiple values), and runs + CAS-removes once-cleanup! on normal return or exception.
+      • Update call-with-managed-resource (util.scm) to delegate to call-with-eval-cleanup so every call-with-event-signal, call-with-monotonic-timer, call-with-signal-watcher, call-with-fd-multiplexer, call-with-io-pool, call-with-pty, call-with-repl-client, and call-with-repl-server deterministically cleans up on abort-to-prompt cancellation.
+  4. Whippet 4-Sentinel Pre-Rearming Guardian Cohort & INV-F1 Pump (S-06):
+      • Convert %after-gc-callbacks-box and %after-gc-armed-box (util.scm) to define-once.
+      • On Guile 4.0 Whippet (when after-gc-hook is unbound): replace the single-cell post-rearmed sentinel with arm-generation! that allocates a cohort of K = 4 distinct heap objects sharing a per-generation (rearmed? (make-atomic-box #f)).
+          • Inside each sentinel finalizer: first CAS rearmed? #f -> #t and call (arm-generation!) before running callbacks (eliminating the unarmed GC window and single-cell conservative-stack deadzone without exponential growth), then invoke every registered callback (staggered cohort sentinels also drain items pushed by concurrent (gc) / finalization_thread LIFO pops).
+      • In make-guardian-pump (util.scm): replace dynamic-wind with with-exception-handler #:unwind? #t (INV-F1) and wrap each (finalize! obj) call in false-if-exception so a single failing finalizer cannot abort draining the rest of the guardian.
+  5. Hot-Reloadable Non-Generative Record Macro (M-03):
+      • Export ensure-hot-record-type! and define-hot-record-type (zero deprecation warnings, verified against both Guile 3.0.11 and Guile 4.0 Whippet).
+      • (ensure-hot-record-type! mod type-name fields):
+          • Checks (module-local-variable mod type-name) — if bound to a record-type? vtable with (equal? (record-type-fields prev) fields), returns prev unchanged (preserving eq? vtable identity for all live instances across module/reload!).
+          • Otherwise calls (make-record-type type-name fields) (symbol type-name, plain field symbol list — zero deprecation warnings and 100% compatible with set-record-type-printer! and describe-record).
+      • (define-hot-record-type <type> (ctor ctor-arg ...) pred (field getter [setter]) ...):
+          • Supports full SRFI-9 syntax including arbitrary constructor field order/subsets and optional mutable setters.
+          • Compiles fast direct struct? / struct-vtable / struct-ref / struct-set! / make-struct/simple procedures referencing <type> (matching SRFI-9 bytecode speed with zero compiler warnings under tools/compile-go.scm).
+
+
+  ──────
+  1.2 scm/guixmacs/kernel/reactor.scm — Lock Migration & Lock-Free INV-F3 GC Finalization
+
+  File: reactor.scm
+
+  1. Remove #:use-module (ice-9 threads).
+  2. Migrate <managed-fd> (reactor.scm) to define-hot-record-type and initialize its lock slot with (make-nonblocking-lock).
+  3. Convert %managed-fd-guardian, %managed-fd-pump-state, pump-managed-fd-guardian!, and its register-after-gc-callback! registration to define-once (preventing duplicate GC callbacks on module/reload).
+  4. Replace all 8 with-mutex sites (reactor.scm, reactor.scm) with with-nonblocking-lock.
+  5. Fix INV-F3 in pump-managed-fd-guardian! (reactor.scm):
+      • Add dedicated lock-free managed-fd-gc-close!: atomically swaps (managed-fd-fd-box mfd) to -1, sets raw-fd = -1 and close-box = 'closed, runs optional before-close, and calls raw close-fd! — zero mutex locks and zero signal-condition! inside GC callbacks.
+
+  ──────
+  1.3 scm/guixmacs/image.scm — Lock Migration, Non-Fibers Reload Backoff & Cleanup Hook Sharing
+
+  File: image.scm
+
+  1. Remove #:use-module (ice-9 threads).
+  2. Alias (define %image-eval-cleanup-box %eval-cleanup-box) from (guixmacs util) so image-spawn-cancellable-eval! (image.scm) automatically drives call-with-eval-cleanup / call-with-managed-resource on abort-to-prompt.
+  3. Migrate <live-image>'s lock slot and capture-port's local lock to (make-nonblocking-lock) and replace all 14 with-mutex call sites (image.scm) with with-nonblocking-lock.
+  4. In acquire-module-reload-gate! (image.scm):
+      • Drop reload-cvar (make-condition-variable / wait-condition-variable / broadcast-condition-variable).
+      • When in-fibers? is #t: unchanged Fibers make-condition / wait-operation + cancel-race choice-operation.
+      • When in-fibers? is #f (plain multi-pthread callers): return 'wait-os from the with-nonblocking-lock block, call (usleep 200) outside the lock, and loop.
+  5. Migrate <live-image>, <object-ref>, <eval-handle>, <eval-outcome>, <eval-error>, <reload-report> to define-hot-record-type and %default-image (if any) / counters to define-once.
+  ──────
+  1.4 scm/guixmacs/inspect.scm, scm/guixmacs/rpc.scm & M1 Record/Singleton Hot-Reload
+
+  Files: inspect.scm, rpc.scm, buffer.scm, display-map.scm, sumtree.scm, rope.scm, treesitter.scm
+
+  1. inspect.scm lock-free CAS (I-02, M-01):
+      • Remove #:use-module (ice-9 threads) and %describer-lock.
+      • Combine %describer-seq-box and %describer-entries-box into (define-once %describer-state-box (make-atomic-box (cons 0 '()))) updated atomically via CAS in register-describer! and unregister-describer!.
+  2. Hot-reload RTD & singleton preservation (M-03):
+      • Use define-once for %default-rpc-registry (rpc.scm), %next-buffer-id / %fragments-spec / %empty-fragments-tree / %anchor-min / %anchor-max (buffer.scm), %rope-sumtree-spec (rope.scm), %display-row-sumtree-spec (display-map.scm), and guardian pumps in treesitter.scm.
+      • Migrate with-buffer-lock in buffer.scm to delegate directly to (with-nonblocking-lock (buffer-lock buf) thunk) (eliminating code duplication and closing the preemption/prompt-abort window on buffer-lock).
+      • Migrate primary live-image records (<buffer>, <buffer-snapshot>, <anchor>, <undo-node>, <display-map>, <display-snapshot>, <display-row>, <display-segment>, <display-point>, <inlay>, <fold-range>, <block-decoration>, <rope>, <sumtree>, <ts-language>, <ts-parser>, <ts-tree>, <ts-node>, <ts-query>, <rpc-registry>, <rpc-error>, <description>) to define-hot-record-type so reloading any M1 or M0.5 module preserves (buffer? live-buf) => #t, (display-map? live-dm) => #t, and inspector describer predicates on existing daemon objects!
+
+  ──────
+  1.5 scm/guixmacs/repl/client.scm, repl/cli.scm, repl.scm, boot.scm & Makefile — One-Shot --rpc / --connect --eval CLI & Writer Flush (M-04)
+
+  Files: client.scm, cli.scm, repl.scm, boot.scm, Makefile
+
+  1. Writer Flush Barrier in repl-client-close! (client.scm):
+      • Add #:autoload (fibers timers) (sleep-operation) (matching server.scm:33).
+      • In repl-client-run-writer!: recognize (cons 'flush cond) sentinel on write-chan -> call (signal-condition! cond) and continue loop.
+      • In repl-client-close!: when (current-scheduler) is active and client is still open, enqueue (cons 'flush flushed-cond) on write-chan (racing against closed-cond and a 0.25 s sleep-operation), wait for flushed-cond (racing against closed-cond and 0.25 s timeout), then call repl-client-conclude!. Guarantees repl-client-notify! + immediate close never drops outbound frames.
+  2. REPL Error Stream & Broken-Connection Exit Status (cli.scm):
+      • In repl-print-eval-result (cli.scm): write ERROR (...) lines to (current-error-port) (stderr) and flush (force-output (current-error-port)).
+      • In repl-run-session-loop! (cli.scm): track stopped-by-remote? — on ev == 'stopped (server disconnected/crashed), do not call eval-region on the dead connection, and return exit code 1 if non-TTY or (repl-client-last-error client) is set.
+  3. One-Shot Daemon Client Runner (run-repl-oneshot in cli.scm, re-exported by repl.scm):
+      • Signature: (run-repl-oneshot #:key (socket-path #f) (mode 'eval) (code #f) (module '(guile-user)) (sexp? #f) (method #f) (params '())).
+      • Runs inside (run-fibers ... #:drain? #f) with repl-ignore-sigpipe! and make-signal-watcher (SIGINT, SIGTERM, SIGHUP) wired to a cancel condition so C-c cancels in-flight remote evals/RPCs via #:cancel-operation and exits 130.
+      • mode = 'eval: Connects via call-with-repl-client, calls repl-client-eval-region with #:module module and #:cancel-operation:
+          • On (ok res): if sexp? is #t, writes canonical (write res) + newline to stdout; otherwise prints captured stdout to stdout, stderr/warnings to stderr, and value reprs ($id = repr / => repr) to stdout; exits 0.
+          • On (err e): prints formatted error (or (write ...) under sexp?) to stderr; exits 1 (or 130 if interrupted by signal).
+      • mode = 'rpc: Connects via call-with-repl-client, calls (repl-client-request client method params #:cancel-operation ...):
+          • On (ok res): writes canonical (write res) + newline to stdout; exits 0.
+          • On (err e): prints formatted RPC/kernel error to stderr; exits 1 (or 130 on signal).
+
+  4. CLI Flag Parsing in boot.scm:
+      • Autoload run-repl-oneshot alongside run-interactive-repl, run-repl-daemon, run-repl-client (INV-B5 preserved!).
+      • Extend --connect parser (preserving 100% backward compatibility with --connect, --connect PATH, --connect --socket PATH, --connect --socket=PATH, and exit 2 on --connect --socket=):
+          • Also accept --connect=PATH, --eval EXPR / --eval=EXPR, --module MOD / --module=MOD, and --sexp in any order after --connect. When --eval is given, dispatch to run-repl-oneshot #:mode 'eval.
+      • Add --rpc:
+          • guixmacs --rpc [--socket PATH | --socket=PATH] METHOD [PARAMS-SEXP] (also allowing --socket after METHOD or PARAMS-SEXP).
+          • Parse METHOD as a valid slash-namespaced symbol (exit 2 on malformed method or invalid S-exp in PARAMS-SEXP), and dispatch to run-repl-oneshot #:mode 'rpc.
+      • Update print-help in boot.scm with the new --connect --eval and --rpc options.
+  5. Makefile Dev Daemon Target:
+      • Add daemon target (make daemon [SOCKET=/path/to.sock]) using $(DEV_ENV) TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(LAUNCHER_BIN) --daemon ... matching make repl.
+
+  ──────
+  2. Verification & Dogfooding Plan for Slice H1
+
+  1. Zero with-mutex / make-mutex Audit Check:
+      • Verify grep -rn "with-mutex\|make-mutex\|lock-mutex" scm/guixmacs/ returns 0 matches!
+      • Verify tests/test-static-invariants.sh passes 9/9 (INV-B5 zero eager (fibers ...) / (system repl ...) imports).
+  2. New H1 Unit & Stress Tests (added to test-kernel.scm, test-image.scm, and test-repl.scm):
+      • with-nonblocking-lock stress test under 100 Hz Fibers preemption (8 competing Fibers + exception unwind + multiple return values) + plain multi-pthread contention test.
+      • call-with-managed-resource / call-with-eval-cleanup deterministic FD close test when an async eval is cancelled mid-wait via eval-handle-cancel! (abort-to-prompt -> zero FD leak!).
+      • Whippet 4-sentinel guardian cohort test: verify unreachable <managed-fd>s are reclaimed across consecutive (gc) sweeps with zero leaked FDs and zero after-gc-hook locks.
+      • define-hot-record-type + image-reload-module! test: create live <buffer> and <display-map>, reload (guixmacs buffer) and (guixmacs display-map), verify (buffer? live-buf) => #t, (display-map? live-dm) => #t, (%fragments-spec) eq? preserved, and (describe img live-buf) still matches guixmacs:buffer!
+      • repl-client-notify! + immediate repl-client-close! flush test (server receives custom notification 100% of the time across 50 consecutive notify-and-close cycles).
+      • End-to-end subprocess CLI tests for guixmacs --connect --socket=SOCK --eval EXPR [--module MOD] [--sexp] and guixmacs --rpc METHOD [PARAMS] --socket=SOCK (success exit 0, eval/RPC error exit 1, malformed args exit 2, broken daemon exit 1).
+  3. Live M0.5 Dogfooding Using Built-In --rpc / --connect --eval (Retiring scratch/dogfood-rpc.scm):
+      • Launch make daemon SOCKET=/tmp/guixmacs-h1-dev/dogfood.sock.
+      • Exercise guixmacs --rpc repl/ping, guixmacs --connect --socket=... --eval ..., live module/reload of (guixmacs buffer) & (guixmacs display-map) on a live <buffer> + <display-map> while asserting (buffer? live-buf) and (display-map? live-dm) stay #t, and guixmacs --rpc repl/shutdown cleanly!
+  4. Dual-Guile Gate (Both Cells, Bundled + GUIXMACS_DEV=1):
+      • Cell 1 (Guile 3.0.11 BDW-GC): make clean && make -j4 CC=gcc && make check bench-boot CC=gcc (bench-boot <= 150.0 ms, zero C11 or guild warnings) + GUIXMACS_DEV=1 runs of test-kernel.scm, test-image.scm, test-inspect.scm, test-repl.scm, test-buffer-fuzz.scm, test-display-map.scm.
+      • Cell 2 (Guile 4.0 Whippet): make clean && make -j4 CC=gcc && make check bench-boot CC=gcc + GUIXMACS_DEV=1 runs of the same suites.
+  Summary of Changes
+
+  • Fibers-Safe Locks, Prompt-Abort Cleanup & Whippet Guardian Cohort (scm/guixmacs/util.scm):
+      • Added make-nonblocking-lock / with-nonblocking-lock (call-with-blocked-asyncs + atomic-box CAS + with-exception-handler #:unwind? #t) and removed all 25 POSIX with-mutex / make-mutex sites across scm/guixmacs/util.scm, scm/guixmacs/kernel/reactor.scm, scm/guixmacs/image.scm, scm/guixmacs/inspect.scm (lock-
+      free CAS %describer-state-box), and scm/guixmacs/buffer.scm. grep across scm/guixmacs/ confirms 0 with-mutex/make-mutex/lock-mutex references.
+      • Made pump-managed-fd-guardian! lock-free (managed-fd-gc-close!) in scm/guixmacs/kernel/reactor.scm:139-163 (INV-F3).
+      • Added %eval-cleanup-box / call-with-eval-cleanup (shared with scm/guixmacs/image.scm:146) and wired call-with-managed-resource so abort-to-prompt cancellation deterministically runs resource cleanups.
+      • Upgraded Whippet after-GC registration to a 4-sentinel pre-rearming generation cohort and replaced dynamic-wind in make-guardian-pump with with-exception-handler #:unwind? #t.
+  • Hot-Reloadable Non-Generative Records & Singletons:
+      • Added ensure-hot-record-type! and define-hot-record-type in scm/guixmacs/util.scm:664-761 and migrated live records + process singletons (define-once) across scm/guixmacs/kernel/reactor.scm, scm/guixmacs/image.scm, scm/guixmacs/inspect.scm, scm/guixmacs/rpc.scm, scm/guixmacs/sumtree.scm,
+      scm/guixmacs/rope.scm, scm/guixmacs/treesitter.scm, scm/guixmacs/buffer.scm, and scm/guixmacs/display-map.scm.
+  • One-Shot --rpc / --connect --eval CLI & Writer Flush:
+      • Added writer flush sentinel in scm/guixmacs/repl/client.scm:166-208, run-repl-oneshot + stderr error routing + broken-daemon non-zero exit in scm/guixmacs/repl/cli.scm / scm/guixmacs/repl.scm, CLI parsers in scm/guixmacs/boot.scm, and make daemon in Makefile:185-186.
+	• Tests Added: tests/test-kernel.scm:2667-2756, tests/test-image.scm:1717-1792, and tests/test-repl.scm:3732-3846.
+  ──────
+*** Slice H2 — C11 Kernel & Launcher Memory-Safety, Refcounting, TSNode Epoch-MAC & Overflow Hardening
+
+  Addresses: C-01 – C-14, S-05 (C primitive)
+
+  1. Atomic Handle Refcounting & Non-Blocking Concurrency Guards (C-01, C-06):
+      • In treesitter.c, add _Atomic size_t refcount (ts_*_acquire / ts_*_unref with scm_dynwind_unwind_handler) to gm_ts_parser_wrap_t, gm_ts_tree_wrap_t, and gm_ts_query_wrap_t; read & zero slot 0 inside g_ts_*_lock in ts_*_finalizer with scm_remember_upto_here_1(obj).
+      • Add non-blocking _Atomic int busy CAS guard on TSParser and non-blocking _Atomic int32_t rw_state CAS reader/writer guard on TSTree (INV-C2).
+      • Replace SCM_IS_A_P / scm_assert_foreign_object_type with exact gm_is_exact_foreign_type(obj, ftype) matching pty.c and pool.c.
+  2. 56-Byte Authenticated gm_ts_node_pod_t (C-02):
+      • Store uintptr_t token and _Atomic uint64_t edit_gen (incremented on every gm_ts_tree_edit_x) on gm_ts_tree_wrap_t.
+      • Expand GM_TS_NODE_POD_BYTES to sizeof(gm_ts_node_pod_t) (TSNode + uintptr_t tree_tok + uint64_t edit_gen + 64-bit keyed SplitMix64 mac using a per-process getrandom secret). Reject mismatched tree_tok, stale edit_gen, or invalid mac in decode_ts_node_checked.
+  3. Paused-Parser State Validation, Cross-Grammar Guards & Immutable Chunk Spans (C-03, C-04, C-05):
+      • Track (is_paused, paused_old_tok, paused_old_edit_gen, paused_total_bytes, paused_n_chunks) on gm_ts_parser_wrap_t; auto-reset via ts_parser_reset before parsing on any mismatch and clear on completion / reset! / set-language! / set-included-ranges!.
+      • Enforce qw->lang == tw->lang, ow->lang == pw->lang, and ow->lang == nw->lang in C.
+      • Snapshot { const uint8_t *data; uint32_t end; } into an immutable C array (stack_spans[64] / malloc) during gm_ts_parser_parse_slice_x so concurrent Scheme mutation of chunks-vec/ends-u32 cannot corrupt ts_chunk_read.
+  4. Non-Local Exit Cleanups, Overflow/Edit Validation, dlopen scm_without_guile & main.c (C-07 – C-14, S-05):
+      • Rewrite gm_rope_chunk_bytevector in chunk.c to record uint16_t cuts[] in Pass 1 (stack [256] + dynamic malloc under scm_dynwind_free) and reuse cuts[i] directly in Pass 2; clamp gm_chunk_point_to_byte / gm_chunk_count_to_byte to chunk_len and reject aliased s_bytes outputs in gm_chunk_analyze_x.
+      • Wrap all 7 malloc/handle-register paths in treesitter.c with scm_dynwind_free / scm_dynwind_unwind_handler; enforce GM_TS_MAX_CAPTURES, strict s_limits_u32 length/stride, SIZE_MAX/UINT32_MAX overflow guards, and monotonic <= INT32_MAX TSInputEdit checks.
+      • Expose gm_getenv_dup under g_env_lock in utf8.c; run dlopen/dlsym/lang_fn inside scm_without_guile with separate (so_path, sym_name) fields and initialized errbuf; guard empty #vu8() with "" non-NULL pointers; register static GC roots before allocation; tighten non-empty viewport filter to strict half-open [start_byte, end_byte).
+      • Add gm-read-regular-file-bounded C primitive in fds.c / raw.scm taking raw %os-path-bytes inside scm_without_guile (INV-U2 lossless POSIX paths).
+      • In main.c, move gm_signal_watchdog_start() after all setenv / merge_env_path calls, guard merge_env_path addition overflow, and fix readlink truncation check to >= sizeof(exe) - 1U.
+   Slice H2 Execution Plan: C11 Kernel & Launcher Memory-Safety, Refcounting, TSNode Epoch-MAC & Overflow Hardening
+
+  Important
+  Scope: Implements Slice H2 of m1-adversarial-and-dogfood-hardening-plan.md, resolving all 14 C11 kernel & launcher audit findings (C-01 – C-14) plus adding the lossless raw-byte file reader primitive (gm-read-regular-file-bounded) required by S-05. Strictly preserves INV-C1 (0 upcalls), INV-C2 (0
+  blocking mutator syscalls), INV-C3 (0 SCM fields in C structs/unions), INV-C5 (never retry close), and INV-U1 (0 scm_from_utf8_string* outside utf8.c).
+  ──────
+  1. File-by-File C11 & Raw-Binding Changes
+
+  1.1 c/kernel/kernel.h, c/kernel/kernel.c & c/kernel/utf8.c — Shared Secret, Exact Foreign Vtable Helper & Thread-Safe Env Dup
+
+  Files: kernel.h, kernel.c, utf8.c
+
+  1. Expose Process Secret & SplitMix64 (C-02):
+      • Declare uint64_t gm_splitmix64 (uint64_t x); and uint64_t gm_process_secret (void); in kernel.h, backed by kernel.c's already-seeded g_handle_salt (eliminating duplicate getrandom logic for TSNode MAC authentication).
+  2. Exact Foreign-Object Vtable Guard (C-06):
+      • Add inline helper in kernel.h:
+        static inline int
+        gm_is_exact_foreign_type (SCM obj, SCM ftype)
+        {
+          return SCM_STRUCTP (obj) && scm_is_eq (scm_struct_vtable (obj), ftype);
+        }
+      Rejects GOOPS indirect subclasses (SCM_VTABLE_FLAG_GOOPS_INDIRECT) whose raw slot 0 holds a traced SCM pointer rather than an untagged uintptr_t handle token.
+  3. Empty Bytevector Non-Null Pointer Guard (C-12):
+      • In kernel.c (gm_bytevector_slice): only evaluate SCM_BYTEVECTOR_CONTENTS (bv) + start when count > 0U (avoiding NULL + 0 UBSan pointer-overflow when count == 0).
+  4. Thread-Safe gm_getenv_dup (C-11):
+      • Export char *gm_getenv_dup (const char *name); from utf8.c (declared in kernel.h): acquires g_env_lock, calls getenv(name), returns strdup(val) (or NULL), and releases g_env_lock. Safe to pass into scm_without_guile workers without retaining raw environ pointers.
+
+  ──────
+  1.2 c/kernel/treesitter.c — Refcounting, Concurrency Guards, 56-Byte Epoch-MAC TSNode, Paused-Parser Validation & Non-Local Cleanup
+
+  File: treesitter.c
+
+  1. Atomic Refcounting & Non-Blocking Concurrency Guards (C-01, C-06):
+      • Update C wrapper structs (zero SCM fields per INV-C3):
+          • gm_ts_parser_wrap_t: add _Atomic size_t refcount;, _Atomic int busy;, int is_paused;, uintptr_t paused_old_tok;, uint64_t paused_old_edit_gen;, uint32_t paused_total_bytes;, size_t paused_n_chunks;.
+          • gm_ts_tree_wrap_t: add uintptr_t token;, _Atomic size_t refcount;, _Atomic int32_t rw_state; (>= 0 concurrent readers, -1 exclusive ts_tree_edit writer), _Atomic uint64_t edit_gen; (starts at 1, incremented atomically on every gm_ts_tree_edit_x).
+          • gm_ts_query_wrap_t: add _Atomic size_t refcount;.
+      • Implement ts_*_acquire(obj, pos, fn) + ts_*_unref(w) (and scm_dynwind_unwind_handler helpers):
+          • Check gm_is_exact_foreign_type(obj, ts_*_type) (throwing scm_wrong_type_arg_msg on mismatch — fixes C-06).
+          • Lock g_ts_*_lock, read slot 0, look up w, atomic_fetch_add(&w->refcount, 1), unlock, scm_remember_upto_here_1(obj).
+          • In ts_*_finalizer: lock g_ts_*_lock, read & zero slot 0, gm_handle_take_locked, unlock, scm_remember_upto_here_1(obj), then ts_*_unref(w) (actual ts_*_delete + pthread_mutex_destroy + free(w) execute only when refcount transitions 1 -> 0 — eliminating concurrent *-free! UAF and locked-mutex destruction UB!).
+      • Non-blocking concurrency guards (INV-C2):
+          • ts_parser_busy_acquire(pw, fn) CASes busy 0 -> 1 (throws scm_misc_error if already busy on another thread; released via scm_dynwind_unwind_handler).
+          • ts_tree_read_acquire(tw, fn) CAS-increments rw_state >= 0 -> +1 (throws scm_misc_error if -1); ts_tree_write_acquire(tw, fn) CASes rw_state 0 -> -1 (throws scm_misc_error if any reader/writer is active).
+
+  2. 56-Byte Authenticated gm_ts_node_pod_t (C-02):
+      • Define (zero SCM fields):
+        typedef struct
+        {
+          TSNode node;
+          uintptr_t tree_tok;
+          uint64_t edit_gen;
+          uint64_t mac;
+        } gm_ts_node_pod_t;
+        #define GM_TS_NODE_POD_BYTES ((size_t) sizeof (gm_ts_node_pod_t))
+
+      • Compute mac via gm_splitmix64 seeded with gm_process_secret() folded across all bytes of (node, tree_tok, edit_gen) (normalizing padding via memset(&pod, 0, sizeof(pod)) first).
+      • encode_ts_node(TSNode node, const gm_ts_tree_wrap_t *tw) stamps tw->token, atomic_load(&tw->edit_gen), and mac.
+      • decode_ts_node_checked(tw, s_node_bv, fn) verifies SCM_BYTEVECTOR_LENGTH == GM_TS_NODE_POD_BYTES, pod.tree_tok == tw->token, pod.edit_gen == atomic_load(&tw->edit_gen), pod.mac == expected_mac, !ts_node_is_null(pod.node), and pod.node.tree == tw->tree. Eliminates pure-Scheme ts_tree_edit COW Subtree* UAF, TSTree* malloc ABA reuse, and mutable bytevector pointer forgery!
+  3. Paused-Parser reusable_node Validation (C-03):
+      • In gm_ts_parser_parse_slice_x: before calling ts_parser_parse_with_options, if pw->is_paused is true and any of (old_tok, old_edit_gen, total_bytes, vec_len) differs from the saved paused tuple, call ts_parser_reset(pw->parser) and clear pw->is_paused = 0.
+      • On 'paused return: save (1, old_tok, old_edit_gen, total_bytes, vec_len) into pw.
+      • Clear pw->is_paused = 0 on parse completion, parse failure, gm_ts_parser_reset_x, gm_ts_parser_set_language_x, and gm_ts_parser_set_included_ranges_x.
+  4. Cross-Grammar Checks (C-04):
+      • Enforce ow->lang == pw->lang in gm_ts_parser_parse_slice_x, ow->lang == nw->lang in gm_ts_tree_changed_ranges, and qw->lang == tw->lang in gm_ts_query_captures_in_range.
+  5. Immutable C Chunk-Span Snapshot (C-05):
+      • Replace vec_elts_raw / vec_inc / ends in gm_ts_input_ctx_t with:
+        typedef struct { const uint8_t *data; uint32_t end; } gm_ts_chunk_span_t;
+      During the validation loop in gm_ts_parser_parse_slice_x, snapshot { (clen == 0U) ? (const uint8_t *) "" : (const uint8_t *) SCM_BYTEVECTOR_CONTENTS(bv), end_i } into gm_ts_chunk_span_t stack_spans[64] (falling back to malloc + scm_dynwind_free when vec_len > 64). ts_chunk_read reads strictly from immutable ctx->spans while vec_h, ends_h, and scm_remember_upto_here_2(s_chunks_vec, s_ends_u32) stay pinned across the parse slice.
+  6. Non-Local Exit Cleanups, Overflow Guards & TSInputEdit Validation (C-08, C-09, C-10, C-12, C-14):
+      • Wrap all malloc buffers (so_path, sym_name, ranges, sexp, heap_buf, spans) with scm_dynwind_free and all handle registrations (wrap_ts_tree, gm_ts_parser_new, gm_ts_query_new) with scm_dynwind_unwind_handler cleanup before scm_make_foreign_object_1.
+      • Define #define GM_TS_MAX_CAPTURES (16U * 1024U * 1024U); require linc == 1 && llen == 3 when s_limits_u32 is provided; guard new_cap > SIZE_MAX / (8U * sizeof(uint32_t)), len / 6U > UINT32_MAX & (size_t) count > SIZE_MAX / sizeof(TSRange) in set_included_ranges, and (size_t) n_ranges > SIZE_MAX / 6U in changed_ranges.
+      • In gm_ts_tree_edit_x: validate start_byte <= old_end_byte, start_byte <= new_end_byte, old_end_byte <= (uint32_t) INT32_MAX, new_end_byte <= (uint32_t) INT32_MAX, point_lte(start_point, old_end_point), and point_lte(start_point, new_end_point) before calling ts_tree_edit.
+      • Empty-bytevector non-NULL "" substitution in gm_ts_node_child_by_field_name (plus > UINT32_MAX length guard) and gm_ts_query_new; fix name ? (size_t) nlen : 0U in gm_ts_query_capture_names.
+      • In gm_ts_query_captures_in_range: enforce strict half-open [start_byte, end_byte) when start_byte < end_byte (if (start_byte < end_byte && n_sb == end_byte) continue;) while preserving point queries (start_byte == end_byte).
+      • In gm_init_treesitter: initialize ts_*_type = SCM_BOOL_F; scm_gc_register_root(&ts_*_type); before scm_make_foreign_object_type.
+  7. scm_without_guile dlopen & Clean Grammar Cache (C-11):
+      • Store char *so_path and char *sym_name separately in gm_ts_lang_entry_t (no : key collision).
+      • Snapshot TS_GRAMMAR_PATHS and GUIX_ENVIRONMENT via gm_getenv_dup, then execute open_grammar_dso + dlsym + lang_fn() + ts_language_abi_version inside scm_without_guile without holding g_ts_lang_lock!
+      • Re-acquire g_ts_lang_lock only to check for duplicate race (if another thread already loaded (so_path, sym_name) first, dlclose our duplicate handle and return the existing ID) or append to g_ts_langs (with g_ts_lang_count >= UINT32_MAX - 1U and new_cap > SIZE_MAX / sizeof(gm_ts_lang_entry_t) guards).
+      • Guard dir_len >= sizeof(path) before (int) dir_len in try_dlopen_in_dir and zero-initialize errbuf[0] = '\0'.
+
+  ──────
+  1.3 c/kernel/chunk.c — Single-Pass cuts[], Mask Aliasing & Bounds Clamping (C-07, C-14)
+
+  File: chunk.c
+
+  1. Single-Pass cuts[] Array in gm_rope_chunk_bytevector (C-07):
+      • Eliminate the two-pass concurrent-mutation TOCTOU by recording uint16_t cut lengths during Pass 1 into uint16_t stack_cuts[256] (growing dynamically via malloc/realloc + scm_dynwind_free when n_chunks > 256, with SIZE_MAX overflow checks).
+      • Pass 2 reads size_t cut = cuts[i]; directly without re-scanning s_src, guaranteeing sum(cuts) == count and 1 <= cuts[i] <= 1024 unconditionally (and cutting UTF-8 boundary scan work in half!).
+  2. Aliasing & Bounds Clamping (C-14):
+      • In gm_chunk_analyze_x: reject scm_is_eq(s_bytes, s_masks) || scm_is_eq(s_bytes, s_summary_out) || scm_is_eq(s_masks, s_summary_out).
+      • In gm_chunk_point_to_byte and gm_chunk_count_to_byte: clamp returned offset if (b > chunk_len) b = chunk_len; (and clamp line_start / line_end to chunk_len) so crafted s_masks bytevectors can never return offsets > chunk_len.
+
+  ──────
+  1.4 c/kernel/fds.c & scm/guixmacs/kernel/raw.scm — Lossless Raw-Byte Regular-File Reader (S-05 C Leaf)
+
+  Files: fds.c, raw.scm
+
+  1. Add gm-read-regular-file-bounded (path-bv max-bytes) in fds.c:
+      • Validates path-bv is a non-empty bytevector with zero embedded 0x00 bytes and max-bytes is size_t (<= 512 MiB hard ceiling).
+      • Copies path into stack [4096] (or malloc) NUL-terminated buffer and runs open(O_RDONLY | O_CLOEXEC | O_NONBLOCK) + fstat (S_ISREG check -> -EINVAL on directories/FIFOs/sockets, st_size > max_bytes -> -EFBIG) + bounded read loop + close(fd) (never retried on EINTR per INV-C5) inside scm_without_guile (INV-C2).
+      • Returns a fresh bytevector of exact bytes on success, or negative -errno (-ENOENT, -EINVAL, -EFBIG, -ENOMEM, etc.) on OS/limit failure, using scm_dynwind_free around scm_c_make_bytevector for zero leaks on longjmp.
+  2. Export gm-read-regular-file-bounded in scm/guixmacs/kernel/raw.scm and update the stale line-95 128-byte comment to 1 KiB multi-block (C-14).
+  ──────
+  1.5 c/launcher/main.c — Thread-Safe setenv Ordering & readlink Fix (C-13)
+
+  File: main.c
+
+  1. Move if (!is_oneshot_cli_mode (argc, argv)) (void) gm_signal_watchdog_start (); from main.c:262-263 down to line 275 (immediately after all setenv / merge_env_path calls and right before scm_boot_guile) while the process is still single-threaded.
+  2. In resolve_core_go (main.c:79): fix truncation check to if (nread <= 0 || (size_t) nread >= sizeof (exe) - 1U) return 0;.
+  3. In merge_env_path (main.c:55): guard elen > SIZE_MAX - blen - 2U before adding lengths.
+
+     Implemented Changes (C-01–C-14 + S-05 C Leaf)
+
+  • c/kernel/kernel.h, c/kernel/kernel.c, c/kernel/utf8.c: exposed shared gm_splitmix64 / gm_process_secret, added gm_is_exact_foreign_type, guarded empty bytevectors in gm_bytevector_slice, and added thread-safe gm_getenv_dup.
+  • c/kernel/treesitter.c: added atomic refcount + non-blocking busy/rw_state CAS guards + exact foreign vtable checks (C-01, C-06), 56-byte gm_ts_node_pod_t with tree_tok, edit_gen, and keyed MAC (C-02), paused-parser reusable_node mismatch auto-reset (C-03), cross-language checks (C-04), immutable C
+  gm_ts_chunk_span_t parse snapshot (C-05), scm_dynwind_* non-local cleanups & overflow/TSInputEdit/limits validation (C-08–C-10, C-12), scm_without_guile dlopen with separate (so_path, sym_name) keys (C-11), pre-alloc GC root registration, and strict half-open viewport filtering (C-14).
+  • c/kernel/chunk.c: replaced two-pass gm_rope_chunk_bytevector with single-pass uint16_t cuts[] (C-07), rejected aliased bytevectors in gm_chunk_analyze_x, and clamped gm_chunk_point_to_byte / gm_chunk_count_to_byte offsets to chunk_len (C-14).
+  • c/kernel/fds.c & scm/guixmacs/kernel/raw.scm: added and exported gm-read-regular-file-bounded inside scm_without_guile (S-05, 512 MiB hard ceiling, S_ISREG check, -errno on OS/limit failure) and updated the stale 128-byte comment.
+  • c/launcher/main.c: moved gm_signal_watchdog_start() after all setenv/merge_env_path calls, fixed readlink truncation check to >= sizeof(exe) - 1U, and guarded merge_env_path length addition against overflow (C-13).
+  • tests/test-treesitter.scm & tests/test-rope.scm: added C11 adversarial tests for TSNode COW UAF & MAC forgery, paused-parser mismatch auto-reset, cross-language rejection, GOOPS indirect-subclass rejection, 4-thread concurrent *-free! vs queries, inverted TSInputEdit/limits/half-open filtering, chunk.c
+  aliasing & crafted-mask clamping, >256-chunk cuts[] realloc, and raw-byte-path gm-read-regular-file-bounded.
+  ──────
+*** Slice H3 — SumTree, Rope, Tree-Sitter Scheme & Bundler Hardening
+
+  Addresses: S-01 – S-05, S-07 – S-09
+
+  1. sumtree.scm Bidirectional General Coalescing (S-01, S-09):
+      • Rewrite coalesce-items-vector and join-nodes in sumtree.scm to cascade coalesces in both directions and handle 0, 1, 2, 3, ...-item coalesce return lists cleanly.
+      • Add INV-E2 procedure assertions at entry to sumtree-for-each, sumtree-fold, and sumtree-for-each-range.
+  2. rope.scm UTF-8 Seam Guards, Atomic Lazy Masks & Lossless File Read (S-02, S-03, S-05, S-07):
+      • Update coalesce-chunks to return (and (> k 0) (vector->list cvec)) so k = 3 seams coalesce cleanly (INV-R1).
+      • Tighten single-chunk fast-path guard in rope-replace/delta to (or (< rel-start 3) (> rel-end (- clen 3))).
+      • Convert <chunk> masks field to masks-box (make-atomic-box) updated via atomic-box-compare-and-swap!.
+      • Update rope-read-file to validate path (os-path? or NUL-free string?) and max-bytes via raise-assertion-error (INV-E2) and read via gm-read-regular-file-bounded on raw %os-path-bytes (INV-U2).
+      • Adopt define-hot-record-type + define-once for <sumtree>, <text-summary>, <chunk>, <rope>, <rope-edit-delta>.
+  3. treesitter.scm Parser Busy Guard, Unwind Reset & Strict Validation (S-04, S-09, C-04, C-10):
+      • Add atomic busy-box to <ts-parser>, call (gm-ts-parser-reset! raw-parser) at ts-parse-rope entry and on with-exception-handler #:unwind? #t unwind, verify language-ID equality in ts-parse-rope, ts-tree-changed-ranges, and ts-query-captures-packed (plus (eq? (ts-node-tree node) tree)), validate all <rope-edit-delta> bounds in ts-tree-apply-delta!, and attach an INV-E2 converter to %ts-max-buffer-bytes.
+  4. tools/bundle-go.scm Single-Pass Compile & PID Temp File (S-08):
+      • Replace double -O2 lowering with read-and-compile on a filename-tagged port, use PID-suffixed temp path, and fix the header comment.
+
+   Slice H3 Execution Plan: SumTree, Rope, Tree-Sitter Scheme & Bundler Hardening
+
+  Important
+  Scope: Implements Slice H3 of m1-adversarial-and-dogfood-hardening-plan.md, resolving S-01 – S-05, S-07 – S-09, and the Scheme-layer halves of C-04 and C-10 (S-06 was already completed in Slice H1; S-05's C leaf gm-read-regular-file-bounded was completed in Slice H2). Strictly preserves INV-B4, INV-B5,
+  INV-E2, INV-F1, INV-R1, INV-R2, INV-R3, INV-TS1–INV-TS3, and INV-U2.
+  ──────
+  1. File-by-File Scheme & Tooling Changes
+
+  1.1 scm/guixmacs/sumtree.scm — Bidirectional General k-Way Coalescing & INV-E2 Assertions (S-01, S-09)
+
+  File: sumtree.scm
+
+  1. Bidirectional k-Way join-nodes (sumtree.scm:392-415):
+      • Validate that non-#f return values from coalesce are proper lists (raise-assertion-error otherwise).
+      • Handle all return arities k = 0, 1, 2, 3, ...:
+          • k = 0 ('()): drop last-l from left and first-r from right, then recursively call (join-nodes spec l-rest r-rest) so the newly exposed neighbors cascade in both directions.
+          • k >= 1: drop last-l from left (l-rest) and first-r from right (r-rest), fold each emitted item m_j into l-rest via (join-nodes spec acc (make-leaf-node spec (vector m_j))) (cascading leftward with l-rest and across adjacent emitted items), and finish with (join-nodes spec with-merged r-rest) (cascading rightward with r-rest).
+
+  2. Bidirectional k-Way coalesce-items-vector (sumtree.scm:419-433):
+      • Use an index-driven two-stack zipper (left-rev, pending, i) so the common no-coalesce fast path (e.g., 100 MiB = 102,412 chunks) keeps pending = '() with zero upfront list conversion overhead.
+      • When (coalesce prev cur) returns a list m (0, 1, 2, 3, ... items): pop prev from left-rev and prepend m onto pending ((append m next-pending)), ensuring automatic leftward, internal, and rightward cascading for every k >= 0.
+  3. Strict INV-E2 Procedure Assertions (S-09):
+      • Assert (procedure? proc) at entry to sumtree-for-each (sumtree.scm:658) and sumtree-fold (sumtree.scm:671), and assert (procedure? proc), (procedure? start-pred), (procedure? end-pred) at entry to sumtree-for-each-range (sumtree.scm:689) — even when tree is empty.
+
+  ──────
+  1.2 scm/guixmacs/rope.scm — k = 3 Seam Coalescing, 3-Byte Fast-Path Guard, Atomic Masks & Lossless File Read (S-02, S-03, S-05, S-07)
+
+  File: rope.scm
+
+  1. Atomic Lazy <chunk> Masks (S-07, rope.scm:197-249):
+      • Replace mutable masks field on <chunk> with immutable masks-box (make-atomic-box), updating chunk-masks to build lazily and publish via (atomic-box-compare-and-swap! box #f built) followed by (atomic-box-ref box).
+      • Update make-chunk-from-bv ((make-atomic-box masks)) and chunk-slice-from-bv ((make-atomic-box #f)).
+      • (Note: all 5 record types in sumtree.scm and rope.scm already use define-hot-record-type + define-once from Slice H1.)
+  2. Allow k = 3 Seam Coalescing in coalesce-chunks (S-02, rope.scm:263-282):
+      • Replace the k = 1 / k = 2 / else #f branch with (and (> k 0) (vector->list cvec)).
+      • Together with S-01, concatenating two 1024B chunks across a raw-lead + UTF-8-continuation seam (2048B -> 1022 + 513 + 513 or 1023 + 512 + 513) heals the multi-byte UTF-8 character across the seam and converges in a single step with every resulting chunk >= 508B (INV-R1).
+  3. Tighten Single-Chunk Fast-Path Seam Guard (S-03, rope.scm:706-709):
+      • Change (or (= rel-start 0) (= rel-end clen)) to (or (< rel-start 3) (> rel-end (- clen 3))) when (and (or has-raw? (not ins-valid-utf8?)) (> total-chunks 1)).
+      • Zero overhead on normal valid-UTF-8 ropes (has-raw? = #f and ins-valid-utf8? = #t), while guaranteeing that any raw-byte edit within 3 bytes of a chunk boundary falls back to the coalescing split/concat path so newly formed 2/3/4-byte UTF-8 sequences never split across leaf chunks.
+  4. Lossless Raw-Byte rope-read-file (S-05, rope.scm:413-416):
+      • Validate path (os-path? with non-empty %os-path-bytes, OR non-empty NUL-free string? encoded via string->utf8) and max-bytes (assert-exact-int-range in [0, 512 MiB]) using raise-assertion-error (INV-E2).
+      • Read via Slice H2's C11 leaf gm-read-regular-file-bounded directly on raw path bytes (eliminating lossy os-path->display-string U+FFFD substitution, INV-U2), returning (ok (bytevector->rope bv)) on success or (err (make-kernel-error 'rope-read-file (- rc) (gm-errno->string (- rc)))) on OS/limit failure.
+
+  ──────
+  1.3 scm/guixmacs/treesitter.scm — Parser busy-box, Unwind Reset & Strict Assertions (S-04, S-09, C-04, C-10)
+
+  File: treesitter.scm
+
+  1. %ts-max-buffer-bytes Converter (S-09, treesitter.scm:112):
+      • Convert to define-once with an INV-E2 converter validating exact integer in [0, %ts-hard-max-bytes].
+  2. Per-<ts-parser> Atomic busy-box & Unwind Reset (S-04, treesitter.scm:129-134, 289-402):
+      • Add busy-box (make-atomic-box #f) to <ts-parser>.
+      • Add call-with-parser-busy using (atomic-box-compare-and-swap! box #f #t) (raising &assertion if already in use by another Fiber), paired with call-with-eval-cleanup (M-02) + with-exception-handler #:unwind? #t (zero dynamic-wind, INV-F1).
+      • Guard ts-parser-set-language!, ts-parser-reset!, ts-parser-set-included-ranges!, and ts-parse-rope with call-with-parser-busy.
+      • In ts-parse-rope:
+          • Reset raw-parser via (gm-ts-parser-reset! raw-parser) right before starting the slice loop (clearing any stale paused state).
+          • Register an abort/unwind cleanup via call-with-eval-cleanup + with-exception-handler #:unwind? #t that calls (false-if-exception (gm-ts-parser-reset! raw-parser)) whenever the parse exits abnormally (exception from on-slice/cancel? or async abort-to-prompt) so a paused parser never retains dangling reusable_node state (C-03, S-04).
+
+  3. Strict Language, Node Ownership & <rope-edit-delta> Validation (C-04, C-10, S-09):
+      • ts-parse-rope: when old-tree is provided, assert (= (ts-language-id (ts-tree-language old-tree)) (ts-language-id lang)).
+      • ts-tree-changed-ranges: assert (= (ts-language-id (ts-tree-language old-tree)) (ts-language-id (ts-tree-language new-tree))).
+      • ts-query-captures-packed: assert (= (ts-language-id (ts-query-language query)) (ts-language-id (ts-tree-language tree))) and, when node is provided, assert (eq? (ts-node-tree node) tree).
+      • ts-tree-apply-delta!: validate exact integer bounds 0 <= start-byte <= old-end-byte <= %ts-hard-max-bytes, 0 <= start-byte <= new-end-byte <= %ts-hard-max-bytes, valid (row . col) pairs of exact integers in [0, #xFFFFFFFF], and monotonic start-point <= old-end-point and start-point <= new-end-point before calling gm-ts-tree-edit!.
+
+  ──────
+  1.4 tools/bundle-go.scm — Single-Pass read-and-compile & PID Temp File (S-08)
+
+  File: bundle-go.scm
+
+  1. Replace the manual reader + compile1 + joiner + analyze1 + lower1 + compile double--O2-lowering loop (bundle-go.scm:24-81) with single-pass (read-and-compile in #:from from #:to to #:env (default-environment from) #:optimization-level 2 #:warning-level (default-warning-level) #:opts opts) on the UTF-
+  8, rel-filename-tagged input port.
+      • Verified identical keyword signature on both Guile 3.0.11 and Guile 4.0 Whippet.
+      • Eliminates double Tree-IL lowering per module and removes last-env cross-file leakage on empty files while keeping all 5 warning classes and authentic guixmacs/<path>.scm source locations (INV-B4).
+  2. Change tmp-go (bundle-go.scm:85) to (format #f "~a.~a.tmp" output-go (getpid)) for safe parallel builds.
+  3. Update the top header comment (bundle-go.scm:4-8) to accurately describe embedded bytecode loading via load-thunk-from-memory.
+
+Implemented Changes (C-01–C-14 + S-05 C Leaf)
+
+  • c/kernel/kernel.h, c/kernel/kernel.c, c/kernel/utf8.c: exposed shared gm_splitmix64 / gm_process_secret, added gm_is_exact_foreign_type, guarded empty bytevectors in gm_bytevector_slice, and added thread-safe gm_getenv_dup.
+  • c/kernel/treesitter.c: added atomic refcount + non-blocking busy/rw_state CAS guards + exact foreign vtable checks (C-01, C-06), 56-byte gm_ts_node_pod_t with tree_tok, edit_gen, and keyed MAC (C-02), paused-parser reusable_node mismatch auto-reset (C-03), cross-language checks (C-04), immutable C
+  gm_ts_chunk_span_t parse snapshot (C-05), scm_dynwind_* non-local cleanups & overflow/TSInputEdit/limits validation (C-08–C-10, C-12), scm_without_guile dlopen with separate (so_path, sym_name) keys (C-11), pre-alloc GC root registration, and strict half-open viewport filtering (C-14).
+  • c/kernel/chunk.c: replaced two-pass gm_rope_chunk_bytevector with single-pass uint16_t cuts[] (C-07), rejected aliased bytevectors in gm_chunk_analyze_x, and clamped gm_chunk_point_to_byte / gm_chunk_count_to_byte offsets to chunk_len (C-14).
+  • c/kernel/fds.c & scm/guixmacs/kernel/raw.scm: added and exported gm-read-regular-file-bounded inside scm_without_guile (S-05, 512 MiB hard ceiling, S_ISREG check, -errno on OS/limit failure) and updated the stale 128-byte comment.
+  • c/launcher/main.c: moved gm_signal_watchdog_start() after all setenv/merge_env_path calls, fixed readlink truncation check to >= sizeof(exe) - 1U, and guarded merge_env_path length addition against overflow (C-13).
+  • tests/test-treesitter.scm & tests/test-rope.scm: added C11 adversarial tests for TSNode COW UAF & MAC forgery, paused-parser mismatch auto-reset, cross-language rejection, GOOPS indirect-subclass rejection, 4-thread concurrent *-free! vs queries, inverted TSInputEdit/limits/half-open filtering, chunk.c
+  aliasing & crafted-mask clamping, >256-chunk cuts[] realloc, and raw-byte-path gm-read-regular-file-bounded.
+
+  Implemented Changes (S-01–S-05, S-07–S-09, Scheme halves of C-04/C-10)
+
+  • scm/guixmacs/sumtree.scm: rewrote join-nodes and coalesce-items-vector for bidirectional k-way (0, 1, 2, 3, ...) cascading coalescing (S-01), removed dead node-replace-*-item helpers, and added INV-E2 procedure assertions on sumtree-for-each, sumtree-fold, and sumtree-for-each-range (S-09).
+  • scm/guixmacs/rope.scm: allowed general k-way coalesce-chunks (k = 3 heals 2048B raw-lead + continuation seams, S-02), tightened single-chunk fast-path seam fallback to (< rel-start 3) / (> rel-end (- clen 3)) (S-03), converted <chunk> masks to atomic CAS masks-box (S-07), and routed rope-read-file directly
+  through gm-read-regular-file-bounded on raw %os-path-bytes with INV-E2 assertions (S-05).
+  • scm/guixmacs/treesitter.scm: added atomic busy-box + call-with-parser-busy (integrated with call-with-eval-cleanup and with-exception-handler #:unwind? #t) + entry/unwind gm-ts-parser-reset! (S-04), attached INV-E2 range converter to %ts-max-buffer-bytes, enforced Scheme-level language-ID equality and <ts-
+  node> tree ownership (C-04), and validated <rope-edit-delta> byte/point bounds in ts-tree-apply-delta! (C-10, S-09).
+  • tools/bundle-go.scm: replaced double -O2 Tree-IL lowering with single-pass read-and-compile (no cross-file last-env leak), switched to PID-suffixed .tmp output, and corrected the header comment (S-08).
+  • tests/test-rope.scm & tests/test-treesitter.scm: added adversarial tests covering k = 0/k = 3 bidirectional SumTree coalescing, 2048B seam healing, rel-end = clen - 1 3-byte fast-path fallback, 4-thread concurrent lazy chunk-masks, lossless non-UTF-8 <os-path> rope-read-file, concurrent Fiber <ts-parser>
+  contention, #:on-slice exception unwind reset, and strict validation guards.
+
+  ──────
+  Slice H4 — Buffer Staged Transactions, Cross-Buffer Anchors, O(1) Loci, Condition Syntax Fiber & Inspector Direct Slots
+
+  Addresses: B-01 – B-06, I-01, I-02
+
+  1. Fiber-Isolated Staged Nested Transactions (B-01, M-02):
+      • Introduce a per-buffer transaction gate owned by a dynamic make-parameter token (competing Fibers wait on a Fibers make-condition — or spin-sleep outside Fibers — while same-Fiber nested calls push a new checkpoint frame onto the transaction stack!).
+      • Stage intermediate (rope, frags, fwd-deltas, inv-deltas) inside the active transaction stack so:
+          • Caught inner-transaction exceptions roll back strictly the inner frame's edits.
+          • Outermost commit publishes one atomic <buffer-snapshot> + coalesced delta list + notify-syntax-fiber!, and registers the rollback/unlock cleanup with call-with-eval-cleanup (M-02).
+          • buffer-undo!, buffer-redo!, and buffer-switch-undo-branch! raise &assertion while inside an active transaction.
+      • Store the last edit delta chain (or ring buffer of (from-ver to-ver . deltas)) on <buffer> so DisplayMap (Slice H5) can fetch contiguous <rope-edit-delta>s between cached-buf-ver and cur-buf-ver in O(1)!
+  2. Cross-Buffer Anchors, UTF-8 Boundary Validation, Total-Order anchor<? & Bounded Undo (B-02, B-06):
+      • Add buffer-id to <anchor> (#f only for universal %anchor-min/%anchor-max) and validate matching buffer-id in snapshot-resolve-anchor, anchor<?, and display-map mutators.
+      • Assert (rope-valid-char-boundary? rope byte-off) in buffer-anchor-at.
+      • Break equal-offset ties in anchor<? using intrinsic locus+bias order 'min < (K, 'right) < (K, 'left) < 'max, and export anchor-locus<?.
+      • Add #:max-undo-entries (default 10000, #f unbounded, 0 disabled) to make-buffer.
+  3. O(1) Locus-Tuple Depth & Sequential Typing Fragment Coalescing (B-03):
+      • Set %locus-step to (ash 1 48) and update locus-base-between ((not a) (list (- (car b) %locus-step))) (O(1) depth forever on BOF prepends).
+      • In fragments-apply-replace, when del-len == 0 and (sumtree-last-item left+mid) is a visible fragment whose extended max-key < right-min, emit the inserted fragment with the same base and start-off = (+ prev-start prev-len) so frag-coalesce keeps F = O(1) during forward sequential typing.
+  4. Language-Tagged Syntax Publication & Zero-Helper-Fiber Condition Wakeup (B-04, B-05):
+      • Bump buffer-snapshot-version (or language-epoch) on buffer-set-language!, check (eq? (buffer-snapshot-language cur) lang) in publish-syntax-tree!, adopt newer (buffer-snapshot-syntax-tree snap) in the background Fiber after buffer-reparse-now!, and replace wake-ch/stop-ch helper fibers with a per-
+      session token (cons alive-box cond-box) signaled directly via signal-condition!.
+      • Adopt define-hot-record-type + define-once across buffer.scm.
+  5. Inspector Direct Slot Access & Secondary M1 Describers (I-01, I-02):
+      • Add all 10 slotted M1 describers to inspect-direct-slot-value in inspect.scm.
+      • Add custom describers for <ts-parser>, <ts-capture>, <undo-node>, <inlay>, <fold-range>, <block-decoration>, and <display-segment>, and improve guixmacs:anchor, guixmacs:ts-query, and guixmacs:buffer (single lock acquisition).
+
+  Implemented Changes (S-01–S-05, S-07–S-09, Scheme halves of C-04/C-10)
+
+  • scm/guixmacs/sumtree.scm: rewrote join-nodes and coalesce-items-vector for bidirectional k-way (0, 1, 2, 3, ...) cascading coalescing (S-01), removed dead node-replace-*-item helpers, and added INV-E2 procedure assertions on sumtree-for-each, sumtree-fold, and sumtree-for-each-range (S-09).
+  • scm/guixmacs/rope.scm: allowed general k-way coalesce-chunks (k = 3 heals 2048B raw-lead + continuation seams, S-02), tightened single-chunk fast-path seam fallback to (< rel-start 3) / (> rel-end (- clen 3)) (S-03), converted <chunk> masks to atomic CAS masks-box (S-07), and routed rope-read-file directly
+  through gm-read-regular-file-bounded on raw %os-path-bytes with INV-E2 assertions (S-05).
+  • scm/guixmacs/treesitter.scm: added atomic busy-box + call-with-parser-busy (integrated with call-with-eval-cleanup and with-exception-handler #:unwind? #t) + entry/unwind gm-ts-parser-reset! (S-04), attached INV-E2 range converter to %ts-max-buffer-bytes, enforced Scheme-level language-ID equality and <ts-
+  node> tree ownership (C-04), and validated <rope-edit-delta> byte/point bounds in ts-tree-apply-delta! (C-10, S-09).
+  • tools/bundle-go.scm: replaced double -O2 Tree-IL lowering with single-pass read-and-compile (no cross-file last-env leak), switched to PID-suffixed .tmp output, and corrected the header comment (S-08).
+  • tests/test-rope.scm & tests/test-treesitter.scm: added adversarial tests covering k = 0/k = 3 bidirectional SumTree coalescing, 2048B seam healing, rel-end = clen - 1 3-byte fast-path fallback, 4-thread concurrent lazy chunk-masks, lossless non-UTF-8 <os-path> rope-read-file, concurrent Fiber <ts-parser>
+  contention, #:on-slice exception unwind reset, and strict validation guards.
+
+   Slice H4 Execution Plan: Buffer Staged Transactions, Cross-Buffer Anchors, O(1) Loci, Condition Syntax Fiber & Inspector Direct Slots
+
+  Important
+  Scope: Implements Slice H4 of m1-adversarial-and-dogfood-hardening-plan.md, resolving B-01 – B-06, I-01, I-02, and the buffer/reparse halves of M-02, while exposing the lock-free buffer-deltas-since ring required by Slice H5 (DisplayMap incremental splicing). Strictly preserves INV-B5 (zero eager
+  (fibers ...) imports), INV-E2, INV-F1, INV-R1, and INV-TS1.
+  ──────
+  1. File-by-File Changes
+
+  1.1 scm/guixmacs/buffer.scm — Transactions, Cross-Buffer Anchors, O(1) Loci, Bounded Undo, Condition Syntax Fiber & Delta Ring
+
+  File: buffer.scm
+
+  1. O(1) Locus-Tuple Depth & Forward Sequential Fragment Extension (B-03, buffer.scm:96-134, 249-275):
+      • Set %locus-step to (ash 1 48) (48 bisections per level vs 15).
+      • Update locus-base-between: replace the halving ((not a) ...) branch with ((not a) (list (- (car b) %locus-step))), keeping BOF prepend depth strictly O(1) (depth = 1) forever.
+      • Add an ext-guard-box ((cons base next-start-off) or #f) on <buffer> (initialized to (cons (list %locus-step) initial-byte-len) and cleared on undo/branch-switch/rollback so abandoned undo branches can never alias (base, offset) coordinates).
+      • In fragments-apply-replace: when del-len == 0 and prev = (sumtree-last-item left) is visible, matches ext-guard, and satisfies (or (not right-min) (key<? ext-max right-min)), emit new-frag with the same base and start-off = (+ (fragment-start-off prev) (fragment-len prev)) so frag-coalesce keeps F = 1 across 20,000+ sequential keystrokes!
+  2. Cross-Buffer <anchor>, UTF-8 Boundary Validation & Total-Order anchor<? (B-02, B-06, buffer.scm:355-372, 509-560):
+      • Add buffer-id field to <anchor> (#f only for universal %anchor-min/%anchor-max) and export anchor-buffer-id and anchor-locus<?.
+      • In buffer-anchor-at: assert (rope-valid-char-boundary? rope byte-off) (INV-R1, INV-E2) before constructing the anchor, and stamp (buffer-snapshot-buffer-id snap).
+      • In snapshot-resolve-anchor: assert that any non-#f (anchor-buffer-id anchor) equals (buffer-snapshot-buffer-id snap) (raising &assertion on cross-buffer anchor misuse).
+      • Implement strict total-order anchor-locus<?: 'min < ('locus K 'right) < ('locus K 'left) < 'max (with key<? ordering distinct keys K), and update anchor<? to validate both anchors against target and break equal-offset ties via anchor-locus<?.
+  3. Fiber-Isolated Staged Nested Transactions & Prompt-Abort Cleanup (B-01, M-02, buffer.scm:610-744):
+      • Introduce dynamic (define-once %tx-owner-token (make-parameter #f)) plus per-buffer tx-owner-box, tx-stack-box, tx-staged-snap-box, and lazy tx-wait-cond-box (using #:autoload (fibers conditions) (make-condition signal-condition! wait)).
+      • Transaction gate isolation:
+          • Competing Fibers attempting call-with-buffer-transaction, buffer-replace!, buffer-undo!, buffer-redo!, buffer-switch-undo-branch!, or buffer-set-language! while another Fiber owns tx-owner-box wait on tx-wait-cond-box (or (usleep 100) outside Fibers) outside buffer-lock until the owning transaction commits or rolls back.
+          • Same-Fiber nested call-with-buffer-transaction pushes a fresh checkpoint frame #(rope frags rev-fwd-deltas inv-deltas mutated? label ext-guard) onto tx-stack-box.
+      • Full MVCC staging:
+          • Uncommitted edits inside a transaction update ONLY the top frame of tx-stack-box and tx-staged-snap-box — buffer-snap-box is untouched until outermost commit!
+          • buffer-snapshot stays lock-free O(1): returns tx-staged-snap-box iff (%tx-owner-token) is eq? to tx-owner-box, and buffer-snap-box for all other reader Fibers.
+          • Caught inner-transaction exceptions pop and roll back strictly the inner frame (restoring tx-staged-snap-box and ext-guard to the enclosing frame).
+          • Outermost commit publishes one atomic <buffer-snapshot> (preserving any concurrent background syntax-tree update), commits one <undo-node> with coalesced forward/inverse deltas, enqueues deltas into both syntax-deltas-box and display-deltas-box, clears the tx gate, signals tx-wait-cond-box, and notifies the syntax Fiber.
+          • Outermost rollback or async abort-to-prompt (registered via call-with-eval-cleanup, M-02) clears the staged tx state and signals tx-wait-cond-box with zero leak to buffer-snap-box.
+          • buffer-undo!, buffer-redo!, buffer-switch-undo-branch!, and buffer-set-language! raise &assertion if called by the owning Fiber inside an active transaction.
+
+  4. Bounded Undo History (B-06, buffer.scm:443-479, 591-608):
+      • Add #:max-undo-entries (default 10000; #f unbounded; 0 undo disabled) to make-buffer, validated via INV-E2.
+      • Track undo-root-id-box on <buffer> and make undo-node-parent-id internally settable (set-undo-node-parent-id!).
+      • When non-root undo entries exceed max-undo-entries:
+          • Linear O(1) fast path (root-id != cur-id and root has 1 child c): delete root, set c's parent-id to #f, advance undo-root-id-box to c.
+          • Branching fallback: walk ancestors from cur-id to root-id, prune oldest off-path branch subtree from root (or advance root once only the active path remains).
+
+  5. Language-Tagged Syntax Publication, Condition-Based Syntax Fiber & Display Delta Ring (B-04, B-05, M-02, H5 seam, buffer.scm:854-1078):
+      • In buffer-set-language!: bump buffer-snapshot-version by +1, clear syntax-tree/syntax-version/syntax-deltas-box, append an empty-delta version step (v -> v+1 . '()) to display-deltas-box, and notify the syntax Fiber.
+      • In publish-syntax-tree! (buf target-ver lang new-tree): check both (eq? (buffer-snapshot-language cur) lang) and (<= (buffer-snapshot-syntax-version cur) target-ver).
+      • In buffer-reparse-now!: wrap ts-parser-free! with call-with-eval-cleanup + with-exception-handler #:unwind? #t (M-02).
+      • Replace syntax-wake-box/syntax-stop-box/syntax-running-box and helper-fiber put-message channels with a single syntax-session-box holding #(alive-box wake-cond-box on-parse) signaled directly via (signal-condition! c):
+          • Zero helper fibers spawned on edit or stop (clean under run-fibers #:drain? #t).
+          • Zero ABA race on rapid stop + immediate restart (old Fiber holds its own sess and only clears syntax-session-box via CAS sess -> #f).
+          • Before sleeping, the syntax Fiber publishes a fresh make-condition into wake-cond-box and re-checks alive-box, buffer-snapshot-language, buffer-snapshot-syntax-tree (adopting newer buffer-reparse-now! trees and resetting on language switch), and buffer-snapshot-version — zero lost wakeups.
+      • Add display-deltas-box (bounded ring of newest 512 (from-ver to-ver . deltas) entries, separate from syntax-deltas-box) and export lock-free buffer-deltas-since (buf from-ver to-ver) for Slice H5.
+
+  ──────
+  1.2 scm/guixmacs/inspect.scm — Direct Slot Access for All M1 Describers & Secondary M1 Describers (I-01, I-02)
+
+  File: inspect.scm
+
+  1. Direct Slot Resolution (I-01, inspect.scm:1939-2010):
+      • Add direct inspect-lookup-alist-slot cases in inspect-direct-slot-value for all 10 existing slotted M1 describers (guixmacs:sumtree, guixmacs:rope, guixmacs:ts-tree, guixmacs:ts-node, guixmacs:ts-query, guixmacs:buffer, guixmacs:buffer-snapshot, guixmacs:display-map, guixmacs:display-snapshot, guixmacs:display-row) plus new slotted secondary M1 describers (guixmacs:ts-parser, guixmacs:inlay, guixmacs:fold-range, guixmacs:block-decoration).
+      • Ensures inspect-slot never self-evicts under small object-limit (e.g., object-limit = 3) and inspecting 'buffer/'inlays/'folds/'blocks on a <display-map> never triggers an eager display-map-snapshot rebuild.
+  2. Secondary M1 Describers & Improvements (I-02, inspect.scm:1456-1626):
+      • Add built-in describers for <ts-parser>, <ts-capture>, <undo-node>, <inlay>, <fold-range>, <block-decoration>, and <display-segment>.
+      • Update guixmacs:buffer to fetch undo-node once (single lock acquisition, deriving can-undo?/can-redo? from it), update guixmacs:anchor to include buffer-id, and update guixmacs:ts-query to include capture-count and handle freed queries safely.
+
+  ──────
+  1.3 tests/test-buffer-fuzz.scm & tests/test-inspect.scm — Alignment Fix & Slice H4 Adversarial Tests
+
+  Files: test-buffer-fuzz.scm, test-inspect.scm
+
+  1. Align random anchor creation offset at test-buffer-fuzz.scm:380 to a valid UTF-8 char boundary (matching edits on lines 386/391) now that buffer-anchor-at enforces INV-R1.
+  2. Add Slice H4 adversarial test group to test-buffer-fuzz.scm:
+      • Concurrent multi-Fiber transactions + caught inner rollback + uncommitted isolation + undo-in-tx rejection (B-01): 4 Fibers concurrently running transactions & reads; reader Fibers never observe intermediate staged edits; caught inner-tx exception rolls back only the inner frame while outer commits; buffer-undo!/redo!/switch-undo-branch! raise &assertion inside a tx; async abort-to-prompt via image-spawn-cancellable-eval! cleanly releases the tx gate and rolls back (M-02).
+      • Cross-buffer & mid-UTF-8 anchor rejection + total-order anchor<? (B-02, B-06): snapshot-resolve-anchor and anchor<? reject anchors from a different buffer; buffer-anchor-at rejects mid-λ/mid-😀 byte offsets; verify strict total order (irreflexive, antisymmetric, transitive) across 'min, 'left/'right at equal offsets, tombstoned anchors, and 'max.
+      • O(1) BOF prepend depth & sequential typing coalescing (B-03): 20,000 BOF prepends keep max locus-base depth <= 1 (O(1)); 20,000 sequential forward keystrokes keep (sumtree-item-count (buffer-snapshot-fragments snap)) == 1, and undo + branch typing never aliases keys across branches.
+      • Bounded undo history (B-06): #:max-undo-entries 50 caps undo table size after 200 linear edits & branching edits; #:max-undo-entries 0 disables undo cleanly.
+      • Language switch mid-parse, rapid stop/restart & #:drain? #t (B-04, B-05): switch scheme -> c while syntax Fiber is running and verify published tree is strictly c (translation_unit); rapid 20x stop/restart leaves zero duplicate Fibers; syntax Fiber stops cleanly under (run-fibers ... #:drain? #t).
+      • Display delta ring (buffer-deltas-since): verify contiguous delta extraction across single edits, transactions, undo/redo, and language switches.
+  3. Add Slice H4 inspector tests to test-inspect.scm:
+      • inspect-slot on <rope>, <buffer>, <display-map>, <display-snapshot>, <ts-tree> under (make-live-image #:object-limit 3) succeeds without self-eviction (I-01).
+      • describe for all 7 secondary M1 records (<ts-parser>, <ts-capture>, <undo-node>, <inlay>, <fold-range>, <block-decoration>, <display-segment>) (I-02).
+
+Summary of Changes
+
+  • **scm/guixmacs/buffer.scm** (B-01..B-06, M-02, H5 delta ring):
+      • Fiber-isolated staged	nested transactions (%tx-owner-token, tx-stack-box, tx-staged-snap-box, lazy (fibers conditions) waiter gate, call-with-eval-cleanup prompt-abort rollback; undo!/redo!/switch-undo-branch!/set-language! rejected inside active transactions).
+      • Negative-stepping O(1) BOF locus allocation (%locus-step = 2^48) + ext-guard-box forward fragment extension (F = 1 on sequential typing, cleared on undo/branch-switch/rollback).
+      • <anchor> carries buffer-id (anchor-buffer-id), UTF-8 boundary checks in buffer-anchor-at, cross-buffer rejection, and strict total order (anchor-locus<? / anchor<?).
+      • Bounded #:max-undo-entries (default 10000, #f unbounded, 0 disabled) with undo-root-id-box and O(1) undo-count-box.
+      • Language-tagged publish-syntax-tree!, buffer-set-language! version bump, buffer-reparse-now! call-with-eval-cleanup, zero-helper-fiber per-session condition syntax Fiber, and lock-free 512-entry display-deltas-box + exported buffer-deltas-since.
+	• **scm/guixmacs/inspect.scm** (I-01, I-02):
+      • Direct inspect-direct-slot-value accessors for all slotted M1 describers (no object-table eviction failures).
+      • Secondary M1 describers for <ts-parser>, <ts-capture>, <undo-node>, <inlay>, <fold-range>, <block-decoration>, and <display-segment>, plus enriched <anchor>, <ts-query>, <ts-node>, and <buffer> describers.
+	• **scm/guixmacs/util.scm** & **scm/guixmacs/image.scm** (Whippet GC hardening discovered during Cell 2 verification):
+	• Replaced	call-with-blocked-asyncs inside with-nonblocking-lock (which triggered upstream Guile 4.0 Whippet's scm_async_tick pending_asyncs self-cycle under GC/finalizer activity) with a pure-Scheme Fiber-local %eval-cancel-defer-box + %eval-abort-check wired into image-spawn-cancellable-eval!, with
+      parameterize scoped inside call-with-prompt so run-cleanup! runs cleanly after unwind.
+  • **tests/test-buffer-fuzz.scm** & **tests/test-inspect.scm**:
+      • Added full h4-buffer-adversarial group (B-01..B-06, M-02, buffer-deltas-since) and object-limit = 3 direct-slot + 7 secondary M1 describer tests.
+
+  ──────
+  Slice H5 — Incremental O(log R) DisplayMap Splicing, Lossless Raw-Byte Projection, Fold/Tab/Block Fixes & Adversarial Test Gate
+
+  Addresses: D-01 – D-06 + comprehensive adversarial verification
+
+  1. Incremental O(log R + ΔL) DisplayMap SumTree Splicing (D-02):
+      • Store relative <raw-display-row> entries (line-relative segment byte spans rel-b0/rel-b1, byte-advance, buf-row-advance, display-cols, kind, owns-end-inclusive?) inside display-snapshot-rows-sumtree with relative monoid <row-summary>:
+      #(display-rows content-rows byte-span buf-row-span max-cols)
+      • Materialize public <display-row> and <display-segment> records with exact absolute index, buffer-row, buffer-start-byte, and buffer-end-byte on demand in display-snapshot-row-at and display-snapshot-rows (O(log R + K) for a K-row viewport).
+      • On buffer edit (cached-buf-ver -> cur-buf-ver with contiguous <rope-edit-delta>s from <buffer> and unchanged config-epoch):
+          1. Compute the minimal affected fused-line buffer-row span enclosing the edits (expanding outward across any intersecting multi-line folds).
+          2. Split the previous rows-sumtree at the prefix before the dirty span and the suffix after the dirty span in O(log R).
+          3. Re-project only the dirty fused lines (O(ΔL)), and splice (prefix, dirty, suffix) via sumtree-concat in O(log R)!
+          4. Fall back to full projection only when config-epoch changed globally (e.g. wrap-width / tab-width changed) or delta history was truncated.
+
+  2. Lossless Raw-Byte (0x80..0xFF) Coordinate Mapping (D-01):
+      • Fast path ((not (rope-has-raw-bytes? rope))): zero overhead, exact char-utf8-byte-length.
+      • Raw-byte path ((rope-has-raw-bytes? rope)): slice raw bytevector via rope-slice->bytevector, decode byte-exact (valid UTF-8 sequence -> 1 char advancing step_len bytes; invalid raw byte -> 1 \uFFFD advancing 1 raw byte, matching chunk.c:319), and carry a u32vector cumulative byte-offset table on the segment for exact tab splits, soft-wrap splits, row-byte->display-col, and display-point->buffer-byte.
+  3. Multi-Line Fold Blocks, Inlay/Block Tabs, eq? Snapshot Cache + CAS & Inward Fold Biases (D-03, D-04, D-05, D-06):
+      • Collect visible 'above and 'below blocks across all rows r ∈ [start-r .. end-r] of a fused multi-line fold (D-03).
+      • Expand tabs inside inlays/fold placeholders while preserving segment kind / meta; expand tabs inside make-block-rows using tab-width; keep intermediate wrapped non-buffer split-b = b0 (D-04).
+      • Key display-map-snapshot cache hit on (and (eq? cached-buf-snap buf-snap) (= cached-epoch cfg-epoch)) and install fresh snapshots via monotonic CAS (D-05).
+      • Default integer-offset display-map-fold! anchors to inward biases (start -> 'right, end -> 'left), assert start <= end, validate dynamic render-lines return type (#f or list of strings), reject C0/C1/ANSI control chars (\r, \x1b, etc.) in virtual text, validate cross-buffer anchors (B-02), and adopt define-hot-record-type + define-once (D-06).
+
+   Slice H5 Execution Plan — Incremental O(log R) DisplayMap Splicing, Raw-Byte Mapping, Fold/Tab/Block Fixes & Full Adversarial Gate
+
+  Addresses: D-01, D-02, D-03, D-04, D-05, D-06 (+ B-02 cross-buffer anchor checks on DisplayMap mutators), plus the dedicated adversarial test suite and final full M1 hardening verification gate.
+  Parent Plan: m1-adversarial-and-dogfood-hardening-plan.md
+  ──────
+  1. Scope & File Map
+
+   File                          │ Changes
+  ───────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   scm/guixmacs/display-map.scm  │ Relative-summary rows-sumtree (<raw-display-row> + 6-slot associative <row-summary>); incremental O(log R + ΔL) delta splicing via buffer-deltas-since + fast chunk-streaming full projection for large clean buffers; u32vector byte-exact raw-byte (0x80..0xFF) offset
+                                 │ mapper; multi-line fold 'above/'below block preservation; tab expansion in inlays/fold placeholders/virtual blocks + monotonic wrapped non-buffer split-b = b0; eq? snapshot cache + monotonic CAS; inward integer-fold biases ('right/'left), start <= end & cross-buffer
+                                 │ anchor assertions, dynamic render-lines return validation, and C0/C1/ANSI control-char rejection.
+   scm/guixmacs/inspect.scm      │ Update guixmacs:display-snapshot describer and inspect-direct-slot-value first-row / last-row slots to materialize <display-row> via (display-snapshot-row-at val ...) instead of raw sumtree-first-item / sumtree-last-item.
+   tests/test-display-map.scm    │ Update line 392 viewport parity check from pointer eq? to full <display-row> value equality (since rows materialize on demand from relative <raw-display-row> leaves); add H5 regression coverage for D-01–D-06.
+   tests/test-m1-adversarial.scm │ New dedicated cross-cutting adversarial test suite covering all H1–H5 finding classes (C-01..C-14, S-01..S-09, B-01..B-06, D-01..D-06, I-01..I-02, M-01..M-04) plus the 100 MiB (2.16M-line) < 2.0 ms 120 Hz incremental DisplayMap edit + 60-row viewport gate.
+   Makefile                      │ Add check-m1-adversarial target and wire it into both check and check-ubsan.
+  ──────
+  2. Detailed Design
+
+  2.1 Relative-Summary rows-sumtree & Incremental O(log R + ΔL) Splicing (D-02)
+
+  1. Compact Relative Leaf Record (<raw-display-row>):
+      • Store relative, suffix-invariant rows inside display-snapshot-rows-sumtree (no baked absolute index, buffer-row, b-start, b-end, and no duplicated 'buffer text strings):
+          • kind: 'buffer-line | 'soft-wrap | 'block-line
+          • rel-buf-row: buffer-row offset relative to the cursor entering this row (0 for normal content rows and start-r/end-r blocks; r - start-r / r - end-r for interior fused-fold blocks)
+          • rel-b-start, rel-b-end: byte bounds relative to the byte cursor entering this row
+          • byte-advance: bytes added to the running cursor for the next display row (trailing \n +1 lives on the last display row of each fused logical line — either the final 'below block or the final content row)
+          • buf-row-advance: buffer rows added to the running cursor (for fused start-r..end-r, content row advances end-r - start-r before 'below blocks, and the final display row of the fused line adds +1 when < end-r max-row, or 1 total so accumulated buf-row-span equals the number of completed buffer rows)
+          • display-cols: exact column width of the row
+          • raw-segs: #f for a plain single-segment 'buffer row ([0 .. rel-b-end) cols [0 .. display-cols) — zero per-line string or segment allocation on a 100 MiB file!), or a list of compact raw segment vectors #(kind text-or-#f rel-b0 rel-b1 c0 c1 meta raw-offsets-or-#f) where 'buffer segments store #f for text and slice from (buffer-snapshot-rope buf-snap) on materialization
+          • owns-end-inclusive?: #t/#f (content rows only; #f for 'block-line).
+
+  2. Associative 6-Field Relative Monoid (<row-summary>):
+      • Represented as a 6-element vector #(display-rows content-rows byte-span buf-row-span max-cols max-rel-upper-key) with identity #(0 0 0 0 0 -1).
+      • Single-item summary:
+          • display-rows = 1, content-rows = (if (eq? kind 'block-line) 0 1)
+          • byte-span = byte-advance, buf-row-span = buf-row-advance, max-cols = display-cols
+          • max-rel-upper-key = (if (eq? kind 'block-line) -1 (+ (* rel-b-end 2) (if owns-end-inclusive? 1 0)))
+      • Associative combination row-summary-add(a, b):
+          • display-rows, content-rows, byte-span, buf-row-span add component-wise; max-cols = max(a.max-cols, b.max-cols)
+          • max-rel-upper-key = max(a.key, (if (< b.key 0) -1 (+ b.key (* 2 a.byte-span)))).
+      • display-snapshot-max-cols reads (vector-ref (sumtree-summary rows-tree) 4) in O(1) — stays exact across incremental splices with zero suffix scans.
+  3. On-Demand Materialization & O(log R) Descents:
+      • display-snapshot-row-at and display-snapshot-rows descend rows-tree while accumulating (acc-drow, acc-byte, acc-buf-row) and materialize public <display-row> / <display-segment> records on demand (O(log R) / O(log R + K)).
+      • find-content-row-for-byte descends rows-tree tracking (acc-drow, acc-byte, acc-buf-row) and testing (+ (* 2 acc-byte) child.max-rel-upper-key) >= (+ (* 2 target-byte) 1) in O(log R).
+  4. Incremental O(log R + ΔL) Update Path:
+      • Given cached (old-buf-snap, old-rows-tree) and new buf-snap with unchanged config-epoch:
+          • Syntax-only / zero-delta path ((= old-ver new-ver) or (null? deltas)): reuse old-rows-tree in O(1) when no dynamic block procedures exist; otherwise re-splice only the dynamic blocks' fused lines (O(B_dyn * log R)).
+          • Delta splice path (non-empty contiguous <rope-edit-delta> list from (buffer-deltas-since buf old-ver new-ver)):
+              1. Fold all deltas into exact (old-lo, old-hi, new-lo, new-hi) buffer-row intervals (old-lo == new-lo, old-max-r - old-hi == new-max-r - new-hi).
+              2. Expand (old-lo..old-hi) / (new-lo..new-hi) to fixpoint across any overlapping merged folds in old-merged-folds or new-merged-folds so split points always land on fused-line boundaries.
+              3. Locate prefix-split-idx (right after the first item where post-acc-buf-row >= old-lo) and suffix-split-idx (right after the first item where post-acc-buf-row >= (+ old-hi 1)) in O(log R), split old-rows-tree into (prefix, _, suffix) via sumtree-split-at, project only new-lo..new-hi via project-row-range, and sumtree-concat (prefix, dirty, suffix) in O(log R).
+              4. If any dynamic block procedure ((procedure? (block-decoration-render-lines blk))) sits outside new-lo..new-hi, re-splice its single fused line so dynamic blocks stay fresh even on edits to distant rows (preserving test-display-map.scm).
+          • Fast Initial Full Projection: when inlays, folds, and blocks are empty, wrap-width is #f, measure-fn is eq? to default-measure-line-fn, and (not (rope-has-raw-bytes? rope)), stream directly across rope chunk bytevectors via sumtree-for-each emitting compact raw-segs = #f rows for plain ASCII lines without per-line O(log N) rope lookups (initial 100 MiB projection completes in well under a second without duplicating file text in RAM).
+
+
+
+  2.2 Lossless Raw-Byte (0x80..0xFF) Coordinate Mapping (D-01)
+
+  • Fast path when (not (rope-has-raw-bytes? rope)): raw-offsets = #f, unchanged char-utf8-byte-length arithmetic, zero overhead.
+  • Raw-byte path when (rope-has-raw-bytes? rope):
+      • Add (decode-bv-with-byte-offsets bv) implementing the exact RFC 3629 UTF-8 step rules matching chunk.c: valid 1/2/3/4-byte sequence -> 1 char advancing step_len bytes; invalid raw byte 0x80..0xFF -> 1 #\xFFFD advancing 1 raw byte.
+      • Returns (values decoded-string offsets-u32) where offsets-u32 has length (+ (string-length decoded-string) 1) storing cumulative raw byte offsets.
+      • Propagate sliced offsets-u32 (rebased to 0) through expand-tabs-in-token, tab-and-wrap-line soft-wrap splits, and <display-segment> (hidden field %display-segment-raw-offsets), using binary search in row-byte->display-col and O(1) u32vector-ref in display-point->buffer-byte.
+
+
+  2.3 Multi-Line Fold Blocks, Inlay/Block Tabs, eq? Cache + CAS & Validation (D-03, D-04, D-05, D-06, B-02)
+
+  1. D-03 Multi-Line Fold Block Preservation:
+      • In project-row-range, for a fused logical line spanning start-r .. end-r, iterate r = start-r .. end-r collecting all visible 'above blocks (preserving each block's r and r's line-start byte) and all visible 'below blocks (preserving each block's r and r's line-end byte). Blocks strictly inside a fold (fs < b < fe) remain hidden via byte-inside-fold?.
+  2. D-04 Tab Expansion & Non-Buffer Wrap Bounds:
+      • In expand-tabs-in-token: buffer tabs become 'tab-raw -> 'tab-spaces; tabs inside 'inlay or 'fold-placeholder become 'virtual-tab carrying (cons orig-kind orig-meta) so expanded spaces retain 'inlay / 'fold-placeholder kind and metadata (preserving row-has-after-inlay-at? and row-byte->display-col).
+      • In make-block-rows: expand #\tab in each block line string using tab-width before measuring.
+      • In tab-and-wrap-line: when splitting a non-buffer token across a soft-wrap boundary, set split-b = b0 on the left piece so every row's segment byte bounds stay monotonic (b0 <= split-b <= b1).
+  3. D-05 eq? Snapshot Cache & Monotonic CAS:
+      • Key cache hit on (and cached (eq? (display-snapshot-buffer-snapshot cached) buf-snap) (= (%display-snapshot-config-epoch cached) (cfg-epoch cfg))).
+      • Install fresh snapshots via CAS loop that only replaces cur when fresh is strictly newer or equal-and-fresh on (buf-version, syntax-version, config-epoch).
+  4. D-06 & B-02 Mutator Hardening:
+      • assert-single-line-string: reject NUL, \n, \r, ESC (\x1b), and all C0 (< 0x20 except #\tab 0x09) and C1 (0x7F..0x9F) control characters in inlay text, fold placeholders, and virtual block lines.
+      • Cross-buffer anchor rejection (B-02): validate matching buffer-id (or universal #f) in display-map-add-inlay!, display-map-fold!, and display-map-add-block!.
+      • display-map-fold!: default integer offsets to inward biases (start -> 'right, end -> 'left) and assert start <= end (both for integer offsets and resolved anchors).
+      • resolve-visible-blocks: strictly validate dynamic (rl snap) return values (#f, '(), or list of valid single-line strings; raise &assertion on invalid types/control chars).
+      • Update inspect.scm and inspect.scm so first-row / last-row materialize <display-row> via display-snapshot-row-at.
+
+
+  2.4 Dedicated Adversarial Suite (tests/test-m1-adversarial.scm) & Makefile
+
+  Create tests/test-m1-adversarial.scm and wire check-m1-adversarial into Makefile (check and check-ubsan):
+
+  1. C11 & Scheme Tree-sitter/Chunk Security: ts-tree-copy + ts-tree-apply-delta! stale <ts-node> rejection (C-02), paused-parser mismatch reset (C-03, S-04), cross-language query/parse/changed-ranges rejection (C-04), GOOPS subclass foreign-type rejection (C-06), concurrent multi-thread *-free! vs active queries/slices (C-01), concurrent chunks-vec/ends-u32 mutation (C-05), chunk.c single-pass cut & aliasing checks (C-07, C-14), inverted TSInputEdit rejection (C-10).
+  2. UTF-8 / Raw-Byte & SumTree Coalescing: 2048B raw-lead + continuation 3-way coalesce-chunks (S-02), rel-end = clen - 1 3/4-byte seam fast-path (S-03), bidirectional cascading sumtree.scm coalescing (S-01), non-UTF-8 <os-path> lossless rope-read-file (S-05), and raw 0x80..0xFF byte-exact DisplayMap round-trips including tabs & soft wraps (D-01).
+  3. Buffer, DisplayMap & M0.5 Concurrency: Multi-Fiber staged transactions + caught inner rollback + abort-to-prompt cancellation (B-01, M-02), cross-buffer & mid-codepoint anchor rejection (B-02), 20k BOF prepends (O(1) locus) & 20k sequential keystrokes (F = 1) (B-03), buffer-set-language! mid-parse (B-04), rapid stop/restart (B-05), anchor<? total order (B-06), multi-line fold 'above/'below block preservation (D-03), tabs in 'after inlays, fold placeholders & virtual blocks (D-04), background Tree-sitter cache invalidation (D-05), inward integer-fold biases + control-char & dynamic-block validation (D-06), inspect-slot under object-limit = 3 (I-01), and with-nonblocking-lock under 100 Hz Fibers preemption (M-01).
+  4. 120 Hz Performance Gate (D-02): Build a 100 MiB (~2.16M-line) buffer, materialize initial display-map-snapshot, then measure 25 iterations of (buffer-replace! buf mid ...) + (display-map-snapshot dm) + (display-snapshot-rows ds mid-row 60) and assert median < 2.0 ms (skipped or downscaled only when GUIXMACS_UBSAN=1 if UBSan overhead slows initial setup, while still running full 100 MiB gate on standard make check on both Guile 3.0.11 and Guile 4.0 Whippet!).
+
+Summary of Changes
+
+  • **scm/guixmacs/buffer.scm** (B-01..B-06, M-02, H5 delta ring):
+      • Fiber-isolated staged	nested transactions (%tx-owner-token, tx-stack-box, tx-staged-snap-box, lazy (fibers conditions) waiter gate, call-with-eval-cleanup prompt-abort rollback; undo!/redo!/switch-undo-branch!/set-language! rejected inside active transactions).
+      • Negative-stepping O(1) BOF locus allocation (%locus-step = 2^48) + ext-guard-box forward fragment extension (F = 1 on sequential typing, cleared on undo/branch-switch/rollback).
+      • <anchor> carries buffer-id (anchor-buffer-id), UTF-8 boundary checks in buffer-anchor-at, cross-buffer rejection, and strict total order (anchor-locus<? / anchor<?).
+      • Bounded #:max-undo-entries (default 10000, #f unbounded, 0 disabled) with undo-root-id-box and O(1) undo-count-box.
+      • Language-tagged publish-syntax-tree!, buffer-set-language! version bump, buffer-reparse-now! call-with-eval-cleanup, zero-helper-fiber per-session condition syntax Fiber, and lock-free 512-entry display-deltas-box + exported buffer-deltas-since.
+	• **scm/guixmacs/inspect.scm** (I-01, I-02):
+      • Direct inspect-direct-slot-value accessors for all slotted M1 describers (no object-table eviction failures).
+      • Secondary M1 describers for <ts-parser>, <ts-capture>, <undo-node>, <inlay>, <fold-range>, <block-decoration>, and <display-segment>, plus enriched <anchor>, <ts-query>, <ts-node>, and <buffer> describers.
+	• **scm/guixmacs/util.scm** & **scm/guixmacs/image.scm** (Whippet GC hardening discovered during Cell 2 verification):
+	• Replaced	call-with-blocked-asyncs inside with-nonblocking-lock (which triggered upstream Guile 4.0 Whippet's scm_async_tick pending_asyncs self-cycle under GC/finalizer activity) with a pure-Scheme Fiber-local %eval-cancel-defer-box + %eval-abort-check wired into image-spawn-cancellable-eval!, with
+      parameterize scoped inside call-with-prompt so run-cleanup! runs cleanly after unwind.
+  • **tests/test-buffer-fuzz.scm** & **tests/test-inspect.scm**:
+      • Added full h4-buffer-adversarial group (B-01..B-06, M-02, buffer-deltas-since) and object-limit = 3 direct-slot + 7 secondary M1 describer tests.
+
+  ──────
+  3. Verification, Performance Gates & Dogfooding Protocol
+
+  1. New Dedicated Adversarial Suite (tests/test-m1-adversarial.scm), wired into Makefile (check-m1-adversarial in check and check-ubsan):
+      • C11 & Scheme Security / Memory Safety: Pure-Scheme ts-tree-copy + ts-tree-apply-delta! + stale <ts-node> rejection (C-02), paused-parser abort/mismatch reset (C-03, S-04), cross-language query/parse/changed-ranges rejection (C-04), GOOPS subclass foreign-type rejection (C-06), concurrent multi-
+      thread *-free! vs active queries/slices (C-01), concurrent chunks-vec/ends-u32 mutation (C-05), chunk.c single-pass cut & aliasing checks (C-07, C-14), inverted TSInputEdit rejection (C-10).
+      • UTF-8 / Raw-Byte & SumTree Coalescing: 2048B raw-lead + continuation 3-way coalesce-chunks (S-02), rel-end = clen - 1 3/4-byte seam fast-path (S-03), bidirectional cascading sumtree.scm coalescing (S-01), non-UTF-8 <os-path> lossless rope-read-file (S-05), and raw 0x80..0xFF byte-exact DisplayMap round-trips (D-01).
+      • Buffer, DisplayMap & M0.5 Concurrency: Concurrent multi-Fiber call-with-buffer-transaction stress + caught inner rollback + prompt-abort cancellation (B-01, M-02), cross-buffer & mid-codepoint anchor rejection (B-02), 20,000 BOF prepends (locus-depth <= 2) & 20,000 forward sequential keystrokes (fragments == 1) (B-03), buffer-set-language! switch during active background parse (B-04), rapid stop/restart syntax Fiber (B-05), anchor<? total order (B-06), multi-line fold 'above/'below block preservation (D-03), tabs in 'after inlays & virtual blocks (D-04), background Tree-sitter cache invalidation (D-05), inspect-slot under object-limit = 3 (I-01), and with-nonblocking-lock under 100 Hz Fibers preemption (M-01).
+  2. New 120 Hz Performance Gate:
+      • 100 MiB (2.16M-line) buffer point edit + display-map-snapshot + 60-row viewport slice: < 2.0 ms median on both Guile 3.0.11 and Guile 4.0 Whippet (well within M2's 8.33 ms 120 Hz budget).
+  3. Built-In CLI Live Dogfooding (Retiring scratch/dogfood-rpc.scm):
+      • Start make daemon (./build/guixmacs --daemon --socket=...) and exercise every slice exclusively through built-in guixmacs --rpc and guixmacs --connect --eval, explicitly verifying that hot-reloading (guixmacs buffer) and (guixmacs display-map) keeps (buffer? live-buf) => #t and (display-map? live-dm) => #t on pre-reload live objects!
+  4. Mandatory Dual-Guile + UBSan Matrix:
+      • Both Cell 1 (Guile 3.0.11 BDW-GC) and Cell 2 (Guile 4.0 Whippet) must pass with zero C11 or guild warnings:
+          • make clean && make -j4 CC=gcc && make check bench-rope bench-boot CC=gcc (bench-boot <= 150.0 ms)
+          • GUIXMACS_DEV=1 loose-file runs of all M0.5 & M1 test suites including test-m1-adversarial.scm
+          • make check-ubsan CC=gcc (-fsanitize=undefined -fno-sanitize-recover=all, 0 traps).
+
 * M2: Macro Compose Runtime & Mosaic TTY Applier (-nw)
 
 * M3: C11 Wayland wl_shm + Pixman & Typography Microkernel

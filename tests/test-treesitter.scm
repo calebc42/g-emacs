@@ -5,6 +5,9 @@
              (srfi srfi-64)
              (rnrs bytevectors)
              (ice-9 atomic)
+             (ice-9 exceptions)
+             (ice-9 threads)
+             (oop goops)
              (fibers)
              (fibers channels)
              (fibers scheduler)
@@ -338,4 +341,305 @@
   (ts-parser-free! p))
 
 (test-end "errors-fibers-and-inspect")
+
+;;; ============================================================================
+;;; 6. Slice H2 C11 Kernel Adversarial & Memory-Safety Tests (C-01..C-14)
+;;; ============================================================================
+
+(test-begin "h2-c11-adversarial")
+
+(define (raises-any-error? thunk)
+  (guard (ex (else #t))
+    (thunk)
+    #f))
+
+;; C-02: Pure-Scheme TSNode COW UAF guard (edit_gen) + keyed MAC forgery rejection
+(let* ((src "(define (f x) (+ x 1))\n")
+       (r1 (string->rope src))
+       (p (make-ts-parser scheme-lang))
+       (t1 (result-unwrap! (ts-parse-rope p r1)))
+       (n1 (ts-tree-root-node t1))
+       (t2 (ts-tree-copy t1)))
+  ;; Raw 56-byte POD MAC forgery test
+  (let* ((raw-p (gm-ts-parser-new))
+         (_ (gm-ts-parser-set-language! raw-p (ts-language-id scheme-lang)))
+         (idx (rope-chunk-index r1))
+         (raw-t (gm-ts-parser-parse-slice! raw-p #f (car idx) (cdr idx) (rope-byte-length r1) 1500))
+         (pod (gm-ts-tree-root-node raw-t))
+         (forged (bytevector-copy pod)))
+    (test-assert "TSNode POD bytevector carries epoch+MAC (> 32 bytes)"
+      (> (bytevector-length pod) 32))
+    (bytevector-u8-set! forged 0 (logxor (bytevector-u8-ref forged 0) 1))
+    (test-assert "forged TSNode POD bytevector rejected by MAC check (C-02)"
+      (raises-any-error? (lambda () (gm-ts-node-type raw-t forged))))
+    (test-assert "valid TSNode POD bytevector accepted"
+      (string=? "program" (gm-ts-node-type raw-t pod)))
+    (gm-ts-tree-free! raw-t)
+    (gm-ts-parser-free! raw-p))
+
+  ;; COW UAF scenario: edit t1, free t2, then access pre-edit n1 -> clean error, no UAF!
+  (call-with-values (lambda () (rope-replace/delta r1 10 11 "y"))
+    (lambda (_r2 delta)
+      (ts-tree-apply-delta! t1 delta)
+      (ts-tree-free! t2)
+      (test-assert "pre-edit TSNode rejected after ts-tree-apply-delta! (C-02)"
+        (raises-any-error? (lambda () (ts-node-type n1))))
+      (test-assert "pre-edit TSNode sexp rejected after ts-tree-apply-delta! (C-02)"
+        (raises-any-error? (lambda () (ts-node-sexp n1))))
+      (let ((n1-fresh (ts-tree-root-node t1)))
+        (test-equal "fresh root node after edit works cleanly"
+          "program" (ts-node-type n1-fresh)))))
+  (ts-tree-free! t1)
+  (ts-parser-free! p))
+
+;; C-03: Paused-parser mismatch auto-reset when old-tree is freed / replaced
+(let* ((raw-p (gm-ts-parser-new))
+       (_ (gm-ts-parser-set-language! raw-p (ts-language-id scheme-lang)))
+       (idx-big (rope-chunk-index %scheme-10k-rope))
+       (len-big (rope-byte-length %scheme-10k-rope))
+       (raw-old (let loop ()
+                  (let ((res (gm-ts-parser-parse-slice!
+                              raw-p #f (car idx-big) (cdr idx-big) len-big 1500)))
+                    (if (eq? res 'paused) (loop) res))))
+       ;; Start an incremental parse with tiny 10us budget to pause mid-parse
+       (paused-res (gm-ts-parser-parse-slice!
+                    raw-p raw-old (car idx-big) (cdr idx-big) len-big 10)))
+  (test-assert "incremental slice with 10us budget paused or returned tree"
+    (or (eq? paused-res 'paused) (gm-ts-tree? paused-res)))
+  (when (gm-ts-tree? paused-res)
+    (gm-ts-tree-free! paused-res))
+  ;; Free old-tree while parser is paused, then resume on a completely different rope with #f
+  (gm-ts-tree-free! raw-old)
+  (let* ((small (string->rope "(+ 1 2)"))
+         (idx-sm (rope-chunk-index small))
+         (res2 (gm-ts-parser-parse-slice!
+                raw-p #f (car idx-sm) (cdr idx-sm) (rope-byte-length small) 1500)))
+    (test-assert "paused parser auto-resets cleanly on mismatched resume (C-03)"
+      (gm-ts-tree? res2))
+    (let ((root (gm-ts-tree-root-node res2)))
+      (test-equal "auto-reset parse produced valid program root"
+        "program" (gm-ts-node-type res2 root)))
+    (gm-ts-tree-free! res2))
+  (gm-ts-parser-free! raw-p))
+
+;; C-04: Cross-language query, parse, and changed-ranges rejection
+(let* ((sp (make-ts-parser scheme-lang))
+       (cp (make-ts-parser c-lang))
+       (st (result-unwrap! (ts-parse-rope sp (string->rope "(+ 1 2)"))))
+       (ct (result-unwrap! (ts-parse-rope cp (string->rope "int main() { return 0; }"))))
+       (cq (result-unwrap! (ts-query-compile c-lang "(function_definition) @fn"))))
+  (test-assert "cross-language query rejected (C-04)"
+    (raises-any-error? (lambda () (ts-query-captures-packed cq st 0 7))))
+  (test-assert "cross-language changed-ranges rejected (C-04)"
+    (raises-any-error? (lambda () (ts-tree-changed-ranges st ct))))
+  (test-assert "cross-language old-tree parse rejected (C-04)"
+    (raises-any-error? (lambda () (ts-parse-rope cp (string->rope "int x;") #:old-tree st))))
+  (ts-query-free! cq)
+  (ts-tree-free! st)
+  (ts-tree-free! ct)
+  (ts-parser-free! sp)
+  (ts-parser-free! cp))
+
+;; C-06: GOOPS indirect-subclass foreign-object rejection
+(let* ((raw-p (gm-ts-parser-new))
+       (_ (gm-ts-parser-set-language! raw-p (ts-language-id scheme-lang)))
+       (small (string->rope "(+ 1 2)"))
+       (idx (rope-chunk-index small))
+       (raw-t (gm-ts-parser-parse-slice! raw-p #f (car idx) (cdr idx) (rope-byte-length small) 1500))
+       (raw-q (gm-ts-query-new (ts-language-id scheme-lang) (string->utf8 "(number) @n")))
+       (sub-p-cls (make <class> #:dsupers (list (class-of raw-p)) #:slots '((evil #:init-value 1))))
+       (sub-t-cls (make <class> #:dsupers (list (class-of raw-t)) #:slots '((evil #:init-value 2))))
+       (sub-q-cls (make <class> #:dsupers (list (class-of raw-q)) #:slots '((evil #:init-value 3))))
+       (evil-p (make sub-p-cls))
+       (evil-t (make sub-t-cls))
+       (evil-q (make sub-q-cls)))
+  (test-assert "GOOPS subclass of <gm-ts-parser> rejected by gm-ts-parser? (C-06)"
+    (not (gm-ts-parser? evil-p)))
+  (test-assert "GOOPS subclass of <gm-ts-parser> rejected by gm-ts-parser-free! (C-06)"
+    (raises-any-error? (lambda () (gm-ts-parser-free! evil-p))))
+  (test-assert "GOOPS subclass of <gm-ts-tree> rejected by gm-ts-tree? (C-06)"
+    (not (gm-ts-tree? evil-t)))
+  (test-assert "GOOPS subclass of <gm-ts-tree> rejected by gm-ts-tree-free! (C-06)"
+    (raises-any-error? (lambda () (gm-ts-tree-free! evil-t))))
+  (test-assert "GOOPS subclass of <gm-ts-query> rejected by gm-ts-query? (C-06)"
+    (not (gm-ts-query? evil-q)))
+  (test-assert "GOOPS subclass of <gm-ts-query> rejected by gm-ts-query-free! (C-06)"
+    (raises-any-error? (lambda () (gm-ts-query-free! evil-q))))
+  (gm-ts-query-free! raw-q)
+  (gm-ts-tree-free! raw-t)
+  (gm-ts-parser-free! raw-p))
+
+;; C-01: Concurrent multi-thread *-free! vs active queries (atomic refcounting stress)
+(let* ((raw-p (gm-ts-parser-new))
+       (_ (gm-ts-parser-set-language! raw-p (ts-language-id scheme-lang)))
+       (idx-big (rope-chunk-index %scheme-10k-rope))
+       (len-big (rope-byte-length %scheme-10k-rope))
+       (base-t (let loop ()
+                 (let ((res (gm-ts-parser-parse-slice!
+                             raw-p #f (car idx-big) (cdr idx-big) len-big 1500)))
+                   (if (eq? res 'paused) (loop) res))))
+       (q-src (string->utf8 "(comment) @c (number) @n"))
+       (vp-start (rope-point->byte %scheme-10k-rope 4000 0))
+       (vp-end   (rope-point->byte %scheme-10k-rope 4120 0))
+       (ok-rounds 0))
+  (do ((round 0 (+ round 1))) ((>= round 12))
+    (let* ((cur-t (gm-ts-tree-copy base-t))
+           (cur-q (gm-ts-query-new (ts-language-id scheme-lang) q-src))
+           (stop (make-atomic-box #f))
+           (threads
+            (map (lambda (_tid)
+                   (call-with-new-thread
+                    (lambda ()
+                      (let loop ((iters 0))
+                        (when (and (< iters 40) (not (atomic-box-ref stop)))
+                          (guard (ex (else #t))
+                            (gm-ts-query-captures-in-range cur-q cur-t #f vp-start vp-end #f))
+                          (loop (+ iters 1)))))))
+                 '(0 1 2 3))))
+      (usleep 200)
+      (gm-ts-tree-free! cur-t)
+      (gm-ts-query-free! cur-q)
+      (atomic-box-set! stop #t)
+      (for-each join-thread threads)
+      (set! ok-rounds (+ ok-rounds 1))))
+  (test-equal "12/12 concurrent multi-thread free vs query rounds survived cleanly (C-01)"
+    12 ok-rounds)
+  (gm-ts-tree-free! base-t)
+  (gm-ts-parser-free! raw-p))
+
+;; C-09, C-10, C-14: Inverted TSInputEdit, bad limits u32vector & strict half-open viewport
+(let* ((raw-p (gm-ts-parser-new))
+       (_ (gm-ts-parser-set-language! raw-p (ts-language-id scheme-lang)))
+       (small (string->rope "(+ 1 2)"))
+       (idx (rope-chunk-index small))
+       (raw-t (gm-ts-parser-parse-slice! raw-p #f (car idx) (cdr idx) (rope-byte-length small) 1500))
+       (raw-q (gm-ts-query-new (ts-language-id scheme-lang) (string->utf8 "(number) @n"))))
+  (test-assert "inverted TSInputEdit byte range rejected (C-09)"
+    (raises-any-error?
+     (lambda () (gm-ts-tree-edit! raw-t #u32(100 50 20 0 0 0 0 0 0)))))
+  (test-assert "inverted TSInputEdit point rejected (C-09)"
+    (raises-any-error?
+     (lambda () (gm-ts-tree-edit! raw-t #u32(0 5 5 2 5 1 0 2 5)))))
+  (test-assert "out-of-range TSInputEdit > INT32_MAX rejected (C-09)"
+    (raises-any-error?
+     (lambda () (gm-ts-tree-edit! raw-t #u32(0 #x80000000 1 0 0 0 0 0 1)))))
+  (test-assert "short limits u32vector rejected (C-10)"
+    (raises-any-error?
+     (lambda () (gm-ts-query-captures-in-range raw-q raw-t #f 0 7 #u32(10)))))
+  (test-assert "oversized limits u32vector rejected (C-10)"
+    (raises-any-error?
+     (lambda () (gm-ts-query-captures-in-range raw-q raw-t #f 0 7 #u32(10 0 0 99)))))
+  ;; Strict half-open [0, 3) in "(+ 1 2)": "1" starts at byte 3 -> must NOT be captured!
+  (let ((cap-0-3 (gm-ts-query-captures-in-range raw-q raw-t #f 0 3 #f))
+        (cap-0-4 (gm-ts-query-captures-in-range raw-q raw-t #f 0 4 #f)))
+    (test-equal "half-open [0, 3) excludes token starting at byte 3 (C-14)"
+      0 (u32vector-length cap-0-3))
+    (test-equal "half-open [0, 4) includes token '1' at [3, 4)"
+      8 (u32vector-length cap-0-4)))
+  (gm-ts-query-free! raw-q)
+  (gm-ts-tree-free! raw-t)
+  (gm-ts-parser-free! raw-p))
+
+(test-end "h2-c11-adversarial")
+
+;;; ============================================================================
+;;; 7. Slice H3 Tree-Sitter Scheme Parser Busy-Box, Unwind Reset & Assertions
+;;; ============================================================================
+
+(test-begin "h3-treesitter-scheme-adversarial")
+
+;; S-04: Concurrent Fibers attempting to use the same <ts-parser>
+(define h3-first-ok (make-atomic-box #f))
+(define h3-second-rejected (make-atomic-box #f))
+(run-fibers
+ (lambda ()
+   (let ((shared-p (make-ts-parser scheme-lang))
+         (started (make-channel))
+         (done (make-channel)))
+     (spawn-fiber
+      (lambda ()
+        (let ((res (ts-parse-rope
+                    shared-p %scheme-10k-rope
+                    #:slice-budget-us 10
+                    #:on-slice (lambda (n)
+                                 (when (= n 1)
+                                   (put-message started 'go))))))
+          (atomic-box-set! h3-first-ok (ok? res))
+          (when (ok? res) (ts-tree-free! (ok-value res)))
+          (put-message done 'first-done))))
+     (spawn-fiber
+      (lambda ()
+        (get-message started)
+        (atomic-box-set!
+         h3-second-rejected
+         (raises-assertion?
+          (lambda () (ts-parse-rope shared-p (string->rope "(+ 1 2)")))))
+        (put-message done 'second-done)))
+     (get-message done)
+     (get-message done)
+     ;; Parser must be usable again once first Fiber finished
+     (let ((after (ts-parse-rope shared-p (string->rope "(+ 1 2)"))))
+       (test-assert "shared <ts-parser> cleanly reusable after concurrent contention (S-04)"
+         (ok? after))
+       (when (ok? after) (ts-tree-free! (ok-value after))))
+     (ts-parser-free! shared-p)))
+ #:drain? #f)
+
+(test-assert "first Fiber completed parse cleanly (S-04)" (atomic-box-ref h3-first-ok))
+(test-assert "second Fiber rejected with &assertion while parser busy (S-04)"
+  (atomic-box-ref h3-second-rejected))
+
+;; S-04: Exception inside #:on-slice resets raw parser & releases busy-box
+(let ((p (make-ts-parser scheme-lang)))
+  (test-assert "exception in #:on-slice propagates cleanly"
+    (raises-any-error?
+     (lambda ()
+       (ts-parse-rope p %scheme-10k-rope
+                      #:slice-budget-us 10
+                      #:on-slice (lambda (n)
+                                   (when (= n 1)
+                                     (error "synthetic on-slice boom")))))))
+  (let ((after (ts-parse-rope p (string->rope "(define ok 1)"))))
+    (test-assert "parser reset & unlocked after #:on-slice exception (S-04)"
+      (and (ok? after)
+           (not (ts-node-has-error? (ts-tree-root-node (ok-value after))))))
+    (when (ok? after) (ts-tree-free! (ok-value after))))
+  (ts-parser-free! p))
+
+;; S-09: %ts-max-buffer-bytes converter rejects invalid values
+(test-assert "%ts-max-buffer-bytes rejects negative integer (S-09)"
+  (raises-assertion? (lambda () (parameterize ((%ts-max-buffer-bytes -1)) #t))))
+(test-assert "%ts-max-buffer-bytes rejects non-integer (S-09)"
+  (raises-assertion? (lambda () (parameterize ((%ts-max-buffer-bytes "64m")) #t))))
+(test-assert "%ts-max-buffer-bytes rejects > 31-bit ABI cap (S-09)"
+  (raises-assertion? (lambda () (parameterize ((%ts-max-buffer-bytes (+ #x7fffffff 1))) #t))))
+
+;; C-10 / S-09: ts-tree-apply-delta! rejects manually forged inverted <rope-edit-delta>
+;; and C-04 / S-09: ts-query-captures-packed rejects foreign-tree <ts-node>
+(let* ((p (make-ts-parser scheme-lang))
+       (t1 (result-unwrap! (ts-parse-rope p (string->rope "(+ 1 2)"))))
+       (t2 (result-unwrap! (ts-parse-rope p (string->rope "(+ 3 4)"))))
+       (q  (result-unwrap! (ts-query-compile scheme-lang "(number) @n"))))
+  (test-assert "ts-tree-apply-delta! rejects inverted bytes (C-10, S-09)"
+    (raises-assertion?
+     (lambda ()
+       (ts-tree-apply-delta! t1 (make-rope-edit-delta 10 5 10 '(0 . 10) '(0 . 5) '(0 . 10))))))
+  (test-assert "ts-tree-apply-delta! rejects inverted points (C-10, S-09)"
+    (raises-assertion?
+     (lambda ()
+       (ts-tree-apply-delta! t1 (make-rope-edit-delta 0 5 5 '(2 . 0) '(1 . 0) '(2 . 0))))))
+  (test-assert "ts-tree-apply-delta! rejects non-pair point (S-09)"
+    (raises-assertion?
+     (lambda ()
+       (ts-tree-apply-delta! t1 (make-rope-edit-delta 0 1 1 'bad '(0 . 1) '(0 . 1))))))
+  (test-assert "ts-query-captures-packed rejects <ts-node> from a different tree (C-04, S-09)"
+    (raises-assertion?
+     (lambda ()
+       (ts-query-captures-packed q t1 0 7 #:node (ts-tree-root-node t2)))))
+  (ts-query-free! q)
+  (ts-tree-free! t1)
+  (ts-tree-free! t2)
+  (ts-parser-free! p))
+
+(test-end "h3-treesitter-scheme-adversarial")
 (finish-test-suite! "guixmacs-treesitter")

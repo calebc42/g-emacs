@@ -182,7 +182,10 @@ DEV_ENV = GUILE_AUTO_COMPILE=0 \
 repl: check-toolchain $(LAUNCHER_BIN)
 	$(DEV_ENV) $(LAUNCHER_BIN) --repl
 
-check: check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-stress
+daemon: check-toolchain $(LAUNCHER_BIN)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(DEV_ENV) $(LAUNCHER_BIN) --daemon $(if $(SOCKET),--socket=$(SOCKET),)
+
+check: check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-stress
 
 check-invariants: $(KERNEL_LIB) $(LAUNCHER_BIN)
 	bash tests/test-static-invariants.sh $(KERNEL_LIB) $(LAUNCHER_BIN)
@@ -215,6 +218,9 @@ check-buffer: $(LAUNCHER_BIN) $(CORE_GO)
 check-display-map: $(LAUNCHER_BIN) $(CORE_GO)
 	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-display-map.scm
 
+check-m1-adversarial: $(LAUNCHER_BIN) $(CORE_GO)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-m1-adversarial.scm
+
 check-stress: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-fibers-stress.scm
 
@@ -222,7 +228,7 @@ check-ubsan:
 	$(MAKE) BUILD_DIR=build-ubsan \
 	  CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" \
 	  LDFLAGS="-fsanitize=undefined" \
-	  clean all check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-stress
+	  clean all check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-stress
 	rm -rf build-ubsan
 
 bench-boot: $(LAUNCHER_BIN) $(CORE_GO)

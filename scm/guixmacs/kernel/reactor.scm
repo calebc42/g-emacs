@@ -5,7 +5,6 @@
   #:use-module (srfi srfi-9)
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 atomic)
-  #:use-module (ice-9 threads)
   #:use-module (ice-9 exceptions)
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs result)
@@ -125,7 +124,7 @@ closing the OS descriptor."
 
 ;;; --- Close-safe, GC-guarded <managed-fd> spine ---
 
-(define-record-type <managed-fd>
+(define-hot-record-type <managed-fd>
   (%make-managed-fd lock raw-fd fd-box close-box before-close)
   managed-fd?
   (lock managed-fd-lock)
@@ -134,22 +133,37 @@ closing the OS descriptor."
   (close-box managed-fd-close-box)
   (before-close managed-fd-before-close))
 
-(define %managed-fd-guardian (make-guardian))
-(define %managed-fd-pump-state (make-atomic-box 'idle))
+(define-once %managed-fd-guardian (make-guardian))
+(define-once %managed-fd-pump-state (make-atomic-box 'idle))
 
-;; Runs inside Guile 3.0 after-gc-hook or Guile 4.0 add-after-gc-callback!:
+(define (managed-fd-gc-close! mfd)
+  ;; INV-F3: Runs inside GC callback on an unreachable <managed-fd>:
+  ;; strictly lock-free, zero Fibers signaling, zero suspendable ports.
+  (let ((fd (atomic-box-swap! (managed-fd-fd-box mfd) -1)))
+    (when (>= fd 0)
+      (set-managed-fd-raw-fd! mfd -1)
+      (atomic-box-set! (managed-fd-close-box mfd) 'closed)
+      (let* ((hook (managed-fd-before-close mfd))
+             (target-fd (if hook (hook fd) fd)))
+        (when (>= target-fd 0)
+          (close-fd! target-fd 'gc-managed-fd))))))
+
+;; Runs inside Guile 3.0 after-gc-hook or Guile 4.0 Whippet finalizer cohort:
 ;; MUST NEVER touch suspendable ports, lock a mutex, or suspend a fiber.
-(define pump-managed-fd-guardian!
+(define-once pump-managed-fd-guardian!
   (make-guardian-pump
    %managed-fd-guardian
    (lambda (mfd)
-     (false-if-exception (managed-fd-close! mfd 'gc-managed-fd)))
+     (false-if-exception (managed-fd-gc-close! mfd)))
    %managed-fd-pump-state))
 
-(register-after-gc-callback! pump-managed-fd-guardian!)
+(define-once %managed-fd-gc-hook-registered
+  (begin
+    (register-after-gc-callback! pump-managed-fd-guardian!)
+    #t))
 
 (define* (make-managed-fd fd #:key (guarded? #t) (before-close #f))
-  (let ((mfd (%make-managed-fd (make-mutex)
+  (let ((mfd (%make-managed-fd (make-nonblocking-lock)
                                fd
                                (make-atomic-box fd)
                                (make-atomic-box #f)
@@ -166,7 +180,7 @@ asynchronous `system-async-mark' interrupts."
     (raise-assertion-error
      'adopt-managed-fd!
      (format #f "expected procedure, got ~s" detach-thunk)))
-  (let ((mfd (%make-managed-fd (make-mutex)
+  (let ((mfd (%make-managed-fd (make-nonblocking-lock)
                                -1
                                (make-atomic-box -1)
                                (make-atomic-box #f)
@@ -196,11 +210,12 @@ asynchronous `system-async-mark' interrupts."
 
 (define (with-managed-fd mfd closed-thunk proc)
   ;; `proc' MUST be strictly non-blocking and never suspend a fiber.
-  (with-mutex (managed-fd-lock mfd)
-    (let ((fd (managed-fd-raw-fd mfd)))
-      (if (< fd 0)
-          (closed-thunk)
-          (proc fd)))))
+  (with-nonblocking-lock (managed-fd-lock mfd)
+    (lambda ()
+      (let ((fd (managed-fd-raw-fd mfd)))
+        (if (< fd 0)
+            (closed-thunk)
+            (proc fd))))))
 
 (define (managed-fd-ensure-close-cond! mfd)
   (let* ((box (managed-fd-close-box mfd))
@@ -222,19 +237,20 @@ asynchronous `system-async-mark' interrupts."
       (ok #t)
       (call-with-values
           (lambda ()
-            (with-mutex (managed-fd-lock mfd)
-              (let ((fd (atomic-box-swap! (managed-fd-fd-box mfd) -1)))
-                (if (< fd 0)
-                    (values (ok #t) #f)
-                    (begin
-                      (set-managed-fd-raw-fd! mfd -1)
-                      (let* ((prev-cond (atomic-box-swap! (managed-fd-close-box mfd) 'closed))
-                             (hook (or before-close (managed-fd-before-close mfd)))
-                             (target-fd (if hook (hook fd) fd))
-                             (res (if (>= target-fd 0)
-                                      (close-fd! target-fd op)
-                                      (ok #t))))
-                        (values res prev-cond)))))))
+            (with-nonblocking-lock (managed-fd-lock mfd)
+              (lambda ()
+                (let ((fd (atomic-box-swap! (managed-fd-fd-box mfd) -1)))
+                  (if (< fd 0)
+                      (values (ok #t) #f)
+                      (begin
+                        (set-managed-fd-raw-fd! mfd -1)
+                        (let* ((prev-cond (atomic-box-swap! (managed-fd-close-box mfd) 'closed))
+                               (hook (or before-close (managed-fd-before-close mfd)))
+                               (target-fd (if hook (hook fd) fd))
+                               (res (if (>= target-fd 0)
+                                        (close-fd! target-fd op)
+                                        (ok #t))))
+                          (values res prev-cond))))))))
         (lambda (res prev-cond)
           ;; Signal OUTSIDE lock to prevent recursive mutex acquisition via nack.
           (when (and prev-cond (not (eq? prev-cond 'closed)))
@@ -307,24 +323,26 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
                                    (arm!
                                     (lambda ()
                                       (unless (eq? (atomic-box-ref sched+task) 'nacked)
-                                        (with-mutex (managed-fd-lock mfd)
-                                          (let ((cur-fd (managed-fd-raw-fd mfd)))
-                                            (when (and (>= cur-fd 0) (= cur-fd expected-fd))
-                                              (schedule-fn sched cur-fd commit)
-                                              (when (eq? (atomic-box-compare-and-swap!
-                                                          sched+task #f entry)
-                                                         'nacked)
-                                                (cancel-fd-waiter sched cur-fd commit)))))))))
+                                        (with-nonblocking-lock (managed-fd-lock mfd)
+                                          (lambda ()
+                                            (let ((cur-fd (managed-fd-raw-fd mfd)))
+                                              (when (and (>= cur-fd 0) (= cur-fd expected-fd))
+                                                (schedule-fn sched cur-fd commit)
+                                                (when (eq? (atomic-box-compare-and-swap!
+                                                            sched+task #f entry)
+                                                           'nacked)
+                                                  (cancel-fd-waiter sched cur-fd commit))))))))))
                            (arm!)))
                        ;; NACK phase:
                        (lambda ()
                          (let ((prev (atomic-box-swap! sched+task 'nacked)))
                            (when (and (pair? prev)
                                       (= (managed-fd-fd mfd) expected-fd))
-                             (with-mutex (managed-fd-lock mfd)
-                               (let ((cur-fd (managed-fd-raw-fd mfd)))
-                                 (when (and (>= cur-fd 0) (= cur-fd expected-fd))
-                                   (cancel-fd-waiter (car prev) cur-fd (cdr prev))))))))))
+                             (with-nonblocking-lock (managed-fd-lock mfd)
+                               (lambda ()
+                                 (let ((cur-fd (managed-fd-raw-fd mfd)))
+                                   (when (and (>= cur-fd 0) (= cur-fd expected-fd))
+                                     (cancel-fd-waiter (car prev) cur-fd (cdr prev)))))))))))
                      (close-op
                       (wrap-operation (wait-operation cvar) closed-err)))
                 (choice-operation fd-op close-op)))))))
@@ -365,22 +383,24 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
                                            (else #f))))))
                                    (entry (cons sched commit)))
                            (unless (eq? (atomic-box-ref sched+task) 'nacked)
-                             (with-mutex (managed-fd-lock mfd)
-                               (let ((cur-fd (managed-fd-raw-fd mfd)))
-                                 (when (and (>= cur-fd 0) (= cur-fd expected-fd))
-                                   (schedule-fn sched cur-fd commit)
-                                   (when (eq? (atomic-box-compare-and-swap!
-                                               sched+task #f entry)
-                                              'nacked)
-                                     (cancel-fd-waiter sched cur-fd commit))))))))
+                             (with-nonblocking-lock (managed-fd-lock mfd)
+                               (lambda ()
+                                 (let ((cur-fd (managed-fd-raw-fd mfd)))
+                                   (when (and (>= cur-fd 0) (= cur-fd expected-fd))
+                                     (schedule-fn sched cur-fd commit)
+                                     (when (eq? (atomic-box-compare-and-swap!
+                                                 sched+task #f entry)
+                                                'nacked)
+                                       (cancel-fd-waiter sched cur-fd commit)))))))))
                        (lambda ()
                          (let ((prev (atomic-box-swap! sched+task 'nacked)))
                            (when (and (pair? prev)
                                       (= (managed-fd-fd mfd) expected-fd))
-                             (with-mutex (managed-fd-lock mfd)
-                               (let ((cur-fd (managed-fd-raw-fd mfd)))
-                                 (when (and (>= cur-fd 0) (= cur-fd expected-fd))
-                                   (cancel-fd-waiter (car prev) cur-fd (cdr prev))))))))))
+                             (with-nonblocking-lock (managed-fd-lock mfd)
+                               (lambda ()
+                                 (let ((cur-fd (managed-fd-raw-fd mfd)))
+                                   (when (and (>= cur-fd 0) (= cur-fd expected-fd))
+                                     (cancel-fd-waiter (car prev) cur-fd (cdr prev)))))))))))
                      (close-op
                       (wrap-operation (wait-operation cvar) (lambda () #f))))
                 (choice-operation fd-op close-op)))))))
@@ -743,11 +763,12 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
      'mux-ready-fd
      (format #f "index must be a non-negative exact integer, got ~s" idx)))
   (let ((res
-         (with-mutex (managed-fd-lock (mux-mfd mux))
-           (let ((rc (atomic-box-ref (mux-ready-count-box mux))))
-             (if (< idx rc)
-                 (bytevector-s32-native-ref (mux-fds-bv mux) (* idx 4))
-                 (cons 'oob rc))))))
+         (with-nonblocking-lock (managed-fd-lock (mux-mfd mux))
+           (lambda ()
+             (let ((rc (atomic-box-ref (mux-ready-count-box mux))))
+               (if (< idx rc)
+                   (bytevector-s32-native-ref (mux-fds-bv mux) (* idx 4))
+                   (cons 'oob rc)))))))
     (if (pair? res)
         (raise-assertion-error
          'mux-ready-fd
@@ -761,11 +782,12 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
      'mux-ready-events
      (format #f "index must be a non-negative exact integer, got ~s" idx)))
   (let ((res
-         (with-mutex (managed-fd-lock (mux-mfd mux))
-           (let ((rc (atomic-box-ref (mux-ready-count-box mux))))
-             (if (< idx rc)
-                 (bytevector-u32-native-ref (mux-events-bv mux) (* idx 4))
-                 (cons 'oob rc))))))
+         (with-nonblocking-lock (managed-fd-lock (mux-mfd mux))
+           (lambda ()
+             (let ((rc (atomic-box-ref (mux-ready-count-box mux))))
+               (if (< idx rc)
+                   (bytevector-u32-native-ref (mux-events-bv mux) (* idx 4))
+                   (cons 'oob rc)))))))
     (if (pair? res)
         (raise-assertion-error
          'mux-ready-events

@@ -55,7 +55,7 @@
 
 ;;; --- <sumtree-spec> ---
 
-(define-record-type <sumtree-spec>
+(define-hot-record-type <sumtree-spec>
   (%make-sumtree-spec empty-summary add-summary item-summary coalesce-items)
   sumtree-spec?
   (empty-summary sumtree-spec-empty-summary)
@@ -82,7 +82,7 @@
 ;;; --- Internal B+ node records ---
 
 ;; height = 1 for leaf (children = vector of items), height >= 2 for internal (children = vector of nodes).
-(define-record-type <sumtree-node>
+(define-hot-record-type <sumtree-node>
   (%make-node height children child-summaries summary count)
   sumtree-node?
   (height node-height)
@@ -99,7 +99,7 @@
            (vector-length (node-children n))
            (node-count n))))
 
-(define-record-type <sumtree>
+(define-hot-record-type <sumtree>
   (%make-sumtree spec root)
   sumtree?
   (spec sumtree-spec)
@@ -325,36 +325,6 @@
               (make-internal-node spec (+ (node-height n1) 1) (vector n1 n2))
               n1)))))))
 
-(define (node-replace-first-item spec node new-item)
-  (let ((h (node-height node))
-        (ch (node-children node)))
-    (if (= h 1)
-        (let* ((n (vector-length ch))
-               (new-ch (vec-slice ch 0 n))
-               (new-sums (vec-slice (node-child-summaries node) 0 n)))
-          (vector-set! new-ch 0 new-item)
-          (vector-set! new-sums 0 ((sumtree-spec-item-summary spec) new-item))
-          (make-leaf-node/summaries spec new-ch new-sums))
-        (let* ((n (vector-length ch))
-               (new-ch (vec-slice ch 0 n)))
-          (vector-set! new-ch 0 (node-replace-first-item spec (vector-ref ch 0) new-item))
-          (make-internal-node spec h new-ch)))))
-
-(define (node-replace-last-item spec node new-item)
-  (let* ((h (node-height node))
-         (ch (node-children node))
-         (last-idx (- (vector-length ch) 1)))
-    (if (= h 1)
-        (let ((new-ch (vec-slice ch 0 (+ last-idx 1)))
-              (new-sums (vec-slice (node-child-summaries node) 0 (+ last-idx 1))))
-          (vector-set! new-ch last-idx new-item)
-          (vector-set! new-sums last-idx ((sumtree-spec-item-summary spec) new-item))
-          (make-leaf-node/summaries spec new-ch new-sums))
-        (let ((new-ch (vec-slice ch 0 (+ last-idx 1))))
-          (vector-set! new-ch last-idx
-                       (node-replace-last-item spec (vector-ref ch last-idx) new-item))
-          (make-internal-node spec h new-ch)))))
-
 (define (node-drop-last-item spec node)
   ;; Split NODE into prefix without its last item (returns node-or-#f).
   (let* ((h (node-height node))
@@ -403,16 +373,28 @@
             (cond
              ((not merged)
               (join-nodes-raw spec left right))
-             ((null? (cdr merged))
-              ;; Two seam items collapsed into one.
-              (let ((l-rest (node-drop-last-item spec left))
-                    (r-replaced (node-replace-first-item spec right (car merged))))
-                (join-nodes spec l-rest r-replaced)))
+             ((not (list? merged))
+              (raise-assertion-error
+               'sumtree-coalesce
+               (format #f "coalesce-items must return #f or a list, got ~s" merged)))
+             ((null? merged)
+              ;; 0 items: seam items annihilated; cascade l-rest with r-rest.
+              (join-nodes spec
+                          (node-drop-last-item spec left)
+                          (node-drop-first-item spec right)))
              (else
-              ;; Rebalanced into two seam items (new-l new-r).
-              (let ((l-upd (node-replace-last-item spec left (car merged)))
-                    (r-upd (node-replace-first-item spec right (cadr merged))))
-                (join-nodes-raw spec l-upd r-upd))))))))))
+              ;; General k >= 1 items: cascade leftward with l-rest, across
+              ;; emitted items, and rightward with r-rest.
+              (let* ((l-rest (node-drop-last-item spec left))
+                     (r-rest (node-drop-first-item spec right))
+                     (with-merged
+                      (let loop ((ms merged) (acc l-rest))
+                        (if (null? ms)
+                            acc
+                            (loop (cdr ms)
+                                  (join-nodes spec acc
+                                              (make-leaf-node spec (vector (car ms)))))))))
+                (join-nodes spec with-merged r-rest))))))))))
 
 ;;; --- Bulk construction (O(K) bottom-up) ---
 
@@ -421,16 +403,39 @@
         (n (vector-length vec)))
     (if (or (not coalesce) (<= n 1))
         vec
-        (let loop ((i 1) (rev (list (vector-ref vec 0))))
-          (if (>= i n)
-              (list->vector (reverse rev))
-              (let* ((cur (vector-ref vec i))
-                     (prev (car rev))
-                     (m (coalesce prev cur)))
-                (cond
-                 ((not m) (loop (+ i 1) (cons cur rev)))
-                 ((null? (cdr m)) (loop (+ i 1) (cons (car m) (cdr rev))))
-                 (else (loop (+ i 1) (cons (cadr m) (cons (car m) (cdr rev))))))))))))
+        (let loop ((i 0) (pending '()) (left-rev '()))
+          (cond
+           ((pair? pending)
+            (let ((cur (car pending))
+                  (rest-pending (cdr pending)))
+              (if (null? left-rev)
+                  (loop i rest-pending (list cur))
+                  (let ((m (coalesce (car left-rev) cur)))
+                    (cond
+                     ((not m)
+                      (loop i rest-pending (cons cur left-rev)))
+                     ((not (list? m))
+                      (raise-assertion-error
+                       'sumtree-coalesce
+                       (format #f "coalesce-items must return #f or a list, got ~s" m)))
+                     (else
+                      (loop i (append m rest-pending) (cdr left-rev))))))))
+           ((< i n)
+            (let ((cur (vector-ref vec i)))
+              (if (null? left-rev)
+                  (loop (+ i 1) '() (list cur))
+                  (let ((m (coalesce (car left-rev) cur)))
+                    (cond
+                     ((not m)
+                      (loop (+ i 1) '() (cons cur left-rev)))
+                     ((not (list? m))
+                      (raise-assertion-error
+                       'sumtree-coalesce
+                       (format #f "coalesce-items must return #f or a list, got ~s" m)))
+                     (else
+                      (loop (+ i 1) m (cdr left-rev))))))))
+           (else
+            (list->vector (reverse left-rev))))))))
 
 (define (group-sizes n)
   ;; Partition N items into groups of sizes in [6, 12] (or 1 group if N <= 12).
@@ -656,6 +661,9 @@ Returns `(values left-tree right-tree)'."
 ;;; --- Traversal & Folding ---
 
 (define (sumtree-for-each proc tree)
+  (unless (procedure? proc)
+    (raise-assertion-error 'sumtree-for-each
+                           (format #f "expected procedure, got ~s" proc)))
   (assert-sumtree 'sumtree-for-each tree)
   (let ((r (%sumtree-root tree)))
     (when r
@@ -669,6 +677,9 @@ Returns `(values left-tree right-tree)'."
                 (walk (vector-ref ch i)))))))))
 
 (define (sumtree-fold proc init tree)
+  (unless (procedure? proc)
+    (raise-assertion-error 'sumtree-fold
+                           (format #f "expected procedure, got ~s" proc)))
   (assert-sumtree 'sumtree-fold tree)
   (let ((r (%sumtree-root tree)))
     (if (not r)
@@ -689,7 +700,16 @@ Returns `(values left-tree right-tree)'."
 (define (sumtree-for-each-range proc tree start-pred end-pred)
   "Visit every leaf item overlapping the range where `(start-pred acc-after)` is `#t`
 and `(end-pred acc-before)` is `#f`, passing `(proc item prefix-summary)`."
+  (unless (procedure? proc)
+    (raise-assertion-error 'sumtree-for-each-range
+                           (format #f "expected procedure, got ~s" proc)))
   (assert-sumtree 'sumtree-for-each-range tree)
+  (unless (procedure? start-pred)
+    (raise-assertion-error 'sumtree-for-each-range
+                           (format #f "expected start-pred procedure, got ~s" start-pred)))
+  (unless (procedure? end-pred)
+    (raise-assertion-error 'sumtree-for-each-range
+                           (format #f "expected end-pred procedure, got ~s" end-pred)))
   (let* ((spec (sumtree-spec tree))
          (add (sumtree-spec-add-summary spec))
          (empty-s (sumtree-spec-empty-summary spec))

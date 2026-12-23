@@ -104,7 +104,8 @@
                repl-client-apropos
                repl-client-find-source
                repl-client-shutdown!
-               ;; Interactive CLI entry points
+               ;; Interactive & one-shot CLI entry points
                run-interactive-repl
                run-repl-daemon
-               run-repl-client))
+               run-repl-client
+               run-repl-oneshot))

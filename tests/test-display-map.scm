@@ -4,6 +4,7 @@
 (use-modules (srfi srfi-1)
              (srfi srfi-64)
              (rnrs bytevectors)
+             (ice-9 exceptions)
              (ice-9 ports)
              (ice-9 textual-ports)
              (guixmacs result)
@@ -388,8 +389,158 @@ for every non-folded grapheme-start byte B in DSNAP, plus `display-point->buffer
           (test-equal (min 60 (- rc vp-start)) (length vp))
           (let lp ((rows vp) (expected vp-start))
             (when (pair? rows)
-              (test-equal expected (display-row-index (car rows)))
-              (test-assert (eq? (car rows) (display-snapshot-row-at ds expected)))
+              (let ((r (car rows))
+                    (at (display-snapshot-row-at ds expected)))
+                (test-equal expected (display-row-index r))
+                (test-equal (display-row-index at) (display-row-index r))
+                (test-equal (display-row-kind at) (display-row-kind r))
+                (test-equal (display-row-buffer-row at) (display-row-buffer-row r))
+                (test-equal (display-row-buffer-start-byte at) (display-row-buffer-start-byte r))
+                (test-equal (display-row-buffer-end-byte at) (display-row-buffer-end-byte r))
+                (test-equal (display-row-display-cols at) (display-row-display-cols r))
+                (test-equal (display-row-text at) (display-row-text r)))
               (lp (cdr rows) (+ expected 1)))))))))
+
+;;; ============================================================================
+;;; 8. Slice H5 Regressions (D-01..D-06 & Incremental Splicing Parity)
+;;; ============================================================================
+
+(test-group "h5-display-map-hardening"
+  ;; D-01: Lossless raw bytes (0x80..0xFF) mixed with UTF-8, tabs & soft-wraps
+  (let* ((raw-bv (u8-list->bytevector
+                  (append (bytevector->u8-list (string->utf8 "aλ"))
+                          '(#xFF #x80)
+                          (bytevector->u8-list (string->utf8 "\t🦀"))
+                          '(#xC3) ; truncated UTF-8 lead byte
+                          (bytevector->u8-list (string->utf8 "z")))))
+         (buf (make-buffer raw-bv #:name "raw.bin"))
+         (dm (make-display-map buf #:tab-width 4 #:wrap-width 5))
+         (ds (display-map-snapshot dm))
+         (rope (buffer-snapshot-rope (display-snapshot-buffer-snapshot ds)))
+         (total (rope-byte-length rope)))
+    (test-assert "rope flags raw bytes" (rope-has-raw-bytes? rope))
+    ;; Every valid char boundary (including each individual raw byte!) round-trips identically
+    (let loop ((b 0) (mismatches 0))
+      (if (> b total)
+          (test-equal "raw-byte DisplayMap exact round-trip across tabs & wraps (D-01)" 0 mismatches)
+          (if (or (= b total) (rope-valid-char-boundary? rope b))
+              (let* ((dpt (buffer-byte->display-point ds b))
+                     (back (display-point->buffer-byte ds dpt)))
+                (loop (+ b 1) (if (= back b) mismatches (+ mismatches 1))))
+              (loop (+ b 1) mismatches)))))
+
+  ;; D-02: Incremental splicing produces identical snapshots to full rebuild across edits/undo/folds
+  (let* ((lines (let lp ((i 0) (acc '()))
+                  (if (>= i 40)
+                      (string-join (reverse acc) "\n")
+                      (lp (+ i 1) (cons (format #f "line-~2,'0d: (+ ~a 1)" i i) acc)))))
+         (buf (make-buffer lines #:name "inc.scm"))
+         (dm (make-display-map buf #:tab-width 4 #:wrap-width 14)))
+    (display-map-fold! dm 50 120 #:placeholder "<FOLD>")
+    (display-map-add-inlay! dm (buffer-anchor-at buf 10 'right) ":T" #:side 'after)
+    (display-map-add-block! dm (buffer-anchor-at buf 0 'left) 'above '("HDR"))
+    (let ((_ds0 (display-map-snapshot dm)))
+      ;; Perform interior edit, multi-line insert, delete, and undo
+      (buffer-insert! buf 200 "INSERTED\nEXTRA\n")
+      (buffer-delete! buf 10 15)
+      (let* ((ds-inc (display-map-snapshot dm))
+             ;; Fresh DisplayMap with identical config forces full projection oracle
+             (dm-oracle (make-display-map buf #:tab-width 4 #:wrap-width 14)))
+        (display-map-fold! dm-oracle 45 115 #:placeholder "<FOLD>")
+        (display-map-add-inlay! dm-oracle (buffer-anchor-at buf 10 'right) ":T" #:side 'after)
+        (display-map-add-block! dm-oracle (buffer-anchor-at buf 0 'left) 'above '("HDR"))
+        (let ((ds-full (display-map-snapshot dm-oracle)))
+          (test-equal "incremental row count matches full projection (D-02)"
+            (display-snapshot-row-count ds-full)
+            (display-snapshot-row-count ds-inc))
+          (test-equal "incremental max-cols matches full projection (D-02)"
+            (display-snapshot-max-cols ds-full)
+            (display-snapshot-max-cols ds-inc))
+          (test-equal "incremental all row texts match full projection (D-02)"
+            (map display-row-text (display-snapshot-rows ds-full 0 200))
+            (map display-row-text (display-snapshot-rows ds-inc 0 200)))
+          (test-assert "incremental SumTree invariants clean (D-02)"
+            (sumtree-check-invariants! (display-snapshot-rows-sumtree ds-inc)))
+          (assert-roundtrip-all-bytes! ds-inc '((45 . 115)))))))
+
+  ;; D-03: Multi-line fold preserves visible 'below block on start-r & 'above block on end-r
+  (let* ((buf (make-buffer "row0-pre[FOLD\nmiddle\nEND]row2-post\nrow3" #:name "d03.txt"))
+         (dm (make-display-map buf)))
+    ;; Fold spans [8..25) (rows 0..2). Place visible 'below block at row 0 col 0 (<= 8)
+    ;; and visible 'above block at row 2 col 5 (>= 25).
+    (display-map-add-block! dm (buffer-anchor-at buf 0 'left) 'below '("BELOW-START"))
+    (display-map-add-block! dm (buffer-anchor-at buf 26 'right) 'above '("ABOVE-END"))
+    (display-map-fold! dm 8 25 #:placeholder "...")
+    (let* ((ds (display-map-snapshot dm))
+           (texts (map display-row-text (display-snapshot-rows ds 0 10))))
+      (test-equal "multi-line fold preserves both 'above on end-r and 'below on start-r (D-03)"
+        '("ABOVE-END" "row0-pre...row2-post" "BELOW-START" "row3")
+        texts)))
+
+  ;; D-04: Tabs in 'after inlays, fold placeholders, and virtual blocks + wrapped non-buffer bounds
+  (let* ((buf (make-buffer "abXY" #:name "d04.txt"))
+         (dm (make-display-map buf #:tab-width 4)))
+    (display-map-add-inlay! dm (buffer-anchor-at buf 2 'right) ":\tZ" #:side 'after)
+    (display-map-add-block! dm (buffer-anchor-at buf 0 'left) 'above '("A\tB"))
+    (let* ((ds (display-map-snapshot dm))
+           (blk-row (display-snapshot-row-at ds 0))
+           (txt-row (display-snapshot-row-at ds 1)))
+      ;; Block "A\tB" with tab-width 4 -> "A   B" (cols=5)
+      (test-equal "virtual block expands tabs via tab-width (D-04)" "A   B" (display-row-text blk-row))
+      (test-equal "virtual block tab width exact (D-04)" 5 (display-row-display-cols blk-row))
+      ;; Buffer "ab" (cols 0..2) + 'after inlay ":\tZ" (col 2..3 ':', tab 3..4 ' ', col 4..5 'Z') + "XY"
+      (test-equal "after-inlay with tab renders expanded spaces (D-04)"
+        "ab: ZXY" (display-row-text txt-row))
+      ;; Byte 2 must still sit BEFORE 'after inlay at col 2!
+      (test-equal "byte at 'after inlay with tab still maps before inlay (D-04)"
+        (make-display-point 1 2) (buffer-byte->display-point ds 2))
+      (assert-roundtrip-all-bytes! ds '())))
+
+  ;; D-05: Background syntax-tree publish invalidates display-map-snapshot cache (eq? check)
+  (let* ((scheme-lang (result-unwrap! (ts-load-language "scheme")))
+         (buf (make-buffer "(define x 1)" #:name "d05.scm" #:language scheme-lang))
+         (dm (make-display-map buf))
+         (ds1 (display-map-snapshot dm)))
+    (test-equal #f (buffer-snapshot-syntax-tree (display-snapshot-buffer-snapshot ds1)))
+    (result-unwrap! (buffer-reparse-now! buf))
+    (let ((ds2 (display-map-snapshot dm)))
+      (test-assert "syntax publish produces new display-snapshot (D-05)" (not (eq? ds1 ds2)))
+      (test-assert "new display-snapshot sees published syntax tree (D-05)"
+        (ts-tree? (buffer-snapshot-syntax-tree (display-snapshot-buffer-snapshot ds2))))))
+
+  ;; D-06 & B-02: Inward integer-fold biases, start<=end, cross-buffer anchor, control chars, dynamic blocks
+  (let* ((buf (make-buffer "0123456789" #:name "d06.txt"))
+         (other (make-buffer "other"))
+         (dm (make-display-map buf)))
+    ;; Inward biases: fold [3..7) -> insert at 3 stays visible before fold; insert at 7 stays visible after
+    (display-map-fold! dm 3 7 #:placeholder "…")
+    (buffer-insert! buf 3 "A")
+    (buffer-insert! buf 8 "B") ; end was shifted to 8 by "A"
+    (test-equal "inward integer fold keeps edge typing visible outside fold (D-06)"
+      "012A…B789" (display-row-text (display-snapshot-row-at dm 0)))
+    ;; Inverted start > end rejected
+    (test-assert "inverted integer fold start > end raises assertion (D-06)"
+      (raises-assertion? (lambda () (display-map-fold! dm 8 3))))
+    ;; Cross-buffer anchors rejected (B-02)
+    (let ((foreign-anc (buffer-anchor-at other 1 'left)))
+      (test-assert "display-map-add-inlay! rejects cross-buffer anchor (B-02)"
+        (raises-assertion? (lambda () (display-map-add-inlay! dm foreign-anc "x"))))
+      (test-assert "display-map-fold! rejects cross-buffer anchor (B-02)"
+        (raises-assertion? (lambda () (display-map-fold! dm foreign-anc 5))))
+      (test-assert "display-map-add-block! rejects cross-buffer anchor (B-02)"
+        (raises-assertion? (lambda () (display-map-add-block! dm foreign-anc 'above '("x"))))))
+    ;; C0/C1/ANSI control chars rejected in virtual text (D-06)
+    (let ((a0 (buffer-anchor-at buf 0 'left)))
+      (test-assert "inlay rejects ESC ANSI sequence (D-06)"
+        (raises-assertion? (lambda () (display-map-add-inlay! dm a0 "\x1b[31mred"))))
+      (test-assert "fold placeholder rejects CR (D-06)"
+        (raises-assertion? (lambda () (display-map-fold! dm 0 2 #:placeholder "a\rb"))))
+      (test-assert "block line rejects C1 control U+0085 (D-06)"
+        (raises-assertion? (lambda () (display-map-add-block! dm a0 'above (list (string #\x85))))))
+      ;; Dynamic block returning non-list rejected at snapshot time (D-06)
+      (let ((dm-bad (make-display-map buf)))
+        (display-map-add-block! dm-bad a0 'above (lambda (_s) 42))
+        (test-assert "dynamic block returning non-list raises assertion (D-06)"
+          (raises-assertion? (lambda () (display-map-snapshot dm-bad))))))))
 
 (finish-test-suite! "guixmacs-display-map")

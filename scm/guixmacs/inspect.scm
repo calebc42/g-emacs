@@ -9,7 +9,6 @@
   #:use-module (ice-9 atomic)
   #:use-module (ice-9 exceptions)
   #:use-module (ice-9 ports)
-  #:use-module (ice-9 threads)
   #:use-module ((guixmacs kernel raw) #:select (GM_ENOENT GM_EINVAL GM_EFBIG))
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
@@ -112,7 +111,7 @@
 
 ;;; --- Record definitions ---
 
-(define-record-type <source-loc>
+(define-hot-record-type <source-loc>
   (%make-source-loc filename line col resolved-path)
   source-loc?
   (filename source-loc-filename)
@@ -120,7 +119,7 @@
   (col source-loc-col)
   (resolved-path source-loc-resolved-path))
 
-(define-record-type <description>
+(define-hot-record-type <description>
   (%make-description kind name summary doc signature source module-name
                      object-ref slots meta)
   description?
@@ -135,7 +134,7 @@
   (slots description-slots)
   (meta description-meta))
 
-(define-record-type <apropos-hit>
+(define-hot-record-type <apropos-hit>
   (%make-apropos-hit module symbol kind exported? summary doc-line)
   apropos-hit?
   (module apropos-hit-module)
@@ -487,7 +486,7 @@
 
 ;;; --- Extensible describer registry ---
 
-(define-record-type <describer-entry>
+(define-hot-record-type <describer-entry>
   (%make-describer-entry name priority seq pred handler)
   describer-entry?
   (name describer-entry-name)
@@ -496,9 +495,8 @@
   (pred describer-entry-pred)
   (handler describer-entry-handler))
 
-(define %describer-lock (make-mutex))
-(define %describer-seq-box (make-atomic-box 0))
-(define %describer-entries-box (make-atomic-box '()))
+;; Single lock-free atomic box holding `(seq . sorted-entries)' (INV-F1)
+(define-once %describer-state-box (make-atomic-box (cons 0 '())))
 
 (define (inspect-sort-describers entries)
   (sort entries
@@ -522,32 +520,39 @@
   (unless (and (integer? priority) (exact? priority))
     (raise-assertion-error 'register-describer!
                            (format #f "priority must be an exact integer, got ~s" priority)))
-  (with-mutex %describer-lock
-    (let* ((seq (+ (atomic-box-ref %describer-seq-box) 1))
-           (cur (atomic-box-ref %describer-entries-box))
+  (let loop ()
+    (let* ((st (atomic-box-ref %describer-state-box))
+           (seq (+ (car st) 1))
+           (cur (cdr st))
            (filtered (filter (lambda (e) (not (eq? (describer-entry-name e) name))) cur))
-           (entry (%make-describer-entry name priority seq pred handler)))
-      (atomic-box-set! %describer-seq-box seq)
-      (atomic-box-set! %describer-entries-box
-                       (inspect-sort-describers (cons entry filtered)))))
+           (entry (%make-describer-entry name priority seq pred handler))
+           (next (cons seq (inspect-sort-describers (cons entry filtered)))))
+      (unless (eq? (atomic-box-compare-and-swap! %describer-state-box st next) st)
+        (loop))))
   name)
 
 (define (unregister-describer! name)
   (unless (symbol? name)
     (raise-assertion-error 'unregister-describer!
                            (format #f "name must be a symbol, got ~s" name)))
-  (with-mutex %describer-lock
-    (let* ((cur (atomic-box-ref %describer-entries-box))
+  (let loop ()
+    (let* ((st (atomic-box-ref %describer-state-box))
+           (cur (cdr st))
            (before (length cur))
-           (after (filter (lambda (e) (not (eq? (describer-entry-name e) name))) cur)))
-      (atomic-box-set! %describer-entries-box after)
-      (< (length after) before))))
+           (after (filter (lambda (e) (not (eq? (describer-entry-name e) name))) cur))
+           (removed? (< (length after) before)))
+      (if (not removed?)
+          #f
+          (let ((next (cons (car st) after)))
+            (if (eq? (atomic-box-compare-and-swap! %describer-state-box st next) st)
+                #t
+                (loop)))))))
 
 (define (registered-describers)
-  (map describer-entry-name (atomic-box-ref %describer-entries-box)))
+  (map describer-entry-name (cdr (atomic-box-ref %describer-state-box))))
 
 (define (inspect-lookup-describer-entry val)
-  (let loop ((rest (atomic-box-ref %describer-entries-box)))
+  (let loop ((rest (cdr (atomic-box-ref %describer-state-box))))
     (if (null? rest)
         #f
         (let ((e (car rest)))
@@ -556,7 +561,7 @@
               (loop (cdr rest)))))))
 
 (define (inspect-try-custom-describers img val ref)
-  (let loop ((rest (atomic-box-ref %describer-entries-box)))
+  (let loop ((rest (cdr (atomic-box-ref %describer-state-box))))
     (if (null? rest)
         #f
         (let ((e (car rest)))
@@ -1385,14 +1390,30 @@
     #:priority 100)
 
    (register-describer!
+    'guixmacs:ts-parser ts-parser?
+    (lambda (img val ref)
+      (let ((lang (ts-parser-language val))
+            (alive? (ts-parser-alive? val)))
+        (make-description
+         'ts-parser
+         (format #f "<ts-parser ~a ~a>"
+                 (if lang (ts-language-name lang) 'none)
+                 (if alive? 'alive 'freed))
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'language lang))
+         #:meta `((language . ,(and lang (ts-language-name lang)))
+                  (alive? . ,alive?)))))
+    #:priority 100)
+
+   (register-describer!
     'guixmacs:ts-tree ts-tree?
     (lambda (img val ref)
       (let* ((alive? (ts-tree-alive? val))
-             (root (and alive? (ts-tree-root-node val)))
+             (root (and alive? (false-if-exception (ts-tree-root-node val))))
              (lang (ts-tree-language val)))
         (make-description
          'ts-tree
-         (if alive?
+         (if (and alive? root)
              (format #f "<ts-tree ~a root=~a [~a..~a)~a>"
                      (ts-language-name lang)
                      (ts-node-type root)
@@ -1414,11 +1435,15 @@
     'guixmacs:ts-node ts-node?
     (lambda (img val ref)
       (let* ((tree (ts-node-tree val))
-             (alive? (ts-tree-alive? tree)))
-        (if (not alive?)
-            (make-description 'ts-node "<ts-node (freed tree)>" #:object-ref ref)
-            (let* ((r (ts-node-range val))
-                   (sb (u32vector-ref r 0))
+             (alive? (ts-tree-alive? tree))
+             (r (and alive? (false-if-exception (ts-node-range val)))))
+        (if (not r)
+            (make-description
+             'ts-node
+             (if alive? "<ts-node (stale)>" "<ts-node (freed tree)>")
+             #:object-ref ref
+             #:slots (list (inspect-make-slot img 'tree tree)))
+            (let* ((sb (u32vector-ref r 0))
                    (eb (u32vector-ref r 1))
                    (sp (cons (u32vector-ref r 2) (u32vector-ref r 3)))
                    (ep (cons (u32vector-ref r 4) (u32vector-ref r 5)))
@@ -1451,19 +1476,44 @@
    (register-describer!
     'guixmacs:ts-query ts-query?
     (lambda (img val ref)
-      (let ((lang (ts-query-language val)))
+      (let ((lang (ts-query-language val))
+            (alive? (ts-query-alive? val))
+            (cap-names (ts-query-capture-names val))
+            (pats (ts-query-pattern-count val)))
         (make-description
          'ts-query
-         (format #f "<ts-query ~a patterns=~a captures=~a>"
+         (format #f "<ts-query ~a patterns=~a captures=~a~a>"
                  (ts-language-name lang)
-                 (ts-query-pattern-count val)
-                 (vector-length (ts-query-capture-names val)))
+                 pats
+                 (vector-length cap-names)
+                 (if alive? "" " freed"))
          #:object-ref ref
          #:slots (list (inspect-make-slot img 'language lang)
-                       (inspect-make-slot img 'capture-names (ts-query-capture-names val)))
+                       (inspect-make-slot img 'capture-names cap-names))
          #:meta `((language . ,(ts-language-name lang))
-                  (alive? . ,(ts-query-alive? val))
-                  (pattern-count . ,(ts-query-pattern-count val))))))
+                  (alive? . ,alive?)
+                  (pattern-count . ,pats)
+                  (capture-count . ,(vector-length cap-names))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:ts-capture ts-capture?
+    (lambda (_img val ref)
+      (make-description
+       'ts-capture
+       (format #f "<ts-capture @~a [~a..~a) pat=~a>"
+               (ts-capture-name val)
+               (ts-capture-start-byte val)
+               (ts-capture-end-byte val)
+               (ts-capture-pattern-index val))
+       #:object-ref ref
+       #:meta `((pattern-index . ,(ts-capture-pattern-index val))
+                (index . ,(ts-capture-index val))
+                (name . ,(ts-capture-name val))
+                (start-byte . ,(ts-capture-start-byte val))
+                (end-byte . ,(ts-capture-end-byte val))
+                (start-point . ,(ts-capture-start-point val))
+                (end-point . ,(ts-capture-end-point val)))))
     #:priority 100)
 
    (register-describer!
@@ -1471,7 +1521,10 @@
     (lambda (img val ref)
       (let* ((snap (buffer-snapshot val))
              (rope (buffer-snapshot-rope snap))
-             (lang (buffer-snapshot-language snap)))
+             (lang (buffer-snapshot-language snap))
+             (unode (buffer-undo-current-node val))
+             (can-undo? (and unode (undo-node-parent-id unode) #t))
+             (can-redo? (and unode (undo-node-active-child-id unode) #t)))
         (make-description
          'buffer
          (format #f "<buffer ~s v~a ~aB ~aL~a>"
@@ -1484,16 +1537,37 @@
          #:slots (list (inspect-make-slot img 'snapshot snap)
                        (inspect-make-slot img 'rope rope)
                        (inspect-make-slot img 'syntax-tree (buffer-snapshot-syntax-tree snap))
-                       (inspect-make-slot img 'undo-node (buffer-undo-current-node val)))
+                       (inspect-make-slot img 'undo-node unode))
          #:meta `((id . ,(buffer-id val))
                   (name . ,(buffer-name val))
                   (version . ,(buffer-snapshot-version snap))
                   (bytes . ,(rope-byte-length rope))
                   (lines . ,(rope-line-count rope))
-                  (can-undo? . ,(buffer-can-undo? val))
-                  (can-redo? . ,(buffer-can-redo? val))
+                  (can-undo? . ,can-undo?)
+                  (can-redo? . ,can-redo?)
                   (syntax-version . ,(buffer-snapshot-syntax-version snap))
                   (syntax-fiber-running? . ,(buffer-syntax-fiber-running? val))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:undo-node undo-node?
+    (lambda (_img val ref)
+      (make-description
+       'undo-node
+       (format #f "<undo-node #~a ~a v~a->v~a children=~a>"
+               (undo-node-id val)
+               (undo-node-label val)
+               (undo-node-version-before val)
+               (undo-node-version-after val)
+               (length (undo-node-children-ids val)))
+       #:object-ref ref
+       #:meta `((id . ,(undo-node-id val))
+                (parent-id . ,(undo-node-parent-id val))
+                (children-ids . ,(undo-node-children-ids val))
+                (active-child-id . ,(undo-node-active-child-id val))
+                (label . ,(undo-node-label val))
+                (version-before . ,(undo-node-version-before val))
+                (version-after . ,(undo-node-version-after val)))))
     #:priority 100)
 
    (register-describer!
@@ -1520,11 +1594,82 @@
    (register-describer!
     'guixmacs:anchor anchor?
     (lambda (_img val ref)
+      (let ((bid (anchor-buffer-id val)))
+        (make-description
+         'anchor
+         (format #f "<anchor buf=~a bias=~a>" (or bid 'any) (anchor-bias val))
+         #:object-ref ref
+         #:meta `((buffer-id . ,bid)
+                  (bias . ,(anchor-bias val))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:inlay inlay?
+    (lambda (img val ref)
       (make-description
-       'anchor
-       (format #f "<anchor bias=~a>" (anchor-bias val))
+       'inlay
+       (format #f "<inlay #~a ~a ~a ~s>"
+               (inlay-id val)
+               (inlay-side val)
+               (inlay-kind val)
+               (truncate-string (inlay-text val) 48))
        #:object-ref ref
-       #:meta `((bias . ,(anchor-bias val)))))
+       #:slots (list (inspect-make-slot img 'anchor (inlay-anchor val)))
+       #:meta `((id . ,(inlay-id val))
+                (side . ,(inlay-side val))
+                (kind . ,(inlay-kind val))
+                (text . ,(inlay-text val)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:fold-range fold-range?
+    (lambda (img val ref)
+      (make-description
+       'fold-range
+       (format #f "<fold-range #~a ~s>"
+               (fold-range-id val)
+               (truncate-string (fold-range-placeholder val) 48))
+       #:object-ref ref
+       #:slots (list (inspect-make-slot img 'start-anchor (fold-range-start-anchor val))
+                     (inspect-make-slot img 'end-anchor (fold-range-end-anchor val)))
+       #:meta `((id . ,(fold-range-id val))
+                (placeholder . ,(fold-range-placeholder val)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:block-decoration block-decoration?
+    (lambda (img val ref)
+      (make-description
+       'block-decoration
+       (format #f "<block-decoration #~a ~a>"
+               (block-decoration-id val)
+               (block-decoration-placement val))
+       #:object-ref ref
+       #:slots (list (inspect-make-slot img 'anchor (block-decoration-anchor val)))
+       #:meta `((id . ,(block-decoration-id val))
+                (placement . ,(block-decoration-placement val)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:display-segment display-segment?
+    (lambda (_img val ref)
+      (make-description
+       'display-segment
+       (format #f "<display-segment ~a [~a..~a) cols=[~a..~a) ~s>"
+               (display-segment-kind val)
+               (display-segment-buffer-start-byte val)
+               (display-segment-buffer-end-byte val)
+               (display-segment-display-start-col val)
+               (display-segment-display-end-col val)
+               (truncate-string (display-segment-text val) 48))
+       #:object-ref ref
+       #:meta `((kind . ,(display-segment-kind val))
+                (text . ,(display-segment-text val))
+                (buffer-start-byte . ,(display-segment-buffer-start-byte val))
+                (buffer-end-byte . ,(display-segment-buffer-end-byte val))
+                (display-start-col . ,(display-segment-display-start-col val))
+                (display-end-col . ,(display-segment-display-end-col val))
+                (meta . ,(display-segment-meta val)))))
     #:priority 100)
 
    (register-describer!
@@ -1574,8 +1719,8 @@
          #:object-ref ref
          #:slots (list (inspect-make-slot img 'buffer-snapshot bsnap)
                        (inspect-make-slot img 'rows-sumtree tree)
-                       (inspect-make-slot img 'first-row (sumtree-first-item tree))
-                       (inspect-make-slot img 'last-row (sumtree-last-item tree)))
+                       (inspect-make-slot img 'first-row (and (> rcount 0) (display-snapshot-row-at val 0)))
+                       (inspect-make-slot img 'last-row (and (> rcount 0) (display-snapshot-row-at val (- rcount 1)))))
          #:meta `((buffer-version . ,(buffer-snapshot-version bsnap))
                   (row-count . ,rcount)
                   (max-cols . ,(display-snapshot-max-cols val))
@@ -2001,6 +2146,115 @@
       (inspect-lookup-alist-slot who (list (cons 'payload (lambda () (wire-unknown-payload val)))) key))
      ((and entry (eq? (describer-entry-name entry) 'guixmacs:os-path))
       (inspect-lookup-alist-slot who (list (cons 'bytes (lambda () (os-path-bytes val)))) key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:sumtree))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'summary (lambda () (sumtree-summary val)))
+             (cons 'first-item (lambda () (sumtree-first-item val)))
+             (cons 'last-item (lambda () (sumtree-last-item val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:rope))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'summary (lambda () (rope-summary val)))
+             (cons 'sumtree (lambda () (rope-sumtree val)))
+             (cons 'preview (lambda ()
+                              (let ((n (min 96 (rope-byte-length val))))
+                                (if (> n 0) (rope-slice->string val 0 n #:lossy? #t) "")))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:ts-parser))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'language (lambda () (ts-parser-language val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:ts-tree))
+      (let* ((alive? (ts-tree-alive? val))
+             (root (and alive? (false-if-exception (ts-tree-root-node val))))
+             (pairs (if root
+                        (list (cons 'language (lambda () (ts-tree-language val)))
+                              (cons 'root-node (lambda () root)))
+                        (list (cons 'language (lambda () (ts-tree-language val)))))))
+        (inspect-lookup-alist-slot who pairs key)))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:ts-node))
+      (let* ((tree (ts-node-tree val))
+             (ok-node? (and (ts-tree-alive? tree) (false-if-exception (ts-node-range val))))
+             (pairs
+              (if ok-node?
+                  (list (cons 'tree (lambda () tree))
+                        (cons 'named-children
+                              (lambda ()
+                                (let ((nc (ts-node-named-child-count val)))
+                                  (let lp ((i 0) (acc '()))
+                                    (if (or (>= i nc) (>= i 16))
+                                        (reverse acc)
+                                        (lp (+ i 1) (cons (ts-node-named-child val i) acc)))))))
+                        (cons 'sexp (lambda () (truncate-string (ts-node-sexp val) 256))))
+                  (list (cons 'tree (lambda () tree))))))
+        (inspect-lookup-alist-slot who pairs key)))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:ts-query))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'language (lambda () (ts-query-language val)))
+             (cons 'capture-names (lambda () (ts-query-capture-names val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:buffer))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'snapshot (lambda () (buffer-snapshot val)))
+             (cons 'rope (lambda () (buffer-snapshot-rope (buffer-snapshot val))))
+             (cons 'syntax-tree (lambda () (buffer-snapshot-syntax-tree (buffer-snapshot val))))
+             (cons 'undo-node (lambda () (buffer-undo-current-node val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:buffer-snapshot))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'rope (lambda () (buffer-snapshot-rope val)))
+             (cons 'fragments (lambda () (buffer-snapshot-fragments val)))
+             (cons 'syntax-tree (lambda () (buffer-snapshot-syntax-tree val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:inlay))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'anchor (lambda () (inlay-anchor val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:fold-range))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'start-anchor (lambda () (fold-range-start-anchor val)))
+             (cons 'end-anchor (lambda () (fold-range-end-anchor val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:block-decoration))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'anchor (lambda () (block-decoration-anchor val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:display-map))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'buffer (lambda () (display-map-buffer val)))
+             (cons 'snapshot (lambda () (display-map-snapshot val)))
+             (cons 'inlays (lambda () (display-map-inlays val)))
+             (cons 'folds (lambda () (display-map-folds val)))
+             (cons 'blocks (lambda () (display-map-blocks val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:display-snapshot))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'buffer-snapshot (lambda () (display-snapshot-buffer-snapshot val)))
+             (cons 'rows-sumtree (lambda () (display-snapshot-rows-sumtree val)))
+             (cons 'first-row (lambda ()
+                                (let ((rc (display-snapshot-row-count val)))
+                                  (and (> rc 0) (display-snapshot-row-at val 0)))))
+             (cons 'last-row (lambda ()
+                               (let ((rc (display-snapshot-row-count val)))
+                                 (and (> rc 0) (display-snapshot-row-at val (- rc 1)))))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:display-row))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'text (lambda () (display-row-text val)))
+             (cons 'segments (lambda () (display-row-segments val))))
+       key))
      (entry #f)
      ((pair? val)
       (cond

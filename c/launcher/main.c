@@ -52,7 +52,11 @@ merge_env_path (const char *var, const char *baked, int prepend)
       setenv (var, baked, 1);
       return;
     }
-  size_t len = strlen (baked) + 1 + strlen (existing) + 1;
+  size_t blen = strlen (baked);
+  size_t elen = strlen (existing);
+  if (blen > SIZE_MAX - 2U || elen > SIZE_MAX - blen - 2U)
+    return;
+  size_t len = blen + 1U + elen + 1U;
   char *combined = (char *) malloc (len);
   if (!combined)
     return;
@@ -76,7 +80,7 @@ resolve_core_go (char *buf, size_t cap)
 
   char exe[PATH_MAX];
   ssize_t nread = readlink ("/proc/self/exe", exe, sizeof (exe) - 1);
-  if (nread <= 0 || (size_t) nread >= sizeof (exe))
+  if (nread <= 0 || (size_t) nread >= sizeof (exe) - 1U)
     return 0;
   exe[nread] = '\0';
 
@@ -259,8 +263,6 @@ main (int argc, char **argv)
   sanitize_stdio_fds ();
   init_process_locale ();
   block_process_signals (argc, argv);
-  if (!is_oneshot_cli_mode (argc, argv))
-    (void) gm_signal_watchdog_start ();
   gm_kernel_set_raw_argv (argc, argv);
 
   setenv ("GUILE_AUTO_COMPILE", "0", 0);
@@ -272,6 +274,9 @@ main (int argc, char **argv)
   merge_env_path ("GUILE_LOAD_PATH", GUIXMACS_BAKED_LOAD_PATH, prepend_baked);
   merge_env_path ("GUILE_LOAD_COMPILED_PATH", GUIXMACS_BAKED_COMPILED_PATH, prepend_baked);
   merge_env_path ("TS_GRAMMAR_PATHS", GUIXMACS_BAKED_TS_GRAMMAR_PATHS, prepend_baked);
+
+  if (!is_oneshot_cli_mode (argc, argv))
+    (void) gm_signal_watchdog_start ();
 
   scm_boot_guile (argc, argv, inner_main, NULL);
   return 0;

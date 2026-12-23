@@ -16,6 +16,7 @@
   #:use-module (guixmacs repl transport)
   ;; INV-B5: strictly lazy Fibers autoloads
   #:autoload (fibers) (spawn-fiber)
+  #:autoload (fibers scheduler) (current-scheduler)
   #:autoload (fibers channels) (make-channel
                                 put-operation
                                 get-operation)
@@ -25,6 +26,7 @@
   #:autoload (fibers operations) (choice-operation
                                   wrap-operation
                                   perform-operation)
+  #:autoload (fibers timers) (sleep-operation)
   #:export (<repl-client>
             repl-client?
             repl-client-socket-path
@@ -163,8 +165,32 @@
     (signal-condition! (repl-client-closed-cond c)))
   #t)
 
+(define %repl-client-flush-timeout-s 0.25)
+
+(define (repl-client-flush-writer! c)
+  (when (and (current-scheduler)
+             (not (atomic-box-ref (repl-client-closed-box c))))
+    (let* ((flushed (make-condition))
+           (closed-op (wrap-operation (wait-operation (repl-client-closed-cond c))
+                                      (lambda () 'closed)))
+           (timeout-op (wrap-operation (sleep-operation %repl-client-flush-timeout-s)
+                                       (lambda () 'timeout)))
+           (queued (perform-operation
+                    (choice-operation
+                     (wrap-operation (put-operation (repl-client-write-chan c)
+                                                    (cons 'flush flushed))
+                                     (lambda () 'queued))
+                     closed-op
+                     timeout-op))))
+      (when (eq? queued 'queued)
+        (perform-operation
+         (choice-operation (wait-operation flushed)
+                           closed-op
+                           timeout-op))))))
+
 (define (repl-client-close! c)
   (repl-assert-client 'repl-client-close! c)
+  (repl-client-flush-writer! c)
   (repl-client-conclude! c (make-kernel-error 'repl-client-close GM_EBADF "client closed"))
   (ok #t))
 
@@ -174,12 +200,17 @@
         (stop-op (wrap-operation (wait-operation (repl-client-closed-cond c))
                                  (lambda () 'stopped))))
     (let loop ()
-      (let ((bv (perform-operation (choice-operation (get-operation ch) stop-op))))
-        (unless (eq? bv 'stopped)
-          (let ((wres (repl-socket-write-all! sock bv stop-op)))
+      (let ((item (perform-operation (choice-operation (get-operation ch) stop-op))))
+        (cond
+         ((eq? item 'stopped) #t)
+         ((and (pair? item) (eq? (car item) 'flush))
+          (signal-condition! (cdr item))
+          (loop))
+         (else
+          (let ((wres (repl-socket-write-all! sock item stop-op)))
             (if (err? wres)
                 (repl-client-conclude! c (err-error wres))
-                (loop))))))))
+                (loop)))))))))
 
 (define (repl-client-deliver-reply! c id result)
   (let ((cell (repl-client-remove-pending! c id)))

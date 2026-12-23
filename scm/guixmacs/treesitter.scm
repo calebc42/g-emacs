@@ -13,6 +13,7 @@
   #:use-module (srfi srfi-9)
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 atomic)
+  #:use-module (ice-9 exceptions)
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs result)
   #:use-module (guixmacs util)
@@ -109,7 +110,14 @@
 ;;; ============================================================================
 
 (define %ts-hard-max-bytes #x7fffffff)
-(define %ts-max-buffer-bytes (make-parameter (* 64 1024 1024)))
+(define %ts-u32-max #xffffffff)
+(define-once %ts-max-buffer-bytes
+  (make-parameter
+   (* 64 1024 1024)
+   (lambda (v)
+     (assert-exact-int-range '%ts-max-buffer-bytes "max-buffer-bytes"
+                             v 0 %ts-hard-max-bytes)
+     v)))
 (define %ts-default-slice-budget-us 500)
 (define %ts-capture-stride 8)
 
@@ -117,7 +125,7 @@
 ;;; Records & Guardian Pumps
 ;;; ============================================================================
 
-(define-record-type <ts-language>
+(define-hot-record-type <ts-language>
   (%make-ts-language name soname symbol id abi-version)
   ts-language?
   (name        ts-language-name)
@@ -126,26 +134,27 @@
   (id          ts-language-id)
   (abi-version ts-language-abi-version))
 
-(define-record-type <ts-parser>
-  (%make-ts-parser raw-box lang-box)
+(define-hot-record-type <ts-parser>
+  (%make-ts-parser raw-box lang-box busy-box)
   ts-parser?
   (raw-box  ts-parser-raw-box)
-  (lang-box ts-parser-lang-box))
+  (lang-box ts-parser-lang-box)
+  (busy-box ts-parser-busy-box))
 
-(define-record-type <ts-tree>
+(define-hot-record-type <ts-tree>
   (%make-ts-tree raw-box language)
   ts-tree?
   (raw-box  ts-tree-raw-box)
   (language ts-tree-language))
 
 ;; INV-TS2: <ts-node> retains a strong reference to its owning <ts-tree>.
-(define-record-type <ts-node>
+(define-hot-record-type <ts-node>
   (%make-ts-node tree pod)
   ts-node?
   (tree ts-node-tree)
   (pod  ts-node-pod))
 
-(define-record-type <ts-query>
+(define-hot-record-type <ts-query>
   (%make-ts-query raw-box language capture-names pattern-count)
   ts-query?
   (raw-box       ts-query-raw-box)
@@ -153,7 +162,7 @@
   (capture-names ts-query-capture-names)
   (pattern-count ts-query-pattern-count))
 
-(define-record-type <ts-capture>
+(define-hot-record-type <ts-capture>
   (%make-ts-capture pattern-index index name start-byte end-byte start-point end-point)
   ts-capture?
   (pattern-index ts-capture-pattern-index)
@@ -164,9 +173,9 @@
   (start-point   ts-capture-start-point)
   (end-point     ts-capture-end-point))
 
-(define %ts-parser-guardian (make-guardian))
-(define %ts-tree-guardian   (make-guardian))
-(define %ts-query-guardian  (make-guardian))
+(define-once %ts-parser-guardian (make-guardian))
+(define-once %ts-tree-guardian   (make-guardian))
+(define-once %ts-query-guardian  (make-guardian))
 
 (define (free-raw-box! box freer!)
   (let ((raw (atomic-box-swap! box #f)))
@@ -174,20 +183,21 @@
       (false-if-exception (freer! raw)))
     #t))
 
-(register-after-gc-callback!
- (make-guardian-pump
-  %ts-parser-guardian
-  (lambda (p) (free-raw-box! (ts-parser-raw-box p) gm-ts-parser-free!))))
-
-(register-after-gc-callback!
- (make-guardian-pump
-  %ts-tree-guardian
-  (lambda (t) (free-raw-box! (ts-tree-raw-box t) gm-ts-tree-free!))))
-
-(register-after-gc-callback!
- (make-guardian-pump
-  %ts-query-guardian
-  (lambda (q) (free-raw-box! (ts-query-raw-box q) gm-ts-query-free!))))
+(define-once %ts-gc-hooks-registered
+  (begin
+    (register-after-gc-callback!
+     (make-guardian-pump
+      %ts-parser-guardian
+      (lambda (p) (free-raw-box! (ts-parser-raw-box p) gm-ts-parser-free!))))
+    (register-after-gc-callback!
+     (make-guardian-pump
+      %ts-tree-guardian
+      (lambda (t) (free-raw-box! (ts-tree-raw-box t) gm-ts-tree-free!))))
+    (register-after-gc-callback!
+     (make-guardian-pump
+      %ts-query-guardian
+      (lambda (q) (free-raw-box! (ts-query-raw-box q) gm-ts-query-free!))))
+    #t))
 
 ;;; ============================================================================
 ;;; Assertions & Internal Helpers
@@ -226,6 +236,39 @@
     (unless raw
       (raise-assertion-error who "Tree-sitter query has been freed"))
     raw))
+
+(define (call-with-parser-busy who parser thunk)
+  (let ((box (ts-parser-busy-box parser)))
+    (unless (eq? (atomic-box-compare-and-swap! box #f #t) #f)
+      (raise-assertion-error who "Tree-sitter parser is already in use by another Fiber"))
+    (let ((cleanup (lambda () (atomic-box-set! box #f))))
+      (call-with-eval-cleanup
+       cleanup
+       (lambda ()
+         (with-exception-handler
+           (lambda (ex)
+             (cleanup)
+             (raise-exception ex))
+           (lambda ()
+             (call-with-values thunk
+               (lambda vals
+                 (cleanup)
+                 (apply values vals))))
+           #:unwind? #t))))))
+
+(define (assert-ts-point who label pt)
+  (unless (and (pair? pt)
+               (exact-nonneg-int? (car pt))
+               (<= (car pt) %ts-u32-max)
+               (exact-nonneg-int? (cdr pt))
+               (<= (cdr pt) %ts-u32-max))
+    (raise-assertion-error
+     who
+     (format #f "~a must be a (row . col) pair of u32 integers, got ~s" label pt))))
+
+(define (ts-point<=? a b)
+  (or (< (car a) (car b))
+      (and (= (car a) (car b)) (<= (cdr a) (cdr b)))))
 
 (define (wrap-ts-tree raw lang)
   (let ((t (%make-ts-tree (make-atomic-box raw) lang)))
@@ -290,7 +333,7 @@
   (when lang
     (assert-ts-language 'make-ts-parser lang))
   (let* ((raw (gm-ts-parser-new))
-         (p (%make-ts-parser (make-atomic-box raw) (make-atomic-box #f))))
+         (p (%make-ts-parser (make-atomic-box raw) (make-atomic-box #f) (make-atomic-box #f))))
     (%ts-parser-guardian p)
     (when lang
       (unless (gm-ts-parser-set-language! raw (ts-language-id lang))
@@ -302,35 +345,50 @@
     p))
 
 (define (ts-parser-set-language! parser lang)
-  (let ((raw (assert-ts-parser 'ts-parser-set-language! parser)))
-    (assert-ts-language 'ts-parser-set-language! lang)
-    (if (gm-ts-parser-set-language! raw (ts-language-id lang))
-        (begin
-          (atomic-box-set! (ts-parser-lang-box parser) lang)
-          (ok #t))
-        (err (make-kernel-error
-              'ts-parser-set-language!
-              GM_EINVAL
-              (format #f "incompatible language ABI for ~a" (ts-language-name lang)))))))
+  (assert-ts-parser 'ts-parser-set-language! parser)
+  (assert-ts-language 'ts-parser-set-language! lang)
+  (call-with-parser-busy
+   'ts-parser-set-language!
+   parser
+   (lambda ()
+     (let ((raw (assert-ts-parser 'ts-parser-set-language! parser)))
+       (if (gm-ts-parser-set-language! raw (ts-language-id lang))
+           (begin
+             (atomic-box-set! (ts-parser-lang-box parser) lang)
+             (ok #t))
+           (err (make-kernel-error
+                 'ts-parser-set-language!
+                 GM_EINVAL
+                 (format #f "incompatible language ABI for ~a" (ts-language-name lang)))))))))
 
 (define (ts-parser-reset! parser)
-  (let ((raw (assert-ts-parser 'ts-parser-reset! parser)))
-    (gm-ts-parser-reset! raw)
-    #t))
+  (assert-ts-parser 'ts-parser-reset! parser)
+  (call-with-parser-busy
+   'ts-parser-reset!
+   parser
+   (lambda ()
+     (let ((raw (assert-ts-parser 'ts-parser-reset! parser)))
+       (gm-ts-parser-reset! raw)
+       #t))))
 
 (define (ts-parser-set-included-ranges! parser ranges)
   "Configure parser included ranges. RANGES is `#f' (reset to full buffer) or a
 u32vector of `6 * N' elements: `[start-byte end-byte start-row start-col end-row end-col ...]'."
-  (let ((raw (assert-ts-parser 'ts-parser-set-included-ranges! parser)))
-    (unless (or (not ranges) (u32vector? ranges))
-      (raise-assertion-error
-       'ts-parser-set-included-ranges!
-       (format #f "ranges must be #f or u32vector, got ~s" ranges)))
-    (if (gm-ts-parser-set-included-ranges! raw ranges)
-        (ok #t)
-        (err (make-kernel-error 'ts-parser-set-included-ranges!
-                                GM_EINVAL
-                                "included ranges must be non-overlapping and sorted")))))
+  (assert-ts-parser 'ts-parser-set-included-ranges! parser)
+  (unless (or (not ranges) (u32vector? ranges))
+    (raise-assertion-error
+     'ts-parser-set-included-ranges!
+     (format #f "ranges must be #f or u32vector, got ~s" ranges)))
+  (call-with-parser-busy
+   'ts-parser-set-included-ranges!
+   parser
+   (lambda ()
+     (let ((raw (assert-ts-parser 'ts-parser-set-included-ranges! parser)))
+       (if (gm-ts-parser-set-included-ranges! raw ranges)
+           (ok #t)
+           (err (make-kernel-error 'ts-parser-set-included-ranges!
+                                   GM_EINVAL
+                                   "included ranges must be non-overlapping and sorted")))))))
 
 (define (ts-parser-free! parser)
   (unless (ts-parser? parser)
@@ -348,57 +406,88 @@ u32vector of `6 * N' elements: `[start-byte end-byte start-row start-col end-row
 Between paused slices, yields the current Fiber (when inside a Fibers scheduler)
 so Whippet moving GC and peer Fibers run without stalling. Returns `(ok <ts-tree>)'
 or `(err <kernel-error>)' (e.g. `GM_EFBIG', `GM_ECANCELED', `GM_EINVAL')."
-  (let ((raw-parser (assert-ts-parser 'ts-parse-rope parser))
-        (lang (atomic-box-ref (ts-parser-lang-box parser))))
-    (unless (rope? rope)
-      (raise-assertion-error 'ts-parse-rope
-                             (format #f "expected <rope>, got ~s" rope)))
-    (unless (and (exact-pos-int? slice-budget-us))
-      (raise-assertion-error 'ts-parse-rope
-                             (format #f "slice-budget-us must be positive exact integer, got ~s"
-                                     slice-budget-us)))
-    (when (and cancel? (not (procedure? cancel?)))
-      (raise-assertion-error 'ts-parse-rope "cancel? must be #f or a thunk"))
-    (when (and on-slice (not (procedure? on-slice)))
-      (raise-assertion-error 'ts-parse-rope "on-slice must be #f or a 1-arg procedure"))
-    (let ((raw-old (and old-tree (assert-ts-tree 'ts-parse-rope old-tree)))
-          (total-bytes (rope-byte-length rope))
-          (max-bytes (min (%ts-max-buffer-bytes) %ts-hard-max-bytes)))
-      (cond
-       ((not lang)
-        (err (make-kernel-error 'ts-parse-rope GM_EINVAL "parser has no language set")))
-       ((> total-bytes max-bytes)
-        (err (make-kernel-error
-              'ts-parse-rope
-              GM_EFBIG
-              (format #f "buffer size ~a exceeds Tree-sitter limit ~a bytes"
-                      total-bytes max-bytes))))
-       (else
-        (let* ((idx (rope-chunk-index rope))
-               (chunks-vec (car idx))
-               (ends-u32 (cdr idx)))
-          (let loop ((slices 0))
-            (if (and cancel? (cancel?))
-                (begin
+  (assert-ts-parser 'ts-parse-rope parser)
+  (unless (rope? rope)
+    (raise-assertion-error 'ts-parse-rope
+                           (format #f "expected <rope>, got ~s" rope)))
+  (unless (exact-pos-int? slice-budget-us)
+    (raise-assertion-error 'ts-parse-rope
+                           (format #f "slice-budget-us must be positive exact integer, got ~s"
+                                   slice-budget-us)))
+  (when (and cancel? (not (procedure? cancel?)))
+    (raise-assertion-error 'ts-parse-rope "cancel? must be #f or a thunk"))
+  (when (and on-slice (not (procedure? on-slice)))
+    (raise-assertion-error 'ts-parse-rope "on-slice must be #f or a 1-arg procedure"))
+  (call-with-parser-busy
+   'ts-parse-rope
+   parser
+   (lambda ()
+     (let* ((raw-parser (assert-ts-parser 'ts-parse-rope parser))
+            (lang (atomic-box-ref (ts-parser-lang-box parser)))
+            (raw-old (and old-tree (assert-ts-tree 'ts-parse-rope old-tree)))
+            (total-bytes (rope-byte-length rope))
+            (max-bytes (min (%ts-max-buffer-bytes) %ts-hard-max-bytes)))
+       (cond
+        ((not lang)
+         (err (make-kernel-error 'ts-parse-rope GM_EINVAL "parser has no language set")))
+        ((and old-tree
+              (not (= (ts-language-id (ts-tree-language old-tree))
+                      (ts-language-id lang))))
+         (raise-assertion-error 'ts-parse-rope
+                                "old-tree language does not match parser language"))
+        ((> total-bytes max-bytes)
+         (err (make-kernel-error
+               'ts-parse-rope
+               GM_EFBIG
+               (format #f "buffer size ~a exceeds Tree-sitter limit ~a bytes"
+                       total-bytes max-bytes))))
+        (else
+         (let* ((idx (rope-chunk-index rope))
+                (chunks-vec (car idx))
+                (ends-u32 (cdr idx))
+                (finished? #f)
+                (reset-on-abort!
+                 (lambda ()
+                   (unless finished?
+                     (let ((rp (atomic-box-ref (ts-parser-raw-box parser))))
+                       (when rp
+                         (false-if-exception (gm-ts-parser-reset! rp))))))))
+           (call-with-eval-cleanup
+            reset-on-abort!
+            (lambda ()
+              (with-exception-handler
+                (lambda (ex)
+                  (reset-on-abort!)
+                  (raise-exception ex))
+                (lambda ()
                   (gm-ts-parser-reset! raw-parser)
-                  (err (make-kernel-error 'ts-parse-rope GM_ECANCELED "parse cancelled")))
-                (let ((res (gm-ts-parser-parse-slice!
-                            raw-parser raw-old chunks-vec ends-u32
-                            total-bytes slice-budget-us)))
-                  (cond
-                   ((eq? res 'paused)
-                    (let ((next-slices (+ slices 1)))
-                      (when on-slice
-                        (on-slice next-slices))
-                      (when (current-scheduler)
-                        (yield-current-task))
-                      (loop next-slices)))
-                   ((gm-ts-tree? res)
-                    (ok (wrap-ts-tree res lang)))
-                   (else
-                    (err (make-kernel-error 'ts-parse-rope
-                                            GM_EINVAL
-                                            "tree-sitter parse failed")))))))))))))
+                  (let loop ((slices 0))
+                    (let ((cur-raw (assert-ts-parser 'ts-parse-rope parser)))
+                      (if (and cancel? (cancel?))
+                          (begin
+                            (gm-ts-parser-reset! cur-raw)
+                            (set! finished? #t)
+                            (err (make-kernel-error 'ts-parse-rope GM_ECANCELED "parse cancelled")))
+                          (let ((res (gm-ts-parser-parse-slice!
+                                      cur-raw raw-old chunks-vec ends-u32
+                                      total-bytes slice-budget-us)))
+                            (cond
+                             ((eq? res 'paused)
+                              (let ((next-slices (+ slices 1)))
+                                (when on-slice
+                                  (on-slice next-slices))
+                                (when (current-scheduler)
+                                  (yield-current-task))
+                                (loop next-slices)))
+                             ((gm-ts-tree? res)
+                              (set! finished? #t)
+                              (ok (wrap-ts-tree res lang)))
+                             (else
+                              (set! finished? #t)
+                              (err (make-kernel-error 'ts-parse-rope
+                                                      GM_EINVAL
+                                                      "tree-sitter parse failed")))))))))
+                #:unwind? #t))))))))))
 
 ;;; ============================================================================
 ;;; Trees & Zero-Scan Delta Application
@@ -430,11 +519,18 @@ or `(err <kernel-error>)' (e.g. `GM_EFBIG', `GM_ECANCELED', `GM_EINVAL')."
           (sp (rope-edit-delta-start-point delta))
           (oep (rope-edit-delta-old-end-point delta))
           (nep (rope-edit-delta-new-end-point delta)))
-      (when (or (> sb %ts-hard-max-bytes)
-                (> oeb %ts-hard-max-bytes)
-                (> neb %ts-hard-max-bytes))
+      (assert-exact-int-range 'ts-tree-apply-delta! "start-byte" sb 0 %ts-hard-max-bytes)
+      (assert-exact-int-range 'ts-tree-apply-delta! "old-end-byte" oeb sb %ts-hard-max-bytes)
+      (assert-exact-int-range 'ts-tree-apply-delta! "new-end-byte" neb sb %ts-hard-max-bytes)
+      (assert-ts-point 'ts-tree-apply-delta! "start-point" sp)
+      (assert-ts-point 'ts-tree-apply-delta! "old-end-point" oep)
+      (assert-ts-point 'ts-tree-apply-delta! "new-end-point" nep)
+      (unless (ts-point<=? sp oep)
         (raise-assertion-error 'ts-tree-apply-delta!
-                               "edit byte offset exceeds 32-bit Tree-sitter ABI"))
+                               "old-end-point precedes start-point"))
+      (unless (ts-point<=? sp nep)
+        (raise-assertion-error 'ts-tree-apply-delta!
+                               "new-end-point precedes start-point"))
       (let ((vec (u32vector sb oeb neb
                             (car sp) (cdr sp)
                             (car oep) (cdr oep)
@@ -447,6 +543,10 @@ or `(err <kernel-error>)' (e.g. `GM_EFBIG', `GM_ECANCELED', `GM_EINVAL')."
 `[start-byte end-byte start-row start-col end-row end-col ...]'."
   (let ((raw-old (assert-ts-tree 'ts-tree-changed-ranges old-tree))
         (raw-new (assert-ts-tree 'ts-tree-changed-ranges new-tree)))
+    (unless (= (ts-language-id (ts-tree-language old-tree))
+               (ts-language-id (ts-tree-language new-tree)))
+      (raise-assertion-error 'ts-tree-changed-ranges
+                             "trees have different languages"))
     (gm-ts-tree-changed-ranges raw-old raw-new)))
 
 (define (ts-tree-root-node tree)
@@ -648,6 +748,10 @@ Returns a single packed `u32vector' with 8 `uint32' words per capture:
 `[pattern-idx capture-idx start-byte end-byte start-row start-col end-row end-col]'."
   (let ((raw-q (assert-ts-query 'ts-query-captures-packed query))
         (raw-t (assert-ts-tree 'ts-query-captures-packed tree)))
+    (unless (= (ts-language-id (ts-query-language query))
+               (ts-language-id (ts-tree-language tree)))
+      (raise-assertion-error 'ts-query-captures-packed
+                             "query language does not match tree language"))
     (assert-exact-int-range 'ts-query-captures-packed "start-byte"
                             start-byte 0 %ts-hard-max-bytes)
     (assert-exact-int-range 'ts-query-captures-packed "end-byte"
@@ -664,6 +768,10 @@ Returns a single packed `u32vector' with 8 `uint32' words per capture:
                             (raise-assertion-error
                              'ts-query-captures-packed
                              (format #f "expected <ts-node>, got ~s" node)))
+                          (unless (eq? (ts-node-tree node) tree)
+                            (raise-assertion-error
+                             'ts-query-captures-packed
+                             "node does not belong to supplied tree"))
                           (ts-node-pod node))
                         #f))
           (limits (u32vector max-captures match-limit max-start-depth)))

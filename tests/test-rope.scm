@@ -2,9 +2,12 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 
 (use-modules (srfi srfi-4)
+             (srfi srfi-13)
              (srfi srfi-64)
              (rnrs bytevectors)
+             (ice-9 atomic)
              (ice-9 exceptions)
+             (ice-9 threads)
              (guixmacs kernel raw)
              (guixmacs result)
              (guixmacs utf8)
@@ -425,5 +428,248 @@
         (test-equal "summary slot kind" 'text-summary (description-kind (ok-value sres)))
         (test-assert "inspect sumtree slot ok" (ok? tres))
         (test-equal "sumtree slot kind" 'sumtree (description-kind (ok-value tres)))))))
+
+;;; ============================================================================
+;;; Group 7: Slice H2 C11 Chunk & Lossless File Reader Adversarial Tests
+;;; ============================================================================
+
+(test-group "h2-c11-chunk-and-file-reader"
+  (define (raises-any-error? thunk)
+    (guard (ex (else #t))
+      (thunk)
+      #f))
+
+  ;; C-14: gm-chunk-analyze! rejects aliased bytevectors
+  (let ((bv80 (make-bytevector GM_CHUNK_BLOCK_MASKS_LEN 65))
+        (bv88 (make-bytevector 88 65))
+        (masks80 (make-bytevector GM_CHUNK_BLOCK_MASKS_LEN 0))
+        (sum88 (make-bytevector 88 0)))
+    (test-assert "gm-chunk-analyze! rejects bytes==masks aliasing (C-14)"
+      (raises-any-error? (lambda () (gm-chunk-analyze! bv80 bv80 sum88))))
+    (test-assert "gm-chunk-analyze! rejects bytes==summary aliasing (C-14)"
+      (raises-any-error? (lambda () (gm-chunk-analyze! bv88 masks80 bv88)))))
+
+  ;; C-14: Crafted all-0xFF masks clamp returned byte offsets to chunk_len
+  (let ((bad-masks (make-bytevector GM_CHUNK_BLOCK_MASKS_LEN #xFF)))
+    (test-assert "gm-chunk-point->byte clamps crafted masks to chunk_len (C-14)"
+      (<= (gm-chunk-point->byte bad-masks 50 99 10) 10))
+    (test-assert "gm-chunk-count->byte (chars) clamps crafted masks to chunk_len (C-14)"
+      (<= (gm-chunk-count->byte bad-masks 0 50 10) 10))
+    (test-assert "gm-chunk-count->byte (utf16) clamps crafted masks to chunk_len (C-14)"
+      (<= (gm-chunk-count->byte bad-masks 1 50 10) 10)))
+
+  ;; C-07: Single-pass gm-rope-chunk-bytevector > 256 chunks (heap cuts[] realloc path)
+  (let* ((big (make-bytevector (* 300 1024) 97))
+         (pair (gm-rope-chunk-bytevector big))
+         (cvec (car pair))
+         (k (vector-length cvec))
+         (rebuilt (make-bytevector (bytevector-length big) 0)))
+    (test-assert "300 KiB chunking produces > 256 chunks (heap cuts[] path)" (> k 256))
+    (let loop ((i 0) (off 0))
+      (when (< i k)
+        (let* ((c (vector-ref cvec i))
+               (clen (bytevector-length c)))
+          (bytevector-copy! c 0 rebuilt off clen)
+          (loop (+ i 1) (+ off clen)))))
+    (test-assert "single-pass >256 chunking reconstructs exact 300 KiB bytes (C-07)"
+      (bytevector=? rebuilt big)))
+
+  ;; S-05 C leaf: gm-read-regular-file-bounded lossless raw-byte path + directory/size checks
+  (let* ((tmpdir (format #f "/tmp/guixmacs-h2-rawpath-~a" (getpid)))
+         (_ (mkdir tmpdir))
+         (raw-path (bv-concat (string->utf8 (string-append tmpdir "/raw-"))
+                              #vu8(#xFF #x80)
+                              (string->utf8 ".bin")))
+         (payload #vu8(0 1 2 #xFE #xFF 10 65 66 67))
+         (pool (gm-pool-create 1)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        ;; Write non-UTF-8 raw-byte filename via C11 worker pool
+        (gm-pool-submit-write-file! pool raw-path payload)
+        (let wait ((tries 0))
+          (let ((done (gm-pool-poll! pool)))
+            (when (and (not done) (< tries 200))
+              (usleep 5000)
+              (wait (+ tries 1)))))
+        (gm-pool-destroy! pool)
+        ;; Read back losslessly via gm-read-regular-file-bounded
+        (let ((got (gm-read-regular-file-bounded raw-path 4096)))
+          (test-assert "gm-read-regular-file-bounded reads non-UTF-8 raw path losslessly (S-05)"
+            (and (bytevector? got) (bytevector=? got payload))))
+        ;; Reject oversize file with -GM_EFBIG
+        (test-equal "gm-read-regular-file-bounded returns -EFBIG on oversize file (S-05)"
+          (- GM_EFBIG) (gm-read-regular-file-bounded raw-path 4))
+        ;; Reject directory with -GM_EINVAL
+        (test-equal "gm-read-regular-file-bounded returns -EINVAL on directory (S-05)"
+          (- GM_EINVAL) (gm-read-regular-file-bounded (string->utf8 tmpdir) 4096))
+        ;; Missing file returns -GM_ENOENT
+        (test-equal "gm-read-regular-file-bounded returns -ENOENT on missing file (S-05)"
+          (- GM_ENOENT) (gm-read-regular-file-bounded
+                         (string->utf8 (string-append tmpdir "/no-such-file")) 4096))
+        ;; Embedded NUL in path rejected
+        (test-assert "gm-read-regular-file-bounded rejects embedded NUL in path"
+          (raises-any-error?
+           (lambda () (gm-read-regular-file-bounded #vu8(47 116 109 112 0 97) 4096)))))
+      (lambda ()
+        (system* "rm" "-rf" tmpdir)))))
+
+;;; ============================================================================
+;;; Group 8: Slice H3 SumTree, Rope UTF-8 Seams, Atomic Masks & Lossless File
+;;; ============================================================================
+
+(test-group "h3-sumtree-rope-adversarial"
+  ;; S-01: k=0 annihilation bidirectional cascade (both from-list and concat)
+  (let* ((annihilate-spec
+          (make-sumtree-spec
+           #:empty-summary 0
+           #:add-summary +
+           #:item-summary identity
+           #:coalesce-items (lambda (a b) (if (= (+ a b) 0) '() #f))))
+         (t-empty (sumtree-from-list annihilate-spec '(1 2 -2 -1)))
+         (t-left  (sumtree-from-list annihilate-spec '(5 1 2)))
+         (t-right (sumtree-from-list annihilate-spec '(-2 -1 6)))
+         (t-joined (sumtree-concat t-left t-right)))
+    (test-assert "k=0 annihilation from-list collapses to empty (S-01)"
+      (sumtree-empty? t-empty))
+    (test-assert "k=0 annihilation from-list invariants"
+      (sumtree-check-invariants! t-empty))
+    (test-equal "k=0 annihilation concat cascades bidirectionally (S-01)"
+      '(5 6) (sumtree->list t-joined))
+    (test-assert "k=0 annihilation concat invariants"
+      (sumtree-check-invariants! t-joined)))
+
+  ;; S-01: k=3 expansion + leftward AND rightward cascade (both from-list and concat)
+  (let* ((k3-spec
+          (make-sumtree-spec
+           #:empty-summary 0
+           #:add-summary +
+           #:item-summary identity
+           #:coalesce-items
+           (lambda (a b)
+             (cond
+              ((and (= a 100) (= b 100)) '(1 2 3))
+              ((and (= a 1) (= b 1)) '(9))
+              ((and (= a 3) (= b 3)) '(8))
+              (else #f)))))
+         (t-bulk (sumtree-from-list k3-spec '(1 100 100 3)))
+         (t-cat  (sumtree-concat (sumtree-from-list k3-spec '(1 100))
+                                 (sumtree-from-list k3-spec '(100 3)))))
+    (test-equal "k=3 bidirectional cascade in sumtree-from-list (S-01)"
+      '(9 2 8) (sumtree->list t-bulk))
+    (test-assert "k=3 from-list invariants" (sumtree-check-invariants! t-bulk))
+    (test-equal "k=3 bidirectional cascade in sumtree-concat (S-01)"
+      '(9 2 8) (sumtree->list t-cat))
+    (test-assert "k=3 concat invariants" (sumtree-check-invariants! t-cat)))
+
+  ;; S-09: sumtree-for-each / sumtree-fold / sumtree-for-each-range procedure assertions
+  (let ((empty-st (rope-sumtree rope-empty)))
+    (test-assert "sumtree-for-each rejects non-procedure on empty tree (S-09)"
+      (raises-assertion? (lambda () (sumtree-for-each 'not-a-proc empty-st))))
+    (test-assert "sumtree-fold rejects non-procedure on empty tree (S-09)"
+      (raises-assertion? (lambda () (sumtree-fold 'not-a-proc 0 empty-st))))
+    (test-assert "sumtree-for-each-range rejects non-procedure on empty tree (S-09)"
+      (raises-assertion? (lambda () (sumtree-for-each-range 'bad empty-st identity identity))))
+    (test-assert "sumtree-for-each-range rejects non-procedure start-pred (S-09)"
+      (raises-assertion? (lambda () (sumtree-for-each-range (lambda _ #f) empty-st 'bad identity))))
+    (test-assert "sumtree-for-each-range rejects non-procedure end-pred (S-09)"
+      (raises-assertion? (lambda () (sumtree-for-each-range (lambda _ #f) empty-st identity 'bad)))))
+
+  ;; S-02: 2048B two-chunk raw-lead + continuation 3-way coalesce-chunks heals €
+  (let* ((part1 (bv-concat (make-bytevector 1022 65) #vu8(#xE2 #x82))) ; 1024B
+         (part2 (bv-concat #vu8(#xAC) (make-bytevector 1023 66)))      ; 1024B
+         (r1 (bytevector->rope part1))
+         (r2 (bytevector->rope part2))
+         (healed (rope-concat r1 r2)))
+    (test-assert "2048B 3-way seam concat satisfies invariants (S-02)"
+      (rope-check-invariants! healed))
+    (test-assert "2048B 3-way seam concat heals € with zero raw bytes (S-02)"
+      (not (rope-has-raw-bytes? healed)))
+    (test-equal "2048B 3-way seam concat produces 3 balanced chunks"
+      3 (sumtree-item-count (rope-sumtree healed)))
+    (test-equal "2048B 3-way seam concat char count = 1022 + 1 + 1023"
+      2046 (rope-char-length healed))
+    (test-equal "2048B 3-way seam concat strict UTF-8 parity"
+      (string-append (make-string 1022 #\A) "€" (make-string 1023 #\B))
+      (ok-value (rope->string healed #:lossy? #f))))
+
+  ;; S-03: Multi-chunk rope-replace/delta fast-path 3-byte seam guard heals €
+  (let* ((c0 (bv-concat (make-bytevector 600 65) #vu8(#xE2 120 #x82))) ; 603B, 'x' at 601 (rel-end=clen-1)
+         (c1 (bv-concat #vu8(#xAC) (make-bytevector 600 66)))          ; 601B
+         (r (rope-concat (bytevector->rope c0) (bytevector->rope c1))))
+    (test-assert "pre-edit rope has 2 chunks and raw bytes"
+      (and (= (sumtree-item-count (rope-sumtree r)) 2)
+           (rope-has-raw-bytes? r)))
+    (call-with-values (lambda () (rope-replace/delta r 601 602 ""))
+      (lambda (r2 _delta)
+        (test-assert "post-edit rope satisfies invariants (S-03)"
+          (rope-check-invariants! r2))
+        (test-assert "deleting 'x' at rel-end=clen-1 heals € across seam (S-03)"
+          (not (rope-has-raw-bytes? r2)))
+        (test-equal "healed strict UTF-8 matches expected string (S-03)"
+          (string-append (make-string 600 #\A) "€" (make-string 600 #\B))
+          (ok-value (rope->string r2 #:lossy? #f))))))
+
+  ;; S-07: Multi-thread concurrent lazy chunk-masks population on shared MVCC rope
+  (let* ((big-str (string-concatenate (make-list 3000 "hello world λ😀 line\n")))
+         (shared-rope (string->rope big-str))
+         (total (rope-byte-length shared-rope))
+         (errors (make-atomic-box 0))
+         (threads
+          (map (lambda (tid)
+                 (call-with-new-thread
+                  (lambda ()
+                    (do ((k 0 (+ k 1))) ((>= k 400))
+                      (let ((off (modulo (+ (* k 173) (* tid 97)) total)))
+                        (call-with-values (lambda () (rope-byte->point shared-rope off))
+                          (lambda (row col)
+                            (unless (and (>= row 0) (>= col 0))
+                              (atomic-box-set! errors (+ (atomic-box-ref errors) 1))))))))))
+               '(0 1 2 3))))
+    (for-each join-thread threads)
+    (test-equal "4-thread concurrent lazy chunk-masks lookup has 0 errors (S-07)"
+      0 (atomic-box-ref errors)))
+
+  ;; S-05: Lossless rope-read-file on non-UTF-8 <os-path> + INV-E2 assertions
+  (let* ((tmpdir (format #f "/tmp/guixmacs-h3-rope-read-~a" (getpid)))
+         (_ (mkdir tmpdir))
+         (raw-path (bv-concat (string->utf8 (string-append tmpdir "/lossless-"))
+                              #vu8(#xFF #xFE)
+                              (string->utf8 ".txt")))
+         (os-p (bytevector->os-path raw-path))
+         (payload (string->utf8 "hello λ😀\nline2\n"))
+         (pool (gm-pool-create 1)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (gm-pool-submit-write-file! pool raw-path payload)
+        (let wait ((tries 0))
+          (let ((done (gm-pool-poll! pool)))
+            (when (and (not done) (< tries 200))
+              (usleep 5000)
+              (wait (+ tries 1)))))
+        (gm-pool-destroy! pool)
+        (let ((res (rope-read-file os-p)))
+          (test-assert "rope-read-file reads non-UTF-8 <os-path> losslessly (S-05)"
+            (and (ok? res)
+                 (bytevector=? (rope->bytevector (ok-value res)) payload))))
+        (let ((big-res (rope-read-file os-p #:max-bytes 4)))
+          (test-assert "rope-read-file returns (err GM_EFBIG) on oversize file (S-05)"
+            (and (err? big-res)
+                 (= (kernel-error-errno (err-error big-res)) GM_EFBIG))))
+        (let ((dir-res (rope-read-file tmpdir)))
+          (test-assert "rope-read-file returns (err GM_EINVAL) on directory (S-05)"
+            (and (err? dir-res)
+                 (= (kernel-error-errno (err-error dir-res)) GM_EINVAL))))
+        (test-assert "rope-read-file rejects non-string/non-os-path (S-05)"
+          (raises-assertion? (lambda () (rope-read-file 42))))
+        (test-assert "rope-read-file rejects empty string path (S-05)"
+          (raises-assertion? (lambda () (rope-read-file ""))))
+        (test-assert "rope-read-file rejects NUL-containing string path (S-05)"
+          (raises-assertion? (lambda () (rope-read-file "bad\x00path"))))
+        (test-assert "rope-read-file rejects negative max-bytes (S-05)"
+          (raises-assertion? (lambda () (rope-read-file tmpdir #:max-bytes -1)))))
+      (lambda ()
+        (system* "rm" "-rf" tmpdir)))))
 
 (finish-test-suite! "guixmacs-rope")

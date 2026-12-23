@@ -6,7 +6,8 @@
   #:use-module (guixmacs env)
   #:autoload (guixmacs repl) (run-interactive-repl
                               run-repl-daemon
-                              run-repl-client)
+                              run-repl-client
+                              run-repl-oneshot)
   #:export (%expected-kernel-abi
             guixmacs-main))
 
@@ -37,6 +38,10 @@
     "                          Start headless Unix-socket S-exp RPC REPL daemon\n"
     "  --connect [--socket PATH | --socket=PATH | PATH]\n"
     "                          Attach interactive client to a running daemon\n"
+    "  --connect [--socket PATH] --eval EXPR [--module MOD] [--sexp]\n"
+    "                          Evaluate EXPR once on a running daemon and exit\n"
+    "  --rpc [--socket PATH] METHOD [PARAMS-SEXP]\n"
+    "                          Invoke one-shot RPC method on a running daemon\n"
     "  -h, --help              Display this help message\n")))
 
 (define (eval-all-in-user-module expr-str)
@@ -79,6 +84,123 @@
     (values #t (car tail)))
    (else
     (values #f #f))))
+
+(define (parse-single-datum str)
+  "Read exactly one S-expression datum from STR; return `(values #t datum)' or `(values #f #f)'."
+  (catch #t
+    (lambda ()
+      (call-with-input-string str
+        (lambda (port)
+          (let ((first (read port)))
+            (if (eof-object? first)
+                (values #f #f)
+                (let ((second (read port)))
+                  (if (eof-object? second)
+                      (values #t first)
+                      (values #f #f))))))))
+    (lambda _args (values #f #f))))
+
+(define (valid-module-list? x)
+  (and (pair? x)
+       (list? x)
+       (let loop ((xs x))
+         (or (null? xs)
+             (and (symbol? (car xs)) (loop (cdr xs)))))))
+
+(define (valid-rpc-method-sym? x)
+  (and (symbol? x)
+       (let* ((s (symbol->string x))
+              (slash (string-index s #\/)))
+         (and slash
+              (> slash 0)
+              (< (+ slash 1) (string-length s))))))
+
+(define (parse-connect-args tail initial-sock)
+  "Parse `--connect' arguments.
+Returns `(values valid? sock eval-expr module sexp?)'."
+  (let loop ((xs tail) (sock initial-sock) (eval-expr #f) (mod '(guile-user)) (mod-set? #f) (sexp? #f))
+    (if (null? xs)
+        (if (and (not eval-expr) (or mod-set? sexp?))
+            (values #f #f #f #f #f)
+            (values #t sock eval-expr mod sexp?))
+        (let ((a (car xs)))
+          (cond
+           ((string=? a "--socket")
+            (if (and (not sock) (pair? (cdr xs)) (> (string-length (cadr xs)) 0))
+                (loop (cddr xs) (cadr xs) eval-expr mod mod-set? sexp?)
+                (values #f #f #f #f #f)))
+           ((and (>= (string-length a) 9) (string=? (substring a 0 9) "--socket="))
+            (let ((v (substring a 9)))
+              (if (and (not sock) (> (string-length v) 0))
+                  (loop (cdr xs) v eval-expr mod mod-set? sexp?)
+                  (values #f #f #f #f #f))))
+           ((string=? a "--eval")
+            (if (and (not eval-expr) (pair? (cdr xs)))
+                (loop (cddr xs) sock (cadr xs) mod mod-set? sexp?)
+                (values #f #f #f #f #f)))
+           ((and (>= (string-length a) 7) (string=? (substring a 0 7) "--eval="))
+            (if (not eval-expr)
+                (loop (cdr xs) sock (substring a 7) mod mod-set? sexp?)
+                (values #f #f #f #f #f)))
+           ((string=? a "--module")
+            (if (and (not mod-set?) (pair? (cdr xs)))
+                (call-with-values (lambda () (parse-single-datum (cadr xs)))
+                  (lambda (ok? d)
+                    (if (and ok? (valid-module-list? d))
+                        (loop (cddr xs) sock eval-expr d #t sexp?)
+                        (values #f #f #f #f #f))))
+                (values #f #f #f #f #f)))
+           ((and (>= (string-length a) 9) (string=? (substring a 0 9) "--module="))
+            (if (not mod-set?)
+                (call-with-values (lambda () (parse-single-datum (substring a 9)))
+                  (lambda (ok? d)
+                    (if (and ok? (valid-module-list? d))
+                        (loop (cdr xs) sock eval-expr d #t sexp?)
+                        (values #f #f #f #f #f))))
+                (values #f #f #f #f #f)))
+           ((string=? a "--sexp")
+            (loop (cdr xs) sock eval-expr mod mod-set? #t))
+           ((and (not sock) (> (string-length a) 0) (not (char=? (string-ref a 0) #\-)))
+            (loop (cdr xs) a eval-expr mod mod-set? sexp?))
+           (else
+            (values #f #f #f #f #f)))))))
+
+(define (parse-rpc-args tail)
+  "Parse `--rpc [--socket PATH] METHOD [PARAMS-SEXP]'.
+Returns `(values valid? sock method params)'."
+  (let loop ((xs tail) (sock #f) (pos '()))
+    (if (null? xs)
+        (let ((args (reverse pos)))
+          (cond
+           ((or (null? args) (> (length args) 2))
+            (values #f #f #f #f))
+           (else
+            (call-with-values (lambda () (parse-single-datum (car args)))
+              (lambda (mok? m)
+                (if (not (and mok? (valid-rpc-method-sym? m)))
+                    (values #f #f #f #f)
+                    (if (null? (cdr args))
+                        (values #t sock m '())
+                        (call-with-values (lambda () (parse-single-datum (cadr args)))
+                          (lambda (pok? p)
+                            (if pok?
+                                (values #t sock m p)
+                                (values #f #f #f #f)))))))))))
+        (let ((a (car xs)))
+          (cond
+           ((string=? a "--socket")
+            (if (and (not sock) (pair? (cdr xs)) (> (string-length (cadr xs)) 0))
+                (loop (cddr xs) (cadr xs) pos)
+                (values #f #f #f #f)))
+           ((and (>= (string-length a) 9) (string=? (substring a 0 9) "--socket="))
+            (let ((v (substring a 9)))
+              (if (and (not sock) (> (string-length v) 0))
+                  (loop (cdr xs) v pos)
+                  (values #f #f #f #f))))
+           ((and (> (string-length a) 0) (char=? (string-ref a 0) #\-))
+            (values #f #f #f #f))
+           (else
+            (loop (cdr xs) sock (cons a pos))))))))
 
 (define (guixmacs-main args)
   (let ((abi (gm-kernel-abi-version)))
@@ -141,14 +263,44 @@
                 (format (current-error-port)
                         "guixmacs: malformed --daemon arguments: ~s~%" rest)
                 2)))))
-     ((string=? (car rest) "--connect")
-      (call-with-values (lambda () (parse-optional-socket-flag (cdr rest) #t))
-        (lambda (valid? sock)
+     ((or (string=? (car rest) "--connect")
+          (and (>= (string-length (car rest)) 10)
+               (string=? (substring (car rest) 0 10) "--connect=")))
+      (let* ((inline-sock (if (string=? (car rest) "--connect")
+                              #f
+                              (substring (car rest) 10)))
+             (bad-inline? (and inline-sock (string-null? inline-sock))))
+        (if bad-inline?
+            (begin
+              (format (current-error-port)
+                      "guixmacs: malformed --connect arguments: ~s~%" rest)
+              2)
+            (call-with-values (lambda () (parse-connect-args (cdr rest) inline-sock))
+              (lambda (valid? sock eval-expr mod sexp?)
+                (cond
+                 ((not valid?)
+                  (format (current-error-port)
+                          "guixmacs: malformed --connect arguments: ~s~%" rest)
+                  2)
+                 (eval-expr
+                  (run-repl-oneshot #:socket-path sock
+                                    #:mode 'eval
+                                    #:code eval-expr
+                                    #:module mod
+                                    #:sexp? sexp?))
+                 (else
+                  (run-repl-client #:socket-path sock))))))))
+     ((string=? (car rest) "--rpc")
+      (call-with-values (lambda () (parse-rpc-args (cdr rest)))
+        (lambda (valid? sock method params)
           (if valid?
-              (run-repl-client #:socket-path sock)
+              (run-repl-oneshot #:socket-path sock
+                                #:mode 'rpc
+                                #:method method
+                                #:params params)
               (begin
                 (format (current-error-port)
-                        "guixmacs: malformed --connect arguments: ~s~%" rest)
+                        "guixmacs: malformed --rpc arguments: ~s~%" rest)
                 2)))))
      (else
       (format (current-error-port)

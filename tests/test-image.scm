@@ -12,10 +12,15 @@
              (guixmacs kernel raw)
              (guixmacs result)
              (guixmacs utf8)
+             (guixmacs util)
              (guixmacs env)
+             (guixmacs kernel reactor)
              (guixmacs kernel pool)
              (guixmacs kernel pty)
+             (guixmacs buffer)
+             (guixmacs display-map)
              (guixmacs image)
+             (guixmacs inspect)
              (fibers)
              (fibers channels)
              (fibers operations)
@@ -1712,7 +1717,76 @@
                           '((v2 new-fwd)) (eval-outcome-values (ok-value chk))))))
         #:unwind? #t)
       (set! %load-path orig-load-path)
-      (rm-rf-temp! tmp-dir))))
+      (rm-rf-temp! tmp-dir))
+
+    ;; 7. H1: call-with-managed-resource cleans up deterministically on async eval abort-to-prompt
+    (let ((cleaned (make-atomic-box 0))
+          (entered (make-atomic-box #f))
+          (umod (resolve-module '(guile-user))))
+      (module-define! umod 'h1-cleaned cleaned)
+      (module-define! umod 'h1-entered entered)
+      (run-fibers
+       (lambda ()
+         (let ((h (image-eval-async
+                   img
+                   (string-append
+                    "(use-modules (guixmacs util) (guixmacs result) (ice-9 atomic))\n"
+                    "(call-with-managed-resource\n"
+                    "  (lambda () (ok 'res))\n"
+                    "  (lambda (_r) (atomic-box-set! h1-cleaned (+ 1 (atomic-box-ref h1-cleaned))))\n"
+                    "  (lambda (_r)\n"
+                    "    (atomic-box-set! h1-entered #t)\n"
+                    "    (let lp () (lp))))"))))
+           (let wait ((i 0))
+             (when (and (< i 200) (not (atomic-box-ref entered)))
+               (perform-operation (sleep-operation 0.005))
+               (wait (+ i 1))))
+           (eval-handle-interrupt! h)
+           (let ((res (eval-handle-await h)))
+             (test-assert "H1 abort-to-prompt interrupted async eval" (err? res)))
+           (let wait2 ((i 0))
+             (when (and (< i 200) (= (atomic-box-ref cleaned) 0))
+               (perform-operation (sleep-operation 0.005))
+               (wait2 (+ i 1))))))
+       #:hz 100
+       #:drain? #f)
+      (test-equal "H1 call-with-managed-resource cleaned up once on abort-to-prompt"
+        1 (atomic-box-ref cleaned)))
+
+    ;; 8. H1: define-hot-record-type preserves live <buffer> & <display-map> across module/reload
+    (when (file-exists? "scm/guixmacs/buffer.scm")
+      (let* ((orig-lp %load-path)
+             (buf (make-buffer "hello world\nsecond line" #:name "hot.txt"))
+             (dm (make-display-map buf #:wrap-width 40))
+             (ds-before (display-map-snapshot dm)))
+        (set! %load-path (cons "scm" %load-path))
+        (with-exception-handler
+          (lambda (ex)
+            (set! %load-path orig-lp)
+            (raise-exception ex))
+          (lambda ()
+            (let ((r1 (image-reload-module! img '(guixmacs buffer)))
+                  (r2 (image-reload-module! img '(guixmacs display-map))))
+              (test-assert "H1 hot-reload (guixmacs buffer) ok" (ok? r1))
+              (test-assert "H1 hot-reload (guixmacs display-map) ok" (ok? r2))
+              (test-assert "H1 live <buffer> still satisfies buffer? after reload"
+                (buffer? buf))
+              (test-assert "H1 live <display-map> still satisfies display-map? after reload"
+                (display-map? dm))
+              (test-assert "H1 live <display-snapshot> still satisfies display-snapshot? after reload"
+                (display-snapshot? ds-before))
+              (buffer-insert! buf 5 " hot")
+              (test-equal "H1 live <buffer> editable after reload"
+                "hello hot world\nsecond line" (buffer-text buf))
+              (let ((ds-after (display-map-snapshot dm)))
+                (test-equal "H1 live <display-map> projects edited buffer after reload"
+                  "hello hot world"
+                  (display-row-text (display-snapshot-row-at ds-after 0))))
+              (let ((desc (describe img buf)))
+                (test-equal "H1 inspector describer matches live <buffer> after reload"
+                  'buffer (description-kind desc)))))
+          #:unwind? #t)
+        (set! %load-path orig-lp)))))
 
 ;;; ============================================================================
 ;;; Exit with explicit status

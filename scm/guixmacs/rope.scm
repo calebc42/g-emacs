@@ -96,7 +96,7 @@
 
 ;;; --- 10-field associative <text-summary> monoid ---
 
-(define-record-type <text-summary>
+(define-hot-record-type <text-summary>
   (make-text-summary bytes chars utf16 lines-row lines-col-bytes
                      first-line-chars last-line-chars last-line-utf16
                      longest-row longest-row-chars flags)
@@ -194,18 +194,20 @@
 
 ;;; --- Leaf <chunk> & C11 summary decoding ---
 
-(define-record-type <chunk>
-  (%make-chunk bytes masks summary)
+(define-hot-record-type <chunk>
+  (%make-chunk bytes masks-box summary)
   chunk?
   (bytes chunk-bytes)
-  (masks %chunk-masks-raw %set-chunk-masks!)
+  (masks-box %chunk-masks-box)
   (summary chunk-summary))
 
 (define (chunk-masks ch)
-  (or (%chunk-masks-raw ch)
-      (let ((m (gm-chunk-build-masks (chunk-bytes ch))))
-        (%set-chunk-masks! ch m)
-        m)))
+  (let* ((box (%chunk-masks-box ch))
+         (m (atomic-box-ref box)))
+    (or m
+        (let ((built (gm-chunk-build-masks (chunk-bytes ch))))
+          (atomic-box-compare-and-swap! box #f built)
+          (atomic-box-ref box)))))
 
 (set-record-type-printer!
  <chunk>
@@ -233,7 +235,7 @@
   (let ((masks (make-bytevector (masks-len-for-bytes (bytevector-length bv)) 0))
         (sum-bv (make-bytevector 88 0)))
     (gm-chunk-analyze! bv masks sum-bv)
-    (%make-chunk bv masks (decode-summary-at sum-bv 0))))
+    (%make-chunk bv (make-atomic-box masks) (decode-summary-at sum-bv 0))))
 
 (define (chunk-slice-from-bv src-bv start count)
   (let* ((res (gm-rope-chunk-bytevector src-bv start count))
@@ -245,7 +247,7 @@
         ((>= i k) out)
       (vector-set! out i
                    (%make-chunk (vector-ref chunks-vec i)
-                                #f
+                                (make-atomic-box #f)
                                 (decode-summary-at sums-bv (* i 88)))))))
 
 (define (chunk-starts-with-utf8-cont? chunk)
@@ -276,12 +278,9 @@
           (bytevector-copy! rb 0 combined ll rl)
           (let* ((cvec (chunk-slice-from-bv combined 0 tot))
                  (k (vector-length cvec)))
-            (cond
-             ((= k 1) (list (vector-ref cvec 0)))
-             ((= k 2) (list (vector-ref cvec 0) (vector-ref cvec 1)))
-             (else #f)))))))
+            (and (> k 0) (vector->list cvec)))))))
 
-(define %rope-sumtree-spec
+(define-once %rope-sumtree-spec
   (make-sumtree-spec
    #:empty-summary %empty-text-summary
    #:add-summary text-summary-add
@@ -290,7 +289,7 @@
 
 ;;; --- Zero-scan <rope-edit-delta> (isomorphic to TSInputEdit) ---
 
-(define-record-type <rope-edit-delta>
+(define-hot-record-type <rope-edit-delta>
   (make-rope-edit-delta start-byte old-end-byte new-end-byte
                         start-point old-end-point new-end-point)
   rope-edit-delta?
@@ -311,7 +310,7 @@
 
 ;;; --- Persistent <rope> ---
 
-(define-record-type <rope>
+(define-hot-record-type <rope>
   (%make-rope tree chunk-index-box)
   rope?
   (tree rope-sumtree)
@@ -333,7 +332,7 @@
 (define (wrap-sumtree tree)
   (%make-rope tree (make-atomic-box #f)))
 
-(define rope-empty
+(define-once rope-empty
   (wrap-sumtree (sumtree-empty %rope-sumtree-spec)))
 
 (define (rope-empty? r)
@@ -410,10 +409,31 @@
         (utf8->string-lossy bv)
         (utf8->string-strict bv))))
 
+(define %rope-read-file-hard-max-bytes (* 512 1024 1024))
+
 (define* (rope-read-file path #:key (max-bytes (* 256 1024 1024)))
-  (let ((p (if (os-path? path) (os-path->display-string path) path)))
-    (result-map bytevector->rope
-                (read-regular-file-bounded 'rope-read-file p max-bytes))))
+  (assert-exact-int-range 'rope-read-file "max-bytes"
+                          max-bytes 0 %rope-read-file-hard-max-bytes)
+  (let ((path-bv
+         (cond
+          ((os-path? path)
+           (let ((bv (%os-path-bytes path)))
+             (when (= (bytevector-length bv) 0)
+               (raise-assertion-error 'rope-read-file "path must not be empty"))
+             bv))
+          ((string? path)
+           (assert-nul-free-string 'rope-read-file "path" path)
+           (when (= (string-length path) 0)
+             (raise-assertion-error 'rope-read-file "path must not be empty"))
+           (string->utf8 path))
+          (else
+           (raise-assertion-error 'rope-read-file
+                                  (format #f "expected os-path or string, got ~s" path))))))
+    (let ((res (gm-read-regular-file-bounded path-bv max-bytes)))
+      (if (bytevector? res)
+          (ok (bytevector->rope res))
+          (let ((code (- res)))
+            (err (make-kernel-error 'rope-read-file code (gm-errno->string code))))))))
 
 (define (rope-equal? a b)
   (assert-rope 'rope-equal? a)
@@ -705,7 +725,7 @@ rescanning."
                             (values #f #f))
                            ((and (or has-raw? (not ins-valid-utf8?))
                                  (> total-chunks 1)
-                                 (or (= rel-start 0) (= rel-end clen)))
+                                 (or (< rel-start 3) (> rel-end (- clen 3))))
                             (values #f #f))
                            ((and (> total-chunks 1) (< new-len GM_CHUNK_MIN_BYTES))
                             (values #f #f))
