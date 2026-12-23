@@ -7,12 +7,18 @@
 
 #include "kernel.h"
 
+#include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+extern char **environ;
+
 #define GM_UTF8_STACK_CAP 1024
+
+static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int gm_raw_argv_initialized = 0;
 static int gm_raw_argc = 0;
@@ -190,6 +196,8 @@ gm_utf8_to_scm_lossy (const char *s, size_t len)
     {
       if (u[pos] <= 0x7F)
         {
+          if (out_len > SIZE_MAX - 1U)
+            scm_misc_error ("gm_utf8_to_scm_lossy", "UTF-8 output size overflow", SCM_EOL);
           pos++;
           out_len++;
           continue;
@@ -198,16 +206,18 @@ gm_utf8_to_scm_lossy (const char *s, size_t len)
       gm_utf8_status_t st = gm_utf8_next_step (u + pos, len - pos, &step_len);
       if (st == GM_UTF8_OK)
         {
+          if (out_len > SIZE_MAX - step_len)
+            scm_misc_error ("gm_utf8_to_scm_lossy", "UTF-8 output size overflow", SCM_EOL);
           pos += step_len;
           out_len += step_len;
         }
       else
         {
           all_valid = 0;
-          if (out_len > SIZE_MAX - 3)
+          if (out_len > SIZE_MAX - 3U)
             scm_misc_error ("gm_utf8_to_scm_lossy", "UTF-8 output size overflow", SCM_EOL);
           pos += step_len;
-          out_len += 3;
+          out_len += 3U;
         }
     }
 
@@ -274,27 +284,23 @@ gm_scm_to_c_bytes (SCM obj, const char *func_name, int arg_pos)
   if (scm_is_bytevector (obj))
     {
       size_t blen = SCM_BYTEVECTOR_LENGTH (obj);
-      const uint8_t *src = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (obj);
-      if (blen > 0 && memchr (src, '\0', blen) != NULL)
-        {
-          scm_remember_upto_here_1 (obj);
-          scm_misc_error (func_name, "bytevector contains NUL byte", scm_list_1 (obj));
-        }
       if (blen == SIZE_MAX)
-        {
-          scm_remember_upto_here_1 (obj);
-          scm_misc_error (func_name, "out of memory", SCM_EOL);
-        }
-      char *out = (char *) malloc (blen + 1);
+        scm_misc_error (func_name, "out of memory", SCM_EOL);
+      char *out = (char *) malloc (blen + 1U);
       if (!out)
-        {
-          scm_remember_upto_here_1 (obj);
-          scm_misc_error (func_name, "out of memory", SCM_EOL);
-        }
+        scm_misc_error (func_name, "out of memory", SCM_EOL);
       if (blen > 0)
-        memcpy (out, src, blen);
+        {
+          const uint8_t *src = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (obj);
+          memcpy (out, src, blen);
+        }
       out[blen] = '\0';
       scm_remember_upto_here_1 (obj);
+      if (blen > 0 && memchr (out, '\0', blen) != NULL)
+        {
+          free (out);
+          scm_misc_error (func_name, "bytevector contains NUL byte", scm_list_1 (obj));
+        }
       return out;
     }
 
@@ -351,7 +357,7 @@ gm_kernel_set_raw_argv (int argc, char *const *argv)
 static SCM
 gm_utf8_valid_p (SCM s_bv, SCM s_start, SCM s_count)
 {
-  uint8_t *ptr = NULL;
+  const uint8_t *ptr = NULL;
   size_t count = 0;
   gm_bytevector_slice (s_bv, 1, s_start, s_count, &ptr, &count, "gm-utf8-valid?");
 
@@ -381,7 +387,7 @@ gm_utf8_valid_p (SCM s_bv, SCM s_start, SCM s_count)
 static SCM
 gm_utf8_scan_prefix (SCM s_bv, SCM s_start, SCM s_count)
 {
-  uint8_t *ptr = NULL;
+  const uint8_t *ptr = NULL;
   size_t count = 0;
   gm_bytevector_slice (s_bv, 1, s_start, s_count, &ptr, &count, "gm-utf8-scan-prefix");
 
@@ -423,7 +429,7 @@ gm_utf8_scan_prefix (SCM s_bv, SCM s_start, SCM s_count)
 static SCM
 gm_utf8_trailing_incomplete (SCM s_bv, SCM s_start, SCM s_count)
 {
-  uint8_t *ptr = NULL;
+  const uint8_t *ptr = NULL;
   size_t count = 0;
   gm_bytevector_slice (s_bv, 1, s_start, s_count, &ptr, &count, "gm-utf8-trailing-incomplete");
 
@@ -436,7 +442,7 @@ static SCM
 gm_utf8_decode_lossy (SCM s_bv, SCM s_start, SCM s_count)
 {
   static const char fn[] = "gm-utf8-decode-lossy";
-  uint8_t *ptr = NULL;
+  const uint8_t *ptr = NULL;
   size_t count = 0;
   gm_bytevector_slice (s_bv, 1, s_start, s_count, &ptr, &count, fn);
 
@@ -496,7 +502,7 @@ static SCM
 gm_utf8_decode_strict (SCM s_bv, SCM s_start, SCM s_count)
 {
   static const char fn[] = "gm-utf8-decode-strict";
-  uint8_t *ptr = NULL;
+  const uint8_t *ptr = NULL;
   size_t count = 0;
   gm_bytevector_slice (s_bv, 1, s_start, s_count, &ptr, &count, fn);
 
@@ -549,19 +555,112 @@ gm_raw_argv (void)
   return acc;
 }
 
+char **
+gm_copy_process_environ (void)
+{
+  pthread_mutex_lock (&g_env_lock);
+  char **src = environ;
+  size_t count = 0;
+  if (src)
+    {
+      while (src[count] != NULL)
+        count++;
+    }
+  if (count > (SIZE_MAX / sizeof (char *)) - 1U)
+    {
+      pthread_mutex_unlock (&g_env_lock);
+      errno = ENOMEM;
+      return NULL;
+    }
+  char **copy = (char **) calloc (count + 1U, sizeof (char *));
+  if (!copy)
+    {
+      pthread_mutex_unlock (&g_env_lock);
+      errno = ENOMEM;
+      return NULL;
+    }
+  for (size_t i = 0; i < count; i++)
+    {
+      copy[i] = strdup (src[i]);
+      if (!copy[i])
+        {
+          for (size_t j = 0; j < i; j++)
+            free (copy[j]);
+          free (copy);
+          pthread_mutex_unlock (&g_env_lock);
+          errno = ENOMEM;
+          return NULL;
+        }
+    }
+  copy[count] = NULL;
+  pthread_mutex_unlock (&g_env_lock);
+  return copy;
+}
+
 static SCM
 gm_getenv_bytes (SCM s_name)
 {
-  char *cname = gm_scm_to_c_bytes (s_name, "gm-getenv-bytes", 1);
+  static const char fn[] = "gm-getenv-bytes";
+  char *cname = gm_scm_to_c_bytes (s_name, fn, 1);
+  if (cname[0] == '\0' || strchr (cname, '=') != NULL)
+    {
+      free (cname);
+      return SCM_BOOL_F;
+    }
+
+  char stack_copy[GM_UTF8_STACK_CAP];
+  char *heap_copy = NULL;
+  const char *snap = NULL;
+  size_t vlen = 0;
+  int oom = 0;
+
+  pthread_mutex_lock (&g_env_lock);
   const char *val = getenv (cname);
+  if (val)
+    {
+      vlen = strlen (val);
+      if (vlen <= sizeof (stack_copy))
+        {
+          if (vlen > 0)
+            memcpy (stack_copy, val, vlen);
+          snap = stack_copy;
+        }
+      else
+        {
+          heap_copy = (char *) malloc (vlen);
+          if (!heap_copy)
+            oom = 1;
+          else
+            {
+              memcpy (heap_copy, val, vlen);
+              snap = heap_copy;
+            }
+        }
+    }
+  pthread_mutex_unlock (&g_env_lock);
   free (cname);
-  if (!val)
+
+  if (oom)
+    scm_misc_error (fn, "out of memory", SCM_EOL);
+  if (!snap)
     return SCM_BOOL_F;
 
-  size_t vlen = strlen (val);
+  if (heap_copy)
+    {
+      scm_dynwind_begin (0);
+      scm_dynwind_free (heap_copy);
+      SCM bv = scm_c_make_bytevector (vlen);
+      if (vlen > 0)
+        memcpy (SCM_BYTEVECTOR_CONTENTS (bv), heap_copy, vlen);
+      scm_remember_upto_here_1 (bv);
+      scm_dynwind_end ();
+      return bv;
+    }
+
   SCM bv = scm_c_make_bytevector (vlen);
   if (vlen > 0)
-    memcpy (SCM_BYTEVECTOR_CONTENTS (bv), val, vlen);
+    memcpy (SCM_BYTEVECTOR_CONTENTS (bv), stack_copy, vlen);
+  scm_remember_upto_here_1 (bv);
   return bv;
 }
 

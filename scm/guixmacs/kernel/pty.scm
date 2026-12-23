@@ -9,6 +9,7 @@
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
+  #:use-module (guixmacs util)
   #:use-module (guixmacs kernel reactor)
   #:autoload (fibers scheduler) (current-scheduler)
   #:autoload (fibers operations) (make-base-operation/internal
@@ -17,7 +18,6 @@
                                   perform-operation)
   #:autoload (fibers timers) (sleep-operation)
   #:export (<pty>
-            pty-raw
             <pty-status>
             pty-status?
             pty-status-state
@@ -78,9 +78,10 @@
       (raise-assertion-error who "argument string contains NUL character"))
     arg)
    ((bytevector? arg)
-    (when (bv-has-nul? arg)
-      (raise-assertion-error who "argument bytevector contains NUL byte"))
-    arg)
+    (let ((copy (bytevector-copy arg)))
+      (when (bv-has-nul? copy)
+        (raise-assertion-error who "argument bytevector contains NUL byte"))
+      copy))
    (else
     (raise-assertion-error
      who
@@ -118,15 +119,11 @@
     (call-with-values (lambda () (gm-pty-spawn c-argv c-env c-cwd rows cols))
       (lambda (raw err-code)
         (if raw
-            (let* ((mfd (make-managed-fd
-                         (gm-pty-fd raw)
-                         #:before-close (lambda (_fd) (gm-pty-detach-fd! raw))))
-                   (pfd (gm-pty-pidfd raw))
-                   (pidfd-mfd (and (>= pfd 0)
-                                   (make-managed-fd
-                                    pfd
-                                    #:before-close
-                                    (lambda (_fd) (gm-pty-detach-pidfd! raw))))))
+            (let ((mfd (adopt-managed-fd!
+                        (lambda () (gm-pty-detach-fd! raw))))
+                  (pidfd-mfd (and (>= (gm-pty-pidfd raw) 0)
+                                  (adopt-managed-fd!
+                                   (lambda () (gm-pty-detach-pidfd! raw))))))
               (ok (%make-pty raw mfd pidfd-mfd)))
             (err (errno->kernel-error 'pty-spawn err-code)))))))
 
@@ -143,14 +140,13 @@
     (raise-assertion-error
      'pty-read-chunk-operation
      (format #f "max-bytes must be a positive exact integer, got ~s" max-bytes)))
-  (let ((raw (pty-raw pty))
-        (scratch (make-bytevector max-bytes 0)))
+  (let ((scratch (make-bytevector max-bytes 0)))
     (make-managed-fd-operation
      (pty-mfd pty)
      'read
      'pty-read
-     (lambda (_fd)
-       (let ((n (gm-pty-read! raw scratch 0 max-bytes)))
+     (lambda (fd)
+       (let ((n (gm-pty-read! fd scratch 0 max-bytes)))
          (cond
           ((not n) 'would-block)
           ((< n 0) (err (errno->kernel-error 'pty-read n)))
@@ -169,25 +165,15 @@
      (format #f "max-bytes must be a positive exact integer, got ~s" max-bytes)))
   (perform-operation (pty-read-chunk-operation pty #:max-bytes max-bytes)))
 
-(define (concat-bytevectors chunks total)
-  (let ((out (make-bytevector total 0)))
-    (let loop ((rest chunks) (off 0))
-      (if (null? rest)
-          out
-          (let* ((chunk (car rest))
-                 (len (bytevector-length chunk)))
-            (bytevector-copy! chunk 0 out off len)
-            (loop (cdr rest) (+ off len)))))))
-
 (define* (pty-read-all pty #:key (chunk-size 4096) (max-bytes #f))
   (unless (pty? pty)
     (raise-assertion-error 'pty-read-all (format #f "expected pty, got ~s" pty)))
-  (unless (and (integer? chunk-size) (exact? chunk-size) (> chunk-size 0))
+  (unless (exact-pos-int? chunk-size)
     (raise-assertion-error
      'pty-read-all
      (format #f "chunk-size must be a positive exact integer, got ~s" chunk-size)))
   (when max-bytes
-    (unless (and (integer? max-bytes) (exact? max-bytes) (>= max-bytes 0))
+    (unless (exact-nonneg-int? max-bytes)
       (raise-assertion-error
        'pty-read-all
        (format #f "max-bytes must be #f or a non-negative exact integer, got ~s" max-bytes))))
@@ -198,7 +184,7 @@
             ((err e) (err e))
             ((ok chunk)
              (if (eof-object? chunk)
-                 (ok (concat-bytevectors (reverse acc) total))
+                 (ok (concat-bytevectors-rev acc total))
                  (loop (cons chunk acc) (+ total (bytevector-length chunk))))))))
       (let loop ((acc '()) (total 0))
         (let ((step (min chunk-size (+ 1 (- max-bytes total)))))
@@ -206,7 +192,7 @@
             ((err e) (err e))
             ((ok chunk)
              (if (eof-object? chunk)
-                 (ok (concat-bytevectors (reverse acc) total))
+                 (ok (concat-bytevectors-rev acc total))
                  (let ((next-total (+ total (bytevector-length chunk))))
                    (if (> next-total max-bytes)
                        (err (errno->kernel-error 'pty-read-all GM_EFBIG))
@@ -215,17 +201,16 @@
 (define (%pty-write-some-operation pty bv start len)
   (if (= len 0)
       (make-ready-pty-op (lambda () (ok 0)))
-      (let ((raw (pty-raw pty)))
-        (make-managed-fd-operation
-         (pty-mfd pty)
-         'write
-         'pty-write
-         (lambda (_fd)
-           (let ((n (gm-pty-write! raw bv start len)))
-             (cond
-              ((not n) 'would-block)
-              ((< n 0) (err (errno->kernel-error 'pty-write n)))
-              (else (ok n)))))))))
+      (make-managed-fd-operation
+       (pty-mfd pty)
+       'write
+       'pty-write
+       (lambda (fd)
+         (let ((n (gm-pty-write! fd bv start len)))
+           (cond
+            ((not n) 'would-block)
+            ((< n 0) (err (errno->kernel-error 'pty-write n)))
+            (else (ok n))))))))
 
 (define* (pty-write-some-operation pty data #:key (start 0) (count #f))
   "Return a composable CML operation that writes at least one byte of DATA
@@ -239,20 +224,8 @@
                (raise-assertion-error
                 'pty-write-some-operation
                 (format #f "expected bytevector or string, got ~s" data)))))
-         (blen (bytevector-length bv)))
-    (unless (and (integer? start) (exact? start) (>= start 0) (<= start blen))
-      (raise-assertion-error
-       'pty-write-some-operation
-       (format #f "start out of range [0, ~a]: ~s" blen start)))
-    (let* ((avail (- blen start))
-           (len (cond
-                 ((not count) avail)
-                 ((and (integer? count) (exact? count) (>= count 0) (<= count avail)) count)
-                 (else
-                  (raise-assertion-error
-                   'pty-write-some-operation
-                   (format #f "count out of range [0, ~a]: ~s" avail count))))))
-      (%pty-write-some-operation pty bv start len))))
+         (len (validate-bv-slice 'pty-write-some-operation bv start count)))
+    (%pty-write-some-operation pty bv start len)))
 
 (define* (pty-write-all pty data #:key (start 0) (count #f))
   "Write DATA (bytevector or string encoded as UTF-8) to PTY.
@@ -266,27 +239,15 @@ START and COUNT are byte offsets into the encoded bytevector."
                (raise-assertion-error
                 'pty-write-all
                 (format #f "expected bytevector or string, got ~s" data)))))
-         (blen (bytevector-length bv)))
-    (unless (and (integer? start) (exact? start) (>= start 0) (<= start blen))
-      (raise-assertion-error
-       'pty-write-all
-       (format #f "start out of range [0, ~a]: ~s" blen start)))
-    (let* ((avail (- blen start))
-           (len (cond
-                 ((not count) avail)
-                 ((and (integer? count) (exact? count) (>= count 0) (<= count avail)) count)
-                 (else
-                  (raise-assertion-error
-                   'pty-write-all
-                   (format #f "count out of range [0, ~a]: ~s" avail count)))))
-           (end (+ start len)))
-      (let loop ((pos start))
-        (if (>= pos end)
-            (ok len)
-            (result-match (perform-operation
-                           (%pty-write-some-operation pty bv pos (- end pos)))
-              ((err e) (err e))
-              ((ok n) (loop (+ pos n)))))))))
+         (len (validate-bv-slice 'pty-write-all bv start count))
+         (end (+ start len)))
+    (let loop ((pos start))
+      (if (>= pos end)
+          (ok len)
+          (result-match (perform-operation
+                         (%pty-write-some-operation pty bv pos (- end pos)))
+            ((err e) (err e))
+            ((ok n) (loop (+ pos n))))))))
 
 (define* (pty-resize! pty rows cols #:key (xpixels 0) (ypixels 0))
   (unless (pty? pty)
@@ -310,8 +271,8 @@ START and COUNT are byte offsets into the encoded bytevector."
   (with-managed-fd
    (pty-mfd pty)
    (lambda () (err (errno->kernel-error 'pty-resize GM_EBADF)))
-   (lambda (_fd)
-     (let ((rc (gm-pty-resize! (pty-raw pty) rows cols xpixels ypixels)))
+   (lambda (fd)
+     (let ((rc (gm-pty-resize! fd rows cols xpixels ypixels)))
        (if (< rc 0)
            (err (errno->kernel-error 'pty-resize rc))
            (ok #t))))))
@@ -319,13 +280,20 @@ START and COUNT are byte offsets into the encoded bytevector."
 (define* (pty-kill! pty sig #:key (group? #t))
   (unless (pty? pty)
     (raise-assertion-error 'pty-kill! (format #f "expected pty, got ~s" pty)))
-  (let ((rc (gm-pty-kill! (pty-raw pty) sig group?)))
+  (let* ((raw (pty-raw pty))
+         (pidfd-mfd (pty-pidfd-mfd pty))
+         (rc (if pidfd-mfd
+                 (with-managed-fd
+                  pidfd-mfd
+                  (lambda () (gm-pty-kill! raw sig group? -1))
+                  (lambda (pfd) (gm-pty-kill! raw sig group? pfd)))
+                 (gm-pty-kill! raw sig group? -1))))
     (if (< rc 0)
         (err (errno->kernel-error 'pty-kill rc))
         (ok #t))))
 
-(define (try-waitpid raw op-name)
-  (call-with-values (lambda () (gm-pty-waitpid raw))
+(define* (try-waitpid raw op-name #:optional (pfd -1))
+  (call-with-values (lambda () (gm-pty-waitpid raw pfd))
     (lambda (state code)
       (cond
        ((or (eq? state 'exited) (eq? state 'signaled))
@@ -337,11 +305,21 @@ START and COUNT are byte offsets into the encoded bytevector."
 (define (pty-waitpid-now pty)
   (unless (pty? pty)
     (raise-assertion-error 'pty-waitpid-now (format #f "expected pty, got ~s" pty)))
-  (let ((pidfd-mfd (pty-pidfd-mfd pty)))
-    (call-with-values (lambda () (gm-pty-waitpid (pty-raw pty)))
+  (let* ((raw (pty-raw pty))
+         (pidfd-mfd (pty-pidfd-mfd pty)))
+    (call-with-values
+        (lambda ()
+          (if pidfd-mfd
+              (with-managed-fd
+               pidfd-mfd
+               (lambda () (gm-pty-waitpid raw -1))
+               (lambda (pfd) (gm-pty-waitpid raw pfd)))
+              (gm-pty-waitpid raw -1)))
       (lambda (state code)
         (cond
          ((eq? state 'error)
+          (when pidfd-mfd
+            (managed-fd-close! pidfd-mfd 'pty-pidfd-close))
           (err (errno->kernel-error 'pty-waitpid code)))
          ((or (eq? state 'exited) (eq? state 'signaled))
           (when pidfd-mfd
@@ -365,25 +343,30 @@ sleep-polling)."
         pidfd-mfd
         'read
         'pty-wait
-        (lambda (_fd)
-          (try-waitpid raw 'pty-wait)))
+        (lambda (fd)
+          (try-waitpid raw 'pty-wait fd)))
        (lambda (res)
-         ;; Close pidfd outside managed-fd-lock once the child has been reaped.
-         ;; If pidfd was closed concurrently because another fiber already reaped
-         ;; the child, return the cached reaped status instead of EBADF.
+         ;; Close pidfd outside managed-fd-lock once the child has been reaped
+         ;; or lost (ECHILD). If pidfd was closed concurrently because another
+         ;; fiber already reaped the child, return cached status instead of EBADF.
          (cond
           ((ok? res)
            (managed-fd-close! pidfd-mfd 'pty-pidfd-close)
            res)
+          ((and (err? res)
+                (kernel-error? (err-error res))
+                (= (kernel-error-errno (err-error res)) GM_EBADF))
+           (let ((cached (try-waitpid raw 'pty-wait -1)))
+             (if (not (eq? cached 'would-block)) cached res)))
           (else
-           (let ((cached (try-waitpid raw 'pty-wait)))
-             (if (ok? cached) cached res)))))))
+           (managed-fd-close! pidfd-mfd 'pty-pidfd-close)
+           res)))))
      (else
       ;; Already reaped (pidfd closed) or platform without pidfd_open.
       (make-base-operation/internal
        #f
        (lambda ()
-         (let ((res (try-waitpid raw 'pty-wait)))
+         (let ((res (try-waitpid raw 'pty-wait -1)))
            (if (eq? res 'would-block)
                (raise-assertion-error
                 'pty-wait-operation
@@ -403,7 +386,7 @@ sleep-polling)."
         (deadline-ns (and timeout-ms
                           (+ (gm-monotonic-ns) (* timeout-ms 1000000)))))
     (let loop ((delay 0.001))
-      (let ((res (try-waitpid raw 'pty-wait)))
+      (let ((res (try-waitpid raw 'pty-wait -1)))
         (if (not (eq? res 'would-block))
             res
             (if deadline-ns
@@ -424,13 +407,15 @@ sleep-polling)."
     (if pidfd-mfd
         (if timeout-ms
             (if (<= timeout-ms 0)
-                (let ((res (try-waitpid (pty-raw pty) 'pty-wait)))
+                (let ((res (with-managed-fd
+                            pidfd-mfd
+                            (lambda () (try-waitpid (pty-raw pty) 'pty-wait -1))
+                            (lambda (pfd) (try-waitpid (pty-raw pty) 'pty-wait pfd)))))
                   (cond
                    ((eq? res 'would-block)
                     (ok (%make-pty-status 'timeout 0)))
                    (else
-                    (when (ok? res)
-                      (managed-fd-close! pidfd-mfd 'pty-pidfd-close))
+                    (managed-fd-close! pidfd-mfd 'pty-pidfd-close)
                     res)))
                 (perform-operation
                  (choice-operation
@@ -443,11 +428,7 @@ sleep-polling)."
 (define (pty-close! pty)
   (unless (pty? pty)
     (raise-assertion-error 'pty-close! (format #f "expected pty, got ~s" pty)))
-  (let ((res (managed-fd-close! (pty-mfd pty)
-                                'pty-close
-                                #:before-close
-                                (lambda (_fd)
-                                  (gm-pty-detach-fd! (pty-raw pty))))))
+  (let ((res (managed-fd-close! (pty-mfd pty) 'pty-close)))
     ;; Non-blocking reap check: immediately collects already-exited children and
     ;; closes pidfd while caching exit status for any subsequent pty-wait call.
     (pty-waitpid-now pty)
@@ -474,20 +455,9 @@ sleep-polling)."
   (unless (procedure? proc)
     (raise-assertion-error 'call-with-pty
                            (format #f "expected procedure, got ~s" proc)))
-  (result-match (pty-spawn argv #:env env #:cwd cwd #:rows rows #:cols cols)
-    ((err e) (err e))
-    ((ok pty)
-     (let ((cleaned? #f))
-       (define (cleanup!)
-         (unless cleaned?
-           (set! cleaned? #t)
-           (pty-close! pty)
-           (reap-pty-for-scope! pty reap-timeout-ms)))
-       (let ((res (with-exception-handler
-                    (lambda (ex)
-                      (cleanup!)
-                      (raise-exception ex))
-                    (lambda () (proc pty))
-                    #:unwind? #t)))
-         (cleanup!)
-         res)))))
+  (call-with-managed-resource
+   (lambda () (pty-spawn argv #:env env #:cwd cwd #:rows rows #:cols cols))
+   (lambda (pty)
+     (pty-close! pty)
+     (reap-pty-for-scope! pty reap-timeout-ms))
+   proc))

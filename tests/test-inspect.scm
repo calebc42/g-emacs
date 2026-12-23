@@ -19,77 +19,14 @@
              (guixmacs kernel pty)
              (guixmacs image)
              (guixmacs inspect)
+             (guixmacs wire)
              (fibers))
 
-;;; --- Clean SRFI-64 runner (no *.log files in CWD, explicit exit status) ---
-
-(define (make-clean-runner)
-  (let ((r (test-runner-null)))
-    (test-runner-on-group-begin!
-     r
-     (lambda (_runner suite-name _count)
-       (format #t "[GROUP] ~a~%" suite-name)))
-    (test-runner-on-test-end!
-     r
-     (lambda (runner)
-       (let ((kind (test-result-kind runner)))
-         (when (memq kind '(fail xpass))
-           (format (current-error-port)
-                   "[~a] ~a: ~s~%"
-                   (string-upcase (symbol->string kind))
-                   (test-runner-test-name runner)
-                   (test-result-alist runner))))))
-    (test-runner-on-final!
-     r
-     (lambda (runner)
-       (format #t "SRFI-64 summary: ~a passed, ~a failed, ~a xpass, ~a skipped~%"
-               (test-runner-pass-count runner)
-               (test-runner-fail-count runner)
-               (test-runner-xpass-count runner)
-               (test-runner-skip-count runner))))
-    r))
-
-(test-runner-factory make-clean-runner)
+(primitive-load
+ (string-append (dirname (or (current-filename) "tests/test-inspect.scm"))
+                "/test-support.scm"))
 
 ;;; --- Helpers ---
-
-(define (raises-assertion? thunk)
-  (with-exception-handler
-    (lambda (ex)
-      (and (error? ex)
-           (assertion-failure? ex)
-           (exception-with-message? ex)))
-    (lambda ()
-      (thunk)
-      #f)
-    #:unwind? #t))
-
-(define (make-temp-dir prefix)
-  (let ((dir (format #f "/tmp/~a-~a-~a" prefix (getpid) (monotonic-ns))))
-    (mkdir dir #o700)
-    dir))
-
-(define (rm-rf-temp! path)
-  (when (file-exists? path)
-    (let ((st (false-if-exception (lstat path))))
-      (when st
-        (if (eq? (stat:type st) 'directory)
-            (let ((d (opendir path)))
-              (let loop ()
-                (let ((entry (readdir d)))
-                  (unless (eof-object? entry)
-                    (unless (or (string=? entry ".") (string=? entry ".."))
-                      (rm-rf-temp! (string-append path "/" entry)))
-                    (loop))))
-              (closedir d)
-              (false-if-exception (rmdir path)))
-            (false-if-exception (delete-file path)))))))
-
-(define (write-text-file path content)
-  (call-with-output-file path
-    (lambda (p)
-      (set-port-encoding! p "UTF-8")
-      (display content p))))
 
 (define (wire-roundtrip datum)
   (let ((s (call-with-output-string (lambda (p) (write datum p)))))
@@ -577,76 +514,359 @@
 
 (test-group "adversarial-hardening"
   (let ((img (make-live-image)))
-    ;; 1. Exception values classify as 'exception (not 'record)
+    ;; 1. Exception values classify as 'exception (not 'record) across all variants (Inspection #2)
     (let* ((ex (make-exception (make-error) (make-exception-with-message "boom-msg")))
            (d (describe img ex)))
-      (test-equal "exception classified as exception" 'exception (description-kind d))
-      (test-assert "exception summary contains message"
+      (test-equal "compound exception classified as exception" 'exception (description-kind d))
+      (test-assert "compound exception summary contains message"
                    (string-contains (description-summary d) "boom-msg"))
-      (test-equal "exception meta error?" #t (assq-ref (description-meta d) 'error?)))
+      (test-equal "compound exception meta error?" #t (assq-ref (description-meta d) 'error?))
+      ;; inspect-slot on an exception does not leak raw record fields
+      (let* ((ex-id (object-ref-id (description-object-ref d)))
+             (s-idx (inspect-slot img ex-id 0))
+             (s-sym (inspect-slot img ex-id 'message)))
+        (test-assert "inspect-slot index on exception is err" (err? s-idx))
+        (test-equal "inspect-slot index on exception errno EINVAL"
+                    GM_EINVAL (kernel-error-errno (err-error s-idx)))
+        (test-assert "inspect-slot sym on exception is err" (err? s-sym))
+        (test-equal "inspect-slot sym on exception errno ENOENT"
+                    GM_ENOENT (kernel-error-errno (err-error s-sym)))))
+    ;; Simple &message exception (second half of PROBE-1)
+    (let ((d-simple (describe img (make-exception-with-message "only-msg"))))
+      (test-equal "simple &message classified as exception" 'exception (description-kind d-simple))
+      (test-assert "simple &message summary contains message"
+                   (string-contains (description-summary d-simple) "only-msg"))
+      (test-equal "simple &message meta error?" #f (assq-ref (description-meta d-simple) 'error?))
+      (test-equal "simple &message meta assertion-failure?"
+                  #f (assq-ref (description-meta d-simple) 'assertion-failure?))
+      (test-equal "simple &message meta origin" #f (assq-ref (description-meta d-simple) 'origin)))
+    ;; Messageless &error exception falls back to object-ref-repr
+    (let ((d-err (describe img (make-error))))
+      (test-equal "messageless &error classified as exception" 'exception (description-kind d-err))
+      (test-assert "messageless &error summary non-empty"
+                   (and (string? (description-summary d-err))
+                        (> (string-length (description-summary d-err)) 0)))
+      (test-equal "messageless &error meta error?" #t (assq-ref (description-meta d-err) 'error?))
+      (test-equal "messageless &error meta assertion-failure?"
+                  #f (assq-ref (description-meta d-err) 'assertion-failure?)))
+    ;; Compound &assertion + &origin + &message
+    (let* ((ex-a (make-exception (make-assertion-failure)
+                                 (make-exception-with-origin 'my-origin)
+                                 (make-exception-with-message "bad arg")))
+           (d-a (describe img ex-a)))
+      (test-equal "assertion exception kind" 'exception (description-kind d-a))
+      (test-equal "assertion exception error?" #t (assq-ref (description-meta d-a) 'error?))
+      (test-equal "assertion exception assertion-failure?"
+                  #t (assq-ref (description-meta d-a) 'assertion-failure?))
+      (test-equal "assertion exception origin" 'my-origin (assq-ref (description-meta d-a) 'origin)))
+    ;; Real runtime eval-error-exception + wire roundtrip
+    (let* ((ev (image-eval-region img "(+ 1 \"bad\")" #:module (make-fresh-user-module)))
+           (d-rt (describe img (eval-error-exception (err-error ev))))
+           (w-rt (description->wire d-rt)))
+      (test-equal "runtime eval-error-exception kind" 'exception (description-kind d-rt))
+      (test-equal "runtime exception wire roundtrips" w-rt (wire-roundtrip w-rt)))
+    ;; Hostile exception messages (huge string & throwing-printer record)
+    (let* ((d-big (describe img (make-exception-with-message (make-string 1000 #\m))))
+           (w-big (description->wire d-big))
+           (d-bad (describe img (make-exception-with-message (make-throwing-print-rec 1))))
+           (w-bad (description->wire d-bad)))
+      (test-equal "huge-msg exception kind" 'exception (description-kind d-big))
+      (test-assert "huge-msg summary truncated <= 530" (<= (string-length (description-summary d-big)) 530))
+      (test-equal "huge-msg wire roundtrips" w-big (wire-roundtrip w-big))
+      (test-equal "throwing-msg exception kind" 'exception (description-kind d-bad))
+      (test-assert "throwing-msg falls back to #<unprintable>"
+                   (string-contains (description-summary d-bad) "#<unprintable>"))
+      (test-equal "throwing-msg wire roundtrips" w-bad (wire-roundtrip w-bad)))
+    ;; <record-type> guard (avoids Guile 3.0.11 (exception? <record-type>) bug)
+    (let ((d-rtd (describe img <eval-error>)))
+      (test-equal "record-type <eval-error> kind" 'record-type (description-kind d-rtd)))
 
-    ;; 2. Path traversal in find-source rejected & non-regular / oversized files rejected
-    (let ((r-trav (find-source img '(.. .. etc passwd))))
-      (test-assert "traversal module rejected" (err? r-trav))
-      (test-equal "traversal errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-trav))))
-    (let ((r-dir (source-loc-excerpt (make-source-loc "/tmp" #:resolved-path "/tmp"))))
-      (test-assert "directory excerpt rejected" (err? r-dir))
-      (test-equal "directory excerpt errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-dir))))
-    ;; Oversized file (> 2 MiB) returns GM_EFBIG
-    (let* ((tmp-dir (make-temp-dir "gm-inspect-big"))
-           (big-path (string-append tmp-dir "/big.scm")))
+    ;; 2. Path traversal (PROBE-6, CWD isolation, relative .. filename),
+    ;;    non-regular files (FIFO, /dev/zero, dir), bounded reads & excerpt span cap
+    (let* ((tmp-dir (make-temp-dir "gm-inspect-trav"))
+           (sub-dir (string-append tmp-dir "/sub"))
+           (secret-path (string-append tmp-dir "/secret.scm"))
+           (cwdonly-path (string-append tmp-dir "/cwdonly.scm"))
+           (fifo-path (string-append tmp-dir "/pipe.fifo"))
+           (small-path (string-append tmp-dir "/small.scm"))
+           (big-path (string-append tmp-dir "/big.scm"))
+           (lines500-path (string-append tmp-dir "/lines500.scm"))
+           (old-lp %load-path)
+           (old-cwd (getcwd)))
+      (mkdir sub-dir #o700)
       (with-exception-handler
-        (lambda (ex) (rm-rf-temp! tmp-dir) (raise-exception ex))
+        (lambda (ex)
+          (chdir old-cwd)
+          (set! %load-path old-lp)
+          (rm-rf-temp! tmp-dir)
+          (raise-exception ex))
         (lambda ()
-          (call-with-output-file big-path
+          (write-text-file secret-path ";; TOP SECRET TOKEN 9999\n")
+          (write-text-file cwdonly-path ";; CWD ONLY 8888\n")
+          (write-text-file small-path "(+ 1 2)\n")
+          (mknod fifo-path 'fifo #o600 0)
+          (let ((p (open-file big-path "wb")))
+            (truncate-file p (+ (* 2 1024 1024) 65536))
+            (close-port p))
+          (call-with-output-file lines500-path
             (lambda (p)
-              (let ((chunk (make-string 65536 #\a)))
-                (do ((i 0 (+ i 1))) ((>= i 34))
-                  (display chunk p)))))
-          (let ((r-big (source-loc-excerpt (make-source-loc big-path #:resolved-path big-path))))
-            (test-assert "oversized source rejected" (err? r-big))
-            (test-equal "oversized errno EFBIG" GM_EFBIG (kernel-error-errno (err-error r-big)))))
+              (do ((i 1 (+ i 1))) ((> i 500))
+                (format p ";; line ~a~%" i))))
+
+          ;; PROBE-6: %load-path restricted to sub-dir; reject all traversal & invalid module segments
+          (set! %load-path (list sub-dir))
+          (for-each
+           (lambda (pair)
+             (let* ((label (car pair))
+                    (bad-mod (cdr pair))
+                    (res (find-source img bad-mod)))
+               (test-assert (string-append "find-source traversal refused: " label) (err? res))
+               (test-equal (string-append "find-source traversal EINVAL: " label)
+                           GM_EINVAL (kernel-error-errno (err-error res)))))
+           (list (cons "parent .." (list (string->symbol "..") 'secret))
+                 (cons "multi .." '(.. .. etc passwd))
+                 (cons "interior .." (list 'sub (string->symbol "..") 'secret))
+                 (cons "dot ." (list (string->symbol ".") 'secret))
+                 (cons "empty" (list (string->symbol "") 'secret))
+                 (cons "relative slash" (list (string->symbol "../secret")))
+                 (cons "absolute slash" (list (string->symbol "/etc/passwd")))
+                 (cons "embedded NUL" (list (string->symbol "foo\x00bar")))))
+
+          ;; Gap 1A: module source resolution is strictly %load-path (never CWD fallback)
+          (chdir tmp-dir)
+          (let ((r-cwd (find-source img '(cwdonly))))
+            (test-assert "find-source ignores CWD-only module" (err? r-cwd))
+            (test-equal "find-source CWD-only errno ENOENT"
+                        GM_ENOENT (kernel-error-errno (err-error r-cwd))))
+          (let* ((m-cwd (resolve-module '(cwdonly)))
+                 (dm (describe-module img m-cwd)))
+            (test-assert "describe-module CWD-only ok" (ok? dm))
+            (test-equal "describe-module does not attach CWD-only source"
+                        #f (description-source (ok-value dm))))
+
+          ;; Gap 1B: relative .. filenames (via eval #:filename or make-source-loc) refused
+          (chdir sub-dir)
+          (let* ((m-evil (make-fresh-user-module))
+                 (_ (image-eval-region img "(define (evil-fn) 1)"
+                                       #:module m-evil
+                                       #:filename "../secret.scm"))
+                 (fl (find-source img 'evil-fn #:module m-evil))
+                 (ml (make-source-loc "../secret.scm")))
+            (test-assert "evil-fn find-source ok" (ok? fl))
+            (test-equal "evil-fn resolved-path is #f (.. blocked)"
+                        #f (source-loc-resolved-path (ok-value fl)))
+            (let ((ex1 (source-loc-excerpt (ok-value fl)))
+                  (ex2 (source-loc-excerpt ml)))
+              (test-equal "make-source-loc ../secret.scm resolved-path is #f"
+                          #f (source-loc-resolved-path ml))
+              (test-assert "evil-fn excerpt refused" (err? ex1))
+              (test-equal "evil-fn excerpt errno ENOENT"
+                          GM_ENOENT (kernel-error-errno (err-error ex1)))
+              (test-assert "make-source-loc ../secret.scm excerpt refused" (err? ex2))
+              (test-equal "make-source-loc ../secret.scm errno ENOENT"
+                          GM_ENOENT (kernel-error-errno (err-error ex2)))))
+
+          ;; Non-regular files (real FIFO, /dev/zero, directory) rejected promptly with GM_EINVAL
+          (let ((r-fifo (source-loc-excerpt (make-source-loc fifo-path #:resolved-path fifo-path)))
+                (r-zero (source-loc-excerpt (make-source-loc "/dev/zero" #:resolved-path "/dev/zero")))
+                (r-dir (source-loc-excerpt (make-source-loc tmp-dir #:resolved-path tmp-dir))))
+            (test-assert "FIFO excerpt rejected without hanging" (err? r-fifo))
+            (test-equal "FIFO excerpt errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-fifo)))
+            (test-assert "/dev/zero excerpt rejected" (err? r-zero))
+            (test-equal "/dev/zero excerpt errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-zero)))
+            (test-assert "directory excerpt rejected" (err? r-dir))
+            (test-equal "directory excerpt errno EINVAL" GM_EINVAL (kernel-error-errno (err-error r-dir))))
+
+          ;; Bounded reads: > 2 MiB sparse, exact/over #:max-bytes, invalid #:max-bytes, /proc/self/stat
+          (let ((r-big (source-loc-excerpt (make-source-loc big-path #:resolved-path big-path)))
+                (r-eq (source-loc-excerpt (make-source-loc small-path #:resolved-path small-path) #:max-bytes 8))
+                (r-gt (source-loc-excerpt (make-source-loc small-path #:resolved-path small-path) #:max-bytes 7)))
+            (test-assert "oversized sparse source rejected" (err? r-big))
+            (test-equal "oversized sparse errno EFBIG" GM_EFBIG (kernel-error-errno (err-error r-big)))
+            (test-assert "exact max-bytes excerpt ok" (ok? r-eq))
+            (test-assert "1 byte over max-bytes excerpt rejected" (err? r-gt))
+            (test-equal "1 byte over max-bytes errno EFBIG" GM_EFBIG (kernel-error-errno (err-error r-gt))))
+          (test-assert "source-loc-excerpt rejects max-bytes 0"
+                       (raises-assertion?
+                        (lambda () (source-loc-excerpt (make-source-loc small-path #:resolved-path small-path) #:max-bytes 0))))
+          (test-assert "source-loc-excerpt rejects bignum max-bytes"
+                       (raises-assertion?
+                        (lambda () (source-loc-excerpt (make-source-loc small-path #:resolved-path small-path) #:max-bytes (expt 10 20)))))
+          (when (file-exists? "/proc/self/stat")
+            (let ((r-proc (source-loc-excerpt (make-source-loc "/proc/self/stat" #:resolved-path "/proc/self/stat")
+                                              #:max-bytes 16)))
+              (test-assert "/proc/self/stat bounded by max-bytes" (err? r-proc))
+              (test-equal "/proc/self/stat errno EFBIG" GM_EFBIG (kernel-error-errno (err-error r-proc)))))
+
+          ;; Excerpt span capping (huge & bignum #:before / #:after capped to 200 each -> 401 lines)
+          (let* ((loc500 (make-source-loc lines500-path #:line 250 #:resolved-path lines500-path))
+                 (ex-huge (source-loc-excerpt loc500 #:before 100000 #:after 100000))
+                 (ex-big (source-loc-excerpt loc500 #:before (expt 10 20) #:after (expt 10 20))))
+            (test-assert "huge before/after excerpt ok" (ok? ex-huge))
+            (test-equal "huge before/after capped at 401 lines" 401 (length (ok-value ex-huge)))
+            (test-equal "huge before/after first line 50" 50 (caar (ok-value ex-huge)))
+            (test-equal "huge before/after last line 450" 450 (car (last (ok-value ex-huge))))
+            (test-assert "bignum before/after excerpt ok" (ok? ex-big))
+            (test-equal "bignum before/after capped at 401 lines" 401 (length (ok-value ex-big)))))
         #:unwind? #t)
+      (chdir old-cwd)
+      (set! %load-path old-lp)
       (rm-rf-temp! tmp-dir))
 
-    ;; 3. Read-only describe-symbol & find-source do not create missing modules
-    (let ((missing '(gm-adv-never-existed-999)))
+    ;; 3. Read-only describe-symbol, find-source, describe-module & apropos never create
+    ;;    missing modules or autoload unloaded modules on %load-path (Inspection #3 / PROBE-4)
+    (let ((missing '(gm-adv-never-existed-999))
+          (nested '(gm-adv-no-parent gm-adv-no-child)))
       (let ((rs (describe-symbol img 'foo #:module missing))
             (rf (find-source img 'foo #:module missing)))
         (test-assert "describe-symbol missing mod err" (err? rs))
         (test-equal "describe-symbol missing mod ENOENT" GM_ENOENT (kernel-error-errno (err-error rs)))
         (test-assert "find-source missing mod err" (err? rf))
         (test-equal "find-source missing mod ENOENT" GM_ENOENT (kernel-error-errno (err-error rf)))
-        (test-equal "missing module was NOT created" #f (resolve-module missing #f #:ensure #f))))
+        (test-equal "missing module was NOT created" #f (resolve-module missing #f #:ensure #f)))
+      ;; Nested nonexistent module creates neither child nor intermediate parent
+      (let ((rs (describe-symbol img 'foo #:module nested))
+            (rf (find-source img 'foo #:module nested))
+            (rm (describe-module img nested))
+            (ra (apropos img "foo" #:module nested)))
+        (test-assert "nested describe-symbol err" (err? rs))
+        (test-equal "nested describe-symbol ENOENT" GM_ENOENT (kernel-error-errno (err-error rs)))
+        (test-assert "nested find-source err" (err? rf))
+        (test-equal "nested find-source ENOENT" GM_ENOENT (kernel-error-errno (err-error rf)))
+        (test-assert "nested describe-module err" (err? rm))
+        (test-equal "nested describe-module ENOENT" GM_ENOENT (kernel-error-errno (err-error rm)))
+        (test-equal "nested apropos empty" '() ra)
+        (test-equal "nested child module NOT created" #f (resolve-module nested #f #:ensure #f))
+        (test-equal "nested parent directory NOT created" #f (resolve-module '(gm-adv-no-parent) #f #:ensure #f))))
+    ;; Unloaded module sitting on %load-path with top-level side effect is NEVER autoloaded
+    (let* ((tmp-dir (make-temp-dir "gm-inspect-noauto"))
+           (mod-file (string-append tmp-dir "/gm-adv-unloaded-sidefx.scm"))
+           (flag-file (string-append tmp-dir "/loaded.flag"))
+           (old-lp %load-path))
+      (with-exception-handler
+        (lambda (ex)
+          (set! %load-path old-lp)
+          (rm-rf-temp! tmp-dir)
+          (raise-exception ex))
+        (lambda ()
+          (write-text-file
+           mod-file
+           (format #f "(define-module (gm-adv-unloaded-sidefx) #:export (boom))\n(call-with-output-file ~s (lambda (p) (display \"LOADED\" p)))\n(define boom 42)\n"
+                   flag-file))
+          (set! %load-path (cons tmp-dir old-lp))
+          (test-equal "unloaded sidefx module absent before"
+                      #f (resolve-module '(gm-adv-unloaded-sidefx) #f #:ensure #f))
+          (let ((rs (describe-symbol img 'boom #:module '(gm-adv-unloaded-sidefx)))
+                (rf (find-source img 'boom #:module '(gm-adv-unloaded-sidefx)))
+                (rm (describe-module img '(gm-adv-unloaded-sidefx)))
+                (ra (apropos img "boom" #:module '(gm-adv-unloaded-sidefx))))
+            (test-assert "describe-symbol unloaded module err" (err? rs))
+            (test-equal "describe-symbol unloaded ENOENT" GM_ENOENT (kernel-error-errno (err-error rs)))
+            (test-assert "find-source unloaded module err" (err? rf))
+            (test-equal "find-source unloaded ENOENT" GM_ENOENT (kernel-error-errno (err-error rf)))
+            (test-assert "describe-module unloaded module err" (err? rm))
+            (test-equal "describe-module unloaded ENOENT" GM_ENOENT (kernel-error-errno (err-error rm)))
+            (test-equal "apropos unloaded module empty" '() ra)
+            (test-equal "unloaded sidefx module still absent after"
+                        #f (resolve-module '(gm-adv-unloaded-sidefx) #f #:ensure #f))
+            (test-assert "unloaded sidefx top-level NEVER executed" (not (file-exists? flag-file)))))
+        #:unwind? #t)
+      (set! %load-path old-lp)
+      (rm-rf-temp! tmp-dir))
 
-    ;; 4. Hostile hash-table keys & description->wire DAG/bytevector/printer hardening
-    (let ((ht (make-hash-table 8)))
-      (hash-set! ht (make-string 50000 #\k) 1)
+    ;; 4. Hostile hash-table keys & description->wire / format-description hardening (Inspection #4)
+    (let* ((ht (make-hash-table 16))
+           (big (expt 10 100000))
+           (cyc-list (list 'cyc))
+           (cyc-vec (vector 'v #f)))
+      (set-cdr! cyc-list cyc-list)
+      (vector-set! cyc-vec 1 cyc-vec)
+      (hash-set! ht (make-string 200000 #\k) 1)
       (hash-set! ht (make-throwing-print-rec 9) 2)
+      (hash-set! ht big 3)
+      (hash-set! ht (list 'nested big) 4)
+      (hash-set! ht (make-bytevector 100000 65) 5)
+      (hashq-set! ht cyc-list 6)
+      (hashq-set! ht cyc-vec 7)
       (let* ((d (describe img ht))
-             (w (description->wire d)))
+             (w (description->wire d))
+             (txt (format-description d)))
         (test-equal "hostile ht described" 'hash-table (description-kind d))
+        (test-equal "hostile ht has all 7 entries" 7 (length (description-slots d)))
         (test-assert "hostile ht slot labels bounded"
                      (every (lambda (s) (<= (string-length (car s)) 90))
                             (description-slots d)))
+        (test-assert "hostile ht bignum key scrubbed"
+                     (any (lambda (s) (and (string-contains (car s) "#<bignum") #t))
+                          (description-slots d)))
+        (test-assert "hostile ht format-description bounded" (< (string-length txt) 8192))
         (test-equal "hostile ht wire roundtrips" w (wire-roundtrip w))))
 
-    ;; DAG blowup + huge bytevector + huge string in meta bounded in description->wire
+    ;; PROBE-8 & Bombs 4A/4B/4C: DAG + 200x16KB quotes + 300KB bv + 200KB doc + bignums + 100KB sym + 500 slots + throwing sig/mod
     (let* ((dag (let loop ((i 0) (node '(leaf)))
                   (if (>= i 22) node (loop (+ i 1) (cons node node)))))
+           (q16k (make-string 16384 #\"))
+           (qlist (let lp ((i 0) (acc '()))
+                    (if (>= i 200) acc (lp (+ i 1) (cons (cons i q16k) acc)))))
+           (big (expt 10 50000))
+           (rat (/ big 3))
+           (huge-sym (string->symbol (make-string 100000 #\s)))
+           (sref (image-register-object! img 'slot-val))
+           (many-slots (cons (cons (make-string 50000 #\l) sref)
+                             (let lp ((i 0) (acc '()))
+                               (if (>= i 499) acc (lp (+ i 1) (cons (cons i sref) acc))))))
            (d (make-description 'custom (make-string 4000 #\s)
-                                #:doc (make-string 40000 #\d)
-                                #:meta `((dag . ,dag)
+                                #:doc (make-string 200000 #\d)
+                                #:signature (make-throwing-print-rec 2)
+                                #:module-name (make-throwing-print-rec 3)
+                                #:slots many-slots
+                                #:meta `((big . ,big)
+                                         (rat . ,rat)
+                                         (huge-sym . ,huge-sym)
+                                         (badrec . ,(make-throwing-print-rec 1))
                                          (bv . ,(make-bytevector 300000 1))
                                          (bigstr . ,(make-string 50000 #\z))
-                                         (badrec . ,(make-throwing-print-rec 1)))))
+                                         (quotes . ,qlist)
+                                         (dag . ,dag))))
            (w (description->wire d))
-           (ws (call-with-output-string (lambda (p) (write w p)))))
-      (test-assert "wire output bounded despite DAG + 300KB bv"
-                   (< (string-length ws) 100000))
-      (test-equal "hostile wire roundtrips" w (wire-roundtrip w)))
+           (txt (format-description d))
+           (ws (call-with-output-string (lambda (p) (write w p))))
+           (wmeta (assq-ref w 'meta))
+           (wbig (assq-ref wmeta 'big))
+           (wrat (assq-ref wmeta 'rat))
+           (wsym (assq-ref wmeta 'huge-sym))
+           (enc (encode-rpc-frame (make-rpc-response-ok 1 `((description . ,w) (text . ,txt))))))
+      (test-assert "wire output bounded < 512 KiB despite 200x16KB quotes + DAG + 300KB bv"
+                   (< (string-length ws) 524288))
+      (test-equal "wire slots capped at 128" 128 (length (assq-ref w 'slots)))
+      (test-assert "wire bignum scrubbed to string"
+                   (and (string? wbig) (string-contains wbig "#<bignum") #t))
+      (test-equal "wire huge rational scrubbed" "#<big-rational>" wrat)
+      (test-assert "wire huge symbol bounded to string"
+                   (and (string? wsym) (<= (string-length wsym) 16400)))
+      (test-assert "format-description handles throwing sig/mod & 200KB doc (< 64 KiB)"
+                   (and (string? txt) (< (string-length txt) 65536)))
+      (test-equal "hostile wire roundtrips" w (wire-roundtrip w))
+      (test-assert "combined description->wire + format-description encodes under 4 MiB RPC cap"
+                   (ok? enc)))
 
-    ;; 5. Small object-limit: inspect-slot & inspect-path never self-evict
+    ;; apropos doc-line bounded even for a 100 KB single-line docstring
+    (let ((dmod (make-fresh-user-module))
+          (long-doc (make-string 100000 #\d)))
+      (module-define! dmod 'gm-adv-hugedoc-fn (lambda () #t))
+      (set-procedure-property! (module-ref dmod 'gm-adv-hugedoc-fn) 'documentation long-doc)
+      (let* ((hits (apropos img "gm-adv-hugedoc-fn" #:module dmod))
+             (h (car hits))
+             (hw (apropos-hit->wire h))
+             (htxt (format-apropos-hits hits)))
+        (test-assert "apropos long doc-line bounded <= 520"
+                     (<= (string-length (apropos-hit-doc-line h)) 520))
+        (test-assert "apropos wire doc-line bounded <= 520"
+                     (<= (string-length (assq-ref hw 'doc-line)) 520))
+        (test-assert "format-apropos-hits bounded <= 1024"
+                     (<= (string-length htxt) 1024))))
+
+    ;; 5. Small object-limit: inspect-slot & inspect-path never self-evict (Inspection #5 + Low Notes)
     (let* ((small-img (make-live-image #:object-limit 16))
            (ref (image-register-object! small-img (iota 32)))
            (id (object-ref-id ref))
@@ -656,8 +876,58 @@
       (test-equal "small-limit inspect-slot 0 value" "number: 0" (description-summary (ok-value s0)))
       (test-assert "small-limit inspect-slot 20 ok" (ok? s20))
       (test-equal "small-limit inspect-slot 20 value" "number: 20" (description-summary (ok-value s20))))
+    (let ((tiny-img (make-live-image #:object-limit 4)))
+      ;; <eval-error> (5 slots > limit 4) & <eval-outcome> (4 slots) drill without self-eviction
+      (let* ((ev-err (image-eval-region tiny-img "(+ 1 \"bad\")" #:module (make-fresh-user-module)))
+             (eid (object-ref-id (image-register-object! tiny-img (err-error ev-err))))
+             (s-ex (inspect-slot tiny-img eid 'exception))
+             (s-fr (inspect-path tiny-img eid '(frames)))
+             (ev-ok (image-eval-region tiny-img "(+ 2 3)" #:module (make-fresh-user-module)))
+             (oid (object-ref-id (image-register-object! tiny-img (ok-value ev-ok))))
+             (s-vals (inspect-slot tiny-img oid 'values)))
+        (test-assert "tiny-limit eval-error 'exception ok" (ok? s-ex))
+        (test-equal "tiny-limit eval-error 'exception kind" 'exception (description-kind (ok-value s-ex)))
+        (test-assert "tiny-limit eval-error '(frames) ok" (ok? s-fr))
+        (test-assert "tiny-limit eval-outcome 'values ok" (ok? s-vals)))
+      ;; 10-entry hash-table in limit-4 image: positional, sym, str, direct integer key 42 & "42"
+      (let ((ht (make-hash-table 16)))
+        (hash-set! ht 'sym-k 111)
+        (hash-set! ht "str-k" 222)
+        (hashv-set! ht 42 999)
+        (do ((i 0 (+ i 1))) ((>= i 7))
+          (hash-set! ht (string-append "pad-" (number->string i)) i))
+        (let* ((htid1 (object-ref-id (image-register-object! tiny-img ht)))
+               (s-pos (inspect-slot tiny-img htid1 0))
+               (s-sym (inspect-slot tiny-img htid1 'sym-k))
+               (s-str (inspect-slot tiny-img htid1 "str-k"))
+               ;; Re-register ht after 3 results in a 4-entry FIFO so htid2 stays live
+               (htid2 (object-ref-id (image-register-object! tiny-img ht)))
+               (s-int (inspect-slot tiny-img htid2 42))
+               (s-istr (inspect-slot tiny-img htid2 "42")))
+          (test-assert "tiny-limit ht positional slot 0 ok" (ok? s-pos))
+          (test-assert "tiny-limit ht sym key ok" (ok? s-sym))
+          (test-equal "tiny-limit ht sym key value" "number: 111" (description-summary (ok-value s-sym)))
+          (test-assert "tiny-limit ht str key ok" (ok? s-str))
+          (test-equal "tiny-limit ht str key value" "number: 222" (description-summary (ok-value s-str)))
+          (test-assert "tiny-limit ht direct integer key 42 ok" (ok? s-int))
+          (test-equal "tiny-limit ht integer key 42 value" "number: 999" (description-summary (ok-value s-int)))
+          (test-assert "tiny-limit ht stringified integer key \"42\" ok" (ok? s-istr))
+          (test-equal "tiny-limit ht stringified \"42\" value" "number: 999" (description-summary (ok-value s-istr)))))
+      ;; Compiled closure free variable & module export direct drill-down in limit-4 image
+      (let* ((ev-cap (image-eval-region
+                      tiny-img
+                      "(define (gm-mk-cap x) (lambda () x))\n(gm-mk-cap 777)\n"
+                      #:module (make-fresh-user-module)))
+             (cid (object-ref-id (car (eval-outcome-value-refs (ok-value ev-cap)))))
+             (s-free (inspect-slot tiny-img cid 'free-0))
+             (mid (object-ref-id (image-register-object! tiny-img (resolve-module '(guixmacs result)))))
+             (s-mod (inspect-slot tiny-img mid 'result-map)))
+        (test-assert "tiny-limit closure free-0 ok" (ok? s-free))
+        (test-equal "tiny-limit closure free-0 value" "number: 777" (description-summary (ok-value s-free)))
+        (test-assert "tiny-limit module export 'result-map ok" (ok? s-mod))
+        (test-equal "tiny-limit module export 'result-map kind" 'procedure (description-kind (ok-value s-mod)))))
 
-    ;; 6. Single object registration & describe-image recent-objects excludes self
+    ;; 6. Single object registration, describe-object ID reuse & describe-image recent-objects (Inspection #6)
     (let* ((fresh-img (make-live-image))
            (_ (image-register-object! fresh-img 'sentinel-obj))
            (d-img (describe-image fresh-img))
@@ -670,8 +940,34 @@
            (id1 (object-ref-id (description-object-ref d1)))
            (sid1 (object-ref-id (cdr (assq 'value (description-slots d1))))))
       (test-equal "ok inner registered exactly once (id+1)" (+ id1 1) sid1))
+    ;; Exact PROBE-2 & describe-object ID reuse
+    (let* ((img-p2 (make-live-image))
+           (d1 (describe img-p2 close-fd!))
+           (d2 (describe img-p2 (ok 42)))
+           (id1 (object-ref-id (description-object-ref d1)))
+           (id2 (object-ref-id (description-object-ref d2)))
+           (sid2 (object-ref-id (cdr (assq 'value (description-slots d2))))))
+      (test-equal "PROBE-2 close-fd! id is 1" 1 id1)
+      (test-equal "PROBE-2 (ok 42) id is 2" 2 id2)
+      (test-equal "PROBE-2 inner 42 id is 3" 3 sid2)
+      (test-equal "PROBE-2 total registered objects is 3 (not 5)" 3 (length (image-recent-objects img-p2 100)))
+      ;; Repeated describe-object on id=1 reuses id=1 with 0 new allocations
+      (let ((r-a (describe-object img-p2 1))
+            (r-b (describe-object img-p2 1))
+            (r-c (describe-object img-p2 1)))
+        (test-assert "describe-object 1 ok" (and (ok? r-a) (ok? r-b) (ok? r-c)))
+        (test-equal "describe-object reuses exact id 1 (call 1)" 1 (object-ref-id (description-object-ref (ok-value r-a))))
+        (test-equal "describe-object reuses exact id 1 (call 3)" 1 (object-ref-id (description-object-ref (ok-value r-c))))
+        (test-equal "repeated describe-object allocates 0 new IDs" 3 (length (image-recent-objects img-p2 100))))
+      ;; Direct image-object-entry check
+      (let ((e-ok (image-object-entry img-p2 1))
+            (e-miss (image-object-entry img-p2 9999)))
+        (test-assert "image-object-entry 1 ok" (ok? e-ok))
+        (test-equal "image-object-entry 1 ref id" 1 (object-ref-id (cdr (ok-value e-ok))))
+        (test-assert "image-object-entry 9999 is err ENOENT"
+                     (and (err? e-miss) (= (kernel-error-errno (err-error e-miss)) GM_ENOENT)))))
 
-    ;; 7. apropos finds #:re-export symbols when exported-only? #f
+    ;; 7. apropos finds #:re-export symbols when exported-only? #f & searches macro docstrings (Inspection #7)
     (let ((reexp-mod (make-fresh-user-module)))
       (image-eval-region
        img
@@ -680,29 +976,84 @@
       (let ((hits (apropos img "ok" #:module '(gm-adv-reexp-test) #:exported-only? #f)))
         (test-assert "apropos finds re-exported ok when exported-only? #f"
                      (any (lambda (h) (eq? (apropos-hit-symbol h) 'ok)) hits))))
+    ;; Exact PROBE-5 on (guixmacs utf8) re-export of raise-assertion-error
+    (let ((h-exp (apropos img "raise-assertion-error" #:module '(guixmacs utf8) #:exported-only? #t))
+          (h-all (apropos img "raise-assertion-error" #:module '(guixmacs utf8) #:exported-only? #f)))
+      (test-assert "PROBE-5 exported-only #t finds raise-assertion-error" (pair? h-exp))
+      (test-assert "PROBE-5 exported-only #f >= exported-only #t" (>= (length h-all) (length h-exp)))
+      (test-assert "PROBE-5 re-exported hit marked exported? #t"
+                   (any (lambda (h) (and (eq? (apropos-hit-symbol h) 'raise-assertion-error)
+                                         (apropos-hit-exported? h)))
+                        h-all)))
+    ;; Macro transformer docstring search
+    (let ((mmod (make-fresh-user-module)))
+      (image-eval-region
+       img
+       "(define-syntax gm-adv-doc-mac (lambda (stx) stx))"
+       #:module mmod)
+      (set-procedure-property! (macro-transformer (module-ref mmod 'gm-adv-doc-mac))
+                               'documentation "unique-macro-needle-777")
+      (let ((h-with (apropos img "unique-macro-needle-777" #:module mmod #:include-docs? #t))
+            (h-without (apropos img "unique-macro-needle-777" #:module mmod #:include-docs? #f)))
+        (test-assert "apropos matches macro docstring when include-docs? #t"
+                     (any (lambda (h) (and (eq? (apropos-hit-symbol h) 'gm-adv-doc-mac)
+                                           (eq? (apropos-hit-kind h) 'macro)))
+                          h-with))
+        (test-equal "apropos skips macro docstring when include-docs? #f" '() h-without)))
 
-    ;; 8. Throwing custom describer falls back cleanly & make-description validates slots
+    ;; 8. Custom describer isolation (throw, non-description, throwing pred) & make-description validation (Inspection #8)
     (test-assert "make-description rejects malformed slots"
                  (raises-assertion?
                   (lambda () (make-description 'bad "bad" #:slots '((x . not-an-object-ref))))))
+    (test-assert "make-description rejects negative slot label"
+                 (raises-assertion?
+                  (lambda () (make-description 'bad "bad" #:slots (list (cons -1 (image-register-object! img 1)))))))
+    (test-assert "make-description rejects non-string #:doc"
+                 (raises-assertion?
+                  (lambda () (make-description 'bad "bad" #:doc 123))))
+    (let ((weird-fn (lambda (x) x)))
+      (set-procedure-property! weird-fn 'documentation 12345)
+      (let ((dw (describe img weird-fn)))
+        (test-equal "proc with non-string documentation describes cleanly" 'procedure (description-kind dw))
+        (test-equal "proc non-string documentation ignored as #f" #f (description-doc dw))))
     (register-describer!
      'test:throwing-describer sample-box?
      (lambda (_img _val _ref) (error "custom describer exploded"))
      #:priority 999)
+    (register-describer!
+     'test:bad-return-describer sample-box?
+     (lambda (_img _val _ref) 'not-a-description)
+     #:priority 998)
+    (register-describer!
+     'test:throwing-pred-describer
+     (lambda (_v) (error "pred boom"))
+     (lambda (_img _val _ref) (make-description 'never "never"))
+     #:priority 1000)
     (let ((d (describe img (make-sample-box "safe" 3))))
       (unregister-describer! 'test:throwing-describer)
-      (test-equal "throwing describer falls back to record" 'record (description-kind d)))
+      (unregister-describer! 'test:bad-return-describer)
+      (unregister-describer! 'test:throwing-pred-describer)
+      (test-equal "throwing/non-desc/throwing-pred describers fall back to record"
+                  'record (description-kind d)))
 
-    ;; 9. describe-symbol reports exported? #t on #:prefix imports
+    ;; 9. describe-symbol reports exported? #t on #:prefix & renamed #:select imports (Inspection #9)
     (let ((pmod (make-fresh-user-module)))
       (image-eval-region
        img
-       "(use-modules ((guixmacs result) #:prefix res:))"
+       "(use-modules ((guixmacs result) #:prefix res:) ((guixmacs result) #:select ((ok . renamed-ok))))"
        #:module pmod)
-      (let ((r (describe-symbol img 'res:ok #:module pmod)))
+      (let ((r (describe-symbol img 'res:ok #:module pmod))
+            (rr (describe-symbol img 'renamed-ok #:module pmod)))
         (test-assert "prefixed import describe-symbol ok" (ok? r))
         (test-equal "prefixed import exported? #t"
-                    #t (assq-ref (description-meta (ok-value r)) 'exported?))))
+                    #t (assq-ref (description-meta (ok-value r)) 'exported?))
+        (test-assert "renamed import describe-symbol ok" (ok? rr))
+        (test-equal "renamed import binding-scope is imported"
+                    'imported (assq-ref (description-meta (ok-value rr)) 'binding-scope))
+        (test-equal "renamed import exported? #t"
+                    #t (assq-ref (description-meta (ok-value rr)) 'exported?))
+        (test-equal "renamed import module-name is (guixmacs result)"
+                    '(guixmacs result) (description-module-name (ok-value rr)))))
 
     ;; 10. describe on interrupted vs completed <eval-handle>
     (run-fibers
@@ -735,8 +1086,4 @@
 ;;; Exit with explicit status
 ;;; ============================================================================
 
-(let* ((runner (test-runner-current))
-       (fails (+ (test-runner-fail-count runner)
-                 (test-runner-xpass-count runner))))
-  (test-end "guixmacs-inspect")
-  (exit (if (= fails 0) 0 1)))
+(finish-test-suite! "guixmacs-inspect")

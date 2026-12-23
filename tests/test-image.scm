@@ -21,75 +21,11 @@
              (fibers operations)
              ((fibers timers) #:select (sleep-operation)))
 
-;;; --- Clean SRFI-64 runner (no *.log files in CWD, explicit exit status) ---
-
-(define (make-clean-runner)
-  (let ((r (test-runner-null)))
-    (test-runner-on-group-begin!
-     r
-     (lambda (_runner suite-name _count)
-       (format #t "[GROUP] ~a~%" suite-name)))
-    (test-runner-on-test-end!
-     r
-     (lambda (runner)
-       (let ((kind (test-result-kind runner)))
-         (when (memq kind '(fail xpass))
-           (format (current-error-port)
-                   "[~a] ~a: ~s~%"
-                   (string-upcase (symbol->string kind))
-                   (test-runner-test-name runner)
-                   (test-result-alist runner))))))
-    (test-runner-on-final!
-     r
-     (lambda (runner)
-       (format #t "SRFI-64 summary: ~a passed, ~a failed, ~a xpass, ~a skipped~%"
-               (test-runner-pass-count runner)
-               (test-runner-fail-count runner)
-               (test-runner-xpass-count runner)
-               (test-runner-skip-count runner))))
-    r))
-
-(test-runner-factory make-clean-runner)
+(primitive-load
+ (string-append (dirname (or (current-filename) "tests/test-image.scm"))
+                "/test-support.scm"))
 
 ;;; --- Helpers ---
-
-(define (raises-assertion? thunk)
-  (with-exception-handler
-    (lambda (ex)
-      (and (error? ex)
-           (assertion-failure? ex)
-           (exception-with-message? ex)))
-    (lambda ()
-      (thunk)
-      #f)
-    #:unwind? #t))
-
-(define (make-temp-dir prefix)
-  (let ((dir (format #f "/tmp/~a-~a-~a" prefix (getpid) (monotonic-ns))))
-    (mkdir dir #o700)
-    dir))
-
-(define (rm-rf-temp! path)
-  (when (file-exists? path)
-    (let ((st (false-if-exception (lstat path))))
-      (when st
-        (if (eq? (stat:type st) 'directory)
-            (let ((d (opendir path)))
-              (let loop ()
-                (let ((entry (readdir d)))
-                  (unless (eof-object? entry)
-                    (unless (or (string=? entry ".") (string=? entry ".."))
-                      (rm-rf-temp! (string-append path "/" entry)))
-                    (loop))))
-              (closedir d)
-              (false-if-exception (rmdir path)))
-            (false-if-exception (delete-file path)))))))
-
-(define (write-text-file path content)
-  (call-with-output-file path
-    (lambda (p)
-      (set-port-encoding! p "UTF-8")
-      (display content p))))
 
 (define (source-file-line-col src)
   (cond
@@ -661,13 +597,15 @@
      ;; 1e. Nested synchronous image-eval-region inside interrupted async eval cleans up outer ports
      (let* ((img-nest (make-live-image))
             (m (make-fresh-user-module))
-            (res-box (list #f)))
+            (res-box (list #f))
+            (nest-sink (open-output-string)))
        (module-define! m 'img-nest img-nest)
        (module-define! m 'res-box res-box)
-       (let ((h (image-eval-async
-                 img-nest
-                 "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions) (guixmacs image))\n(spawn-fiber (lambda () (sleep 0.04) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"nested-bg-out\") 'ok) #:unwind? #t))))\n(image-eval-region img-nest \"(use-modules (fibers timers)) (sleep 60)\" #:module (make-fresh-user-module))"
-                 #:module m)))
+       (let ((h (parameterize ((current-output-port nest-sink))
+                  (image-eval-async
+                   img-nest
+                   "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions) (guixmacs image))\n(spawn-fiber (lambda () (sleep 0.04) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"nested-bg-out\") 'ok) #:unwind? #t))))\n(image-eval-region img-nest \"(use-modules (fibers timers)) (sleep 60)\" #:module (make-fresh-user-module))"
+                   #:module m))))
          (sleep 0.01)
          (eval-handle-interrupt! h)
          (let ((r (eval-handle-await h)))
@@ -675,7 +613,10 @@
                         (and (err? r) (eq? (eval-error-kind (err-error r)) 'interrupted))))
          (sleep 0.06)
          (test-equal "nested interrupted outer capture port deactivated cleanly"
-                     'ok (car res-box))))
+                     'ok (car res-box))
+         (test-equal "nested interrupted bg output forwarded"
+                     "nested-bg-out" (get-output-string nest-sink))
+         (close-port nest-sink)))
 
      ;; 2. PROBE-E: Cancelled blocking (sleep 60) clears active-evals and marks done?
      (let* ((img-s (make-live-image))
@@ -732,18 +673,97 @@
          (test-assert "delayed finish! interrupted? stays #t" (eval-handle-interrupted? h))
          (test-equal "delayed finish! active-evals stays empty" '() (image-active-evals img-id))))
 
-     ;; 3. Spawned background fiber writing to stdout after eval finishes does not crash
+     ;; 3. PROBE-I: Spawned background fibers writing to stdout/stderr/warnings after eval
+     ;;    finishes (or errors, or async completes, or outer port closes) do not crash and
+     ;;    forward immediately without force-output or newline
      (let* ((img-bg (make-live-image))
             (m (make-fresh-user-module))
-            (res-box (list #f)))
+            (res-box (list #f))
+            (sink-out (open-output-string))
+            (sink-err (open-output-string))
+            (sink-warn (open-output-string)))
        (module-define! m 'res-box res-box)
-       (let ((r (image-eval-region
-                 img-bg
-                 "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions))\n(spawn-fiber (lambda () (sleep 0.02) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"late-bg-output\") 'ok) #:unwind? #t))))\n'spawned"
-                 #:module m)))
-         (test-assert "spawning eval ok" (ok? r)))
+       (let ((r (parameterize ((current-output-port sink-out)
+                               (current-error-port sink-err)
+                               (current-warning-port sink-warn))
+                  (image-eval-region
+                   img-bg
+                   "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions))\n(display \"during-out\")\n(display \"during-err\" (current-error-port))\n(display \"during-warn\" (current-warning-port))\n(spawn-fiber (lambda () (sleep 0.02) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"late-out\") (display \"late-err\" (current-error-port)) (display \"late-warn\" (current-warning-port)) 'ok) #:unwind? #t))))\n'spawned"
+                   #:module m))))
+         (test-assert "spawning eval ok" (ok? r))
+         (test-equal "captured stdout excludes late bg write" "during-out" (eval-outcome-stdout (ok-value r)))
+         (test-equal "captured stderr excludes late bg write" "during-err" (eval-outcome-stderr (ok-value r)))
+         (test-equal "captured warn excludes late bg write" "during-warn" (eval-outcome-warnings (ok-value r))))
        (sleep 0.06)
-       (test-equal "background fiber display succeeded after eval returned" 'ok (car res-box))))
+       (test-equal "background fiber display succeeded after eval returned" 'ok (car res-box))
+       (test-equal "late stdout forwarded immediately without flush" "late-out" (get-output-string sink-out))
+       (test-equal "late stderr forwarded immediately without flush" "late-err" (get-output-string sink-err))
+       (test-equal "late warnings forwarded immediately without flush" "late-warn" (get-output-string sink-warn))
+       (close-port sink-out)
+       (close-port sink-err)
+       (close-port sink-warn))
+
+     ;; 3a. Background fiber spawned before a runtime error still forwards cleanly
+     (let* ((img-bg-err (make-live-image))
+            (m (make-fresh-user-module))
+            (res-box (list #f))
+            (err-sink (open-output-string)))
+       (module-define! m 'res-box res-box)
+       (let ((r (parameterize ((current-output-port err-sink))
+                  (image-eval-region
+                   img-bg-err
+                   "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions))\n(spawn-fiber (lambda () (sleep 0.02) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"after-err-bg\") 'ok) #:unwind? #t))))\n(+ 1 \"boom\")"
+                   #:module m))))
+         (test-assert "spawning eval returned runtime err" (err? r)))
+       (sleep 0.06)
+       (test-equal "bg fiber survived parent runtime error" 'ok (car res-box))
+       (test-equal "bg fiber output forwarded after runtime error" "after-err-bg" (get-output-string err-sink))
+       (close-port err-sink))
+
+     ;; 3a2. Background fiber spawned from image-eval-async forwards cleanly
+     (let* ((img-bg-async (make-live-image))
+            (m (make-fresh-user-module))
+            (res-box (list #f))
+            (async-sink (open-output-string)))
+       (module-define! m 'res-box res-box)
+       (let* ((h (parameterize ((current-output-port async-sink))
+                   (image-eval-async
+                    img-bg-async
+                    "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions))\n(spawn-fiber (lambda () (sleep 0.02) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"after-async-bg\") 'ok) #:unwind? #t))))\n'async-spawned"
+                    #:module m)))
+              (r (eval-handle-await h)))
+         (test-assert "async spawning eval ok" (ok? r)))
+       (sleep 0.06)
+       (test-equal "bg fiber survived async eval completion" 'ok (car res-box))
+       (test-equal "bg fiber output forwarded after async eval" "after-async-bg" (get-output-string async-sink))
+       (close-port async-sink))
+
+     ;; 3a3. Background fiber does not crash even if outer port is closed after eval returns
+     (let* ((img-bg-closed (make-live-image))
+            (m (make-fresh-user-module))
+            (res-box (list #f))
+            (closed-sink (open-output-string)))
+       (module-define! m 'res-box res-box)
+       (let ((r (parameterize ((current-output-port closed-sink))
+                  (image-eval-region
+                   img-bg-closed
+                   "(use-modules ((fibers) #:select (spawn-fiber)) (fibers timers) (ice-9 exceptions))\n(spawn-fiber (lambda () (sleep 0.03) (set-car! res-box (with-exception-handler (lambda (ex) (cons 'crashed ex)) (lambda () (display \"after-outer-closed\") 'ok) #:unwind? #t))))\n'spawned"
+                   #:module m))))
+         (test-assert "closed-outer spawning eval ok" (ok? r)))
+       (close-port closed-sink)
+       (sleep 0.06)
+       (test-equal "bg fiber survived closed outer port" 'ok (car res-box)))
+
+     ;; 3a4. Capture port remains UTF-8 safe even under ISO-8859-1 %default-port-encoding
+     (let ((r (with-fluid* %default-port-encoding "ISO-8859-1"
+                (lambda ()
+                  (image-eval-region (make-live-image)
+                                     "(display (make-string 2 #\\x1F600)) 'ok"
+                                     #:module (make-fresh-user-module))))))
+       (test-assert "ISO-8859-1 default encoding still captures UTF-8 emoji ok" (ok? r))
+       (test-equal "ISO-8859-1 captured emoji exact"
+                   (make-string 2 #\x1F600)
+                   (eval-outcome-stdout (ok-value r)))))
    #:parallelism 1 #:hz 100 #:drain? #f)
 
   ;; 3b. Parallelism=2 cancellation probes (PROBE-D, non-coop CPU cessation, coop grace-exceeded preemption)
@@ -929,19 +949,103 @@
     (test-assert "image-reload-module! rejects max-output-bytes 0"
                  (raises-assertion? (lambda () (image-reload-module! img '(guile-user) #:max-output-bytes 0))))
 
-    ;; 5. Stack frames strip internal guixmacs/image.scm & boot-9.scm frames
-    (let ((r (image-eval-region img "(define (u-boom x) (+ x \"bad\"))\n(u-boom 1)\n"
-                                #:module (make-fresh-user-module)
-                                #:filename "user-only.scm")))
-      (test-assert "u-boom is err" (err? r))
-      (let ((frames (eval-error-frames (err-error r))))
-        (test-assert "no leaked guixmacs/image.scm frames"
-                     (not (any (lambda (fr)
-                                 (and (string? (stack-frame-filename fr))
-                                      (string-suffix? "guixmacs/image.scm" (stack-frame-filename fr))))
-                               frames)))))
+    ;; 5. Stack frames strip internal guixmacs/image.scm, boot-9.scm & eval.scm frames
+    ;;    and bound object-table registration per error (Finding #7)
+    (let ((internal-leaked-frame?
+           (lambda (fr)
+             (let ((f (stack-frame-filename fr)))
+               (and (string? f)
+                    (or (string-suffix? "guixmacs/image.scm" f)
+                        (string-suffix? "ice-9/boot-9.scm" f)
+                        (string-suffix? "ice-9/eval.scm" f)))))))
+      ;; Existing u-boom user frame check
+      (let ((r (image-eval-region img "(define (u-boom x) (+ x \"bad\"))\n(u-boom 1)\n"
+                                  #:module (make-fresh-user-module)
+                                  #:filename "user-only.scm")))
+        (test-assert "u-boom is err" (err? r))
+        (let ((frames (eval-error-frames (err-error r))))
+          (test-assert "no leaked internal frames in u-boom"
+                       (not (any internal-leaked-frame? frames)))))
 
-    ;; 6. abort-to-prompt across image-eval-region restores current-module
+      ;; PROBE-A: 1-line unbound variable error leaks zero frames and zero objects
+      (let* ((img-a (make-live-image))
+             (ra (image-eval-region img-a "(+ c 1)"
+                                    #:module (make-fresh-user-module)
+                                    #:filename "probe-a.scm")))
+        (test-assert "probe-a is err" (err? ra))
+        (test-assert "probe-a has no leaked internal frames"
+                     (not (any internal-leaked-frame? (eval-error-frames (err-error ra)))))
+        (test-equal "probe-a registers zero objects" '() (image-recent-objects img-a 100)))
+
+      ;; Compile error leaks zero compiler frames and zero objects
+      (let* ((img-c (make-live-image))
+             (rc (image-eval-region img-c "(let ((x)) x)"
+                                    #:module (make-fresh-user-module)
+                                    #:filename "compile-err.scm")))
+        (test-assert "compile-err is err" (err? rc))
+        (test-equal "compile-err kind" 'compile-error (eval-error-kind (err-error rc)))
+        (test-equal "compile-err has empty frames" '() (eval-error-frames (err-error rc)))
+        (test-equal "compile-err registers zero objects" '() (image-recent-objects img-c 100)))
+
+      ;; Tail-call runtime errors leak zero internal frames
+      (let ((rt1 (image-eval-region img "(error \"tail-boom\")"
+                                    #:module (make-fresh-user-module)
+                                    #:filename "tail1.scm"))
+            (rt2 (image-eval-region img "(use-modules (ice-9 exceptions)) (raise-exception 'boom)"
+                                    #:module (make-fresh-user-module)
+                                    #:filename "tail2.scm")))
+        (test-assert "tail error is err" (err? rt1))
+        (test-assert "tail error has no leaked internal frames"
+                     (not (any internal-leaked-frame? (eval-error-frames (err-error rt1)))))
+        (test-assert "tail raise-exception is err" (err? rt2))
+        (test-assert "tail raise-exception has no leaked internal frames"
+                     (not (any internal-leaked-frame? (eval-error-frames (err-error rt2))))))
+
+      ;; PROBE-L: deep stack errors do not evict user objects (small & default object-limit)
+      (let ((deep-code
+             (string-append
+              "(define (deep n)\n"
+              "  (let ((a1 (cons n 1)) (a2 (cons n 2)) (a3 (cons n 3)) (a4 (cons n 4)) (a5 (cons n 5))\n"
+              "        (a6 (cons n 6)) (a7 (cons n 7)) (a8 (cons n 8)) (a9 (cons n 9)) (a10 (cons n 10)))\n"
+              "    (if (= n 0)\n"
+              "        (+ \"boom\" a1 a2 a3 a4 a5 a6 a7 a8 a9 a10)\n"
+              "        (list a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 (deep (- n 1))))))\n"
+              "(deep 60)\n")))
+        (let* ((img-sm (make-live-image #:object-limit 64))
+               (s (image-register-object! img-sm 'precious-sentinel))
+               (r1 (image-eval-region img-sm deep-code
+                                      #:module (make-fresh-user-module)
+                                      #:filename "deep1.scm"))
+               (r2 (image-eval-region img-sm deep-code
+                                      #:module (make-fresh-user-module)
+                                      #:filename "deep2.scm")))
+          (test-assert "deep1 is err" (err? r1))
+          (test-assert "deep2 is err" (err? r2))
+          (test-assert "deep1 has no leaked internal frames"
+                       (not (any internal-leaked-frame? (eval-error-frames (err-error r1)))))
+          (test-assert "sentinel survives two deep stack errors in small image"
+                       (ok? (image-object-ref img-sm (object-ref-id s))))
+          (test-assert "small image total objects bounded by 1 + 2*(64/4)"
+                       (<= (length (image-recent-objects img-sm 100)) 33))
+          (let ((all-refs (append-map (lambda (fr) (map cdr (stack-frame-bindings fr)))
+                                      (eval-error-frames (err-error r1)))))
+            (test-assert "deep1 has registered binding with integer object-ref-id"
+                         (any (lambda (ref) (integer? (object-ref-id ref))) all-refs))
+            (test-assert "deep1 has overflow binding with #f id and non-empty repr"
+                         (any (lambda (ref)
+                                (and (not (object-ref-id ref))
+                                     (string? (object-ref-repr ref))
+                                     (> (string-length (object-ref-repr ref)) 0)))
+                              all-refs))))
+        (let* ((img-def (make-live-image))
+               (rd (image-eval-region img-def deep-code
+                                      #:module (make-fresh-user-module)
+                                      #:filename "deep-def.scm")))
+          (test-assert "deep-def is err" (err? rd))
+          (test-assert "default image registers <= 128 objects on deep error"
+                       (<= (length (image-recent-objects img-def 500)) 128)))))
+
+    ;; 6. abort-to-prompt & preemptive cancel restore current-module (Finding #8)
     (let* ((tag (make-prompt-tag 'gm-test-outer))
            (m-target (make-fresh-user-module))
            (orig (current-module)))
@@ -952,29 +1056,138 @@
                              #:module m-target))
         (lambda (_k _v) #f))
       (test-assert "current-module restored on prompt abort" (eq? (current-module) orig)))
+    (run-fibers
+     (lambda ()
+       (let* ((tag (make-prompt-tag 'gm-test-fibers-outer))
+              (m-target (make-fresh-user-module))
+              (m-other (make-fresh-user-module))
+              (orig (current-module)))
+         (module-define! m-target 'tag tag)
+         (module-define! m-target 'm-other m-other)
+         (call-with-prompt tag
+           (lambda ()
+             (image-eval-region
+              img
+              "(use-modules (ice-9 control) (fibers timers))\n(sleep 0.005)\n(set-current-module m-other)\n(abort-to-prompt tag 'fibers-out)\n"
+              #:module m-target))
+           (lambda (_k _v) #f))
+         (test-assert "current-module restored on Fibers sleep + set-current-module + prompt abort"
+                      (eq? (current-module) orig))
+         ;; Preemptive cancel of image-eval-async does not leak target-mod to caller or sibling fibers
+         (let* ((h (image-eval-async
+                    img
+                    "(use-modules (fibers timers)) (sleep 0.05) 'never"
+                    #:module m-target))
+                (ch (make-channel)))
+           (sleep 0.005)
+           (eval-handle-interrupt! h)
+           (let ((res (eval-handle-await h)))
+             (test-assert "preemptive cancel returns interrupted"
+                          (and (err? res) (eq? (eval-error-kind (err-error res)) 'interrupted))))
+           (spawn-fiber (lambda () (put-message ch (current-module))))
+           (test-assert "caller current-module intact after preemptive cancel"
+                        (eq? (current-module) orig))
+           (test-assert "sibling fiber current-module intact after preemptive cancel"
+                        (eq? (get-message ch) orig)))))
+     #:parallelism 2 #:hz 100 #:drain? #f)
 
-    ;; 7. Fresh named module imports (guile), bignum line raises assertion, 0-value (values) ok
+    ;; 7. Fresh named module imports (guile) + public interface, #:pure untouched,
+    ;;    bignum line/col/start-line/end-line/max-file-bytes raise assertion, 0-value (values) ok (Findings #9 & #11)
     (let ((rf (image-eval-string img "(+ 1 2)" #:module '(gm-adv-fresh-ok-test)))
+          (rp (image-eval-string img "(define-public fresh-pub-v 77) fresh-pub-v"
+                                 #:module '(gm-adv-fresh-ok-test)))
           (rz (image-eval-string img "(values)" #:module (make-fresh-user-module))))
       (test-assert "fresh named module evals (+ 1 2) ok" (ok? rf))
       (test-equal "fresh named module value" '(3) (eval-outcome-values (ok-value rf)))
+      (test-assert "fresh named module supports define-public" (ok? rp))
+      (test-equal "fresh named module define-public exported"
+                  77 (module-ref (resolve-interface '(gm-adv-fresh-ok-test)) 'fresh-pub-v))
       (test-assert "0-value (values) ok" (ok? rz))
       (test-equal "0-value list empty" '() (eval-outcome-values (ok-value rz))))
+    ;; Existing #:pure module is NOT mutated with (guile) imports
+    (save-module-excursion
+     (lambda ()
+       (eval '(define-module (gm-adv-pure-mod) #:pure) (interaction-environment))))
+    (let* ((rpure (image-eval-region img "42" #:module '(gm-adv-pure-mod)))
+           (mpure (resolve-module '(gm-adv-pure-mod) #f #:ensure #f)))
+      (test-assert "pure module evals literal ok" (ok? rpure))
+      (test-equal "pure module module-uses stays empty" '() (module-uses mpure)))
+    ;; Concurrent Fibers resolving the same brand-new module share eq? module & public interface
+    (run-fibers
+     (lambda ()
+       (let ((h1 (image-eval-async img "(define-public race-a 1) (+ race-a 10)"
+                                   #:module '(gm-adv-fresh-race)))
+             (h2 (image-eval-async img "(define-public race-b 2) (+ race-b 20)"
+                                   #:module '(gm-adv-fresh-race))))
+         (let ((r1 (eval-handle-await h1))
+               (r2 (eval-handle-await h2))
+               (m (resolve-module '(gm-adv-fresh-race) #f #:ensure #f)))
+           (test-assert "concurrent fresh module eval 1 ok" (ok? r1))
+           (test-assert "concurrent fresh module eval 2 ok" (ok? r2))
+           (test-assert "concurrent fresh module has public interface"
+                        (and m (module-public-interface m) #t))
+           (test-equal "concurrent fresh module exports race-a"
+                       1 (module-ref (resolve-interface '(gm-adv-fresh-race)) 'race-a))
+           (test-equal "concurrent fresh module exports race-b"
+                       2 (module-ref (resolve-interface '(gm-adv-fresh-race)) 'race-b))))
+       ;; image-eval-async bignum line/col raise assertion
+       (test-assert "image-eval-async bignum line raises assertion"
+                    (raises-assertion? (lambda () (image-eval-async img "1" #:line (expt 10 20)))))
+       (test-assert "image-eval-async bignum col raises assertion"
+                    (raises-assertion? (lambda () (image-eval-async img "1" #:col (expt 10 20))))))
+     #:parallelism 2 #:hz 100 #:drain? #f)
     (test-assert "bignum line raises assertion"
                  (raises-assertion? (lambda () (image-eval-region img "1" #:line (expt 10 20)))))
+    (test-assert "bignum col raises assertion"
+                 (raises-assertion? (lambda () (image-eval-region img "1" #:col (expt 10 20)))))
+    (test-assert "image-eval-file-region bignum start-line raises assertion"
+                 (raises-assertion? (lambda () (image-eval-file-region img "/tmp/x.scm" (expt 10 20) (expt 10 20)))))
+    (test-assert "image-eval-file-region bignum end-line raises assertion"
+                 (raises-assertion? (lambda () (image-eval-file-region img "/tmp/x.scm" 1 (expt 10 20)))))
+    (test-assert "image-load-file rejects max-file-bytes 0"
+                 (raises-assertion? (lambda () (image-load-file img "/tmp/x.scm" #:max-file-bytes 0))))
+    (test-assert "image-load-file rejects bignum max-file-bytes"
+                 (raises-assertion? (lambda () (image-load-file img "/tmp/x.scm" #:max-file-bytes (expt 10 20)))))
+    (test-assert "image-eval-file-region rejects max-file-bytes 0"
+                 (raises-assertion? (lambda () (image-eval-file-region img "/tmp/x.scm" 1 1 #:max-file-bytes 0))))
+    (test-assert "image-eval-file-region rejects bignum max-file-bytes"
+                 (raises-assertion? (lambda () (image-eval-file-region img "/tmp/x.scm" 1 1 #:max-file-bytes (expt 10 20)))))
+    (test-assert "image-reload-module! rejects max-file-bytes 0"
+                 (raises-assertion? (lambda () (image-reload-module! img '(guile-user) #:max-file-bytes 0))))
+    (test-assert "image-reload-module! rejects bignum max-file-bytes"
+                 (raises-assertion? (lambda () (image-reload-module! img '(guile-user) #:max-file-bytes (expt 10 20)))))
 
-    ;; 8. debugger-hook output does NOT contaminate eval-error-stdout
-    (let* ((hook-sink (open-output-string))
+    ;; 8. debugger-hook stdout/stderr/warnings do NOT contaminate eval-error streams (Finding #10)
+    (let* ((hook-out (open-output-string))
+           (hook-err (open-output-string))
+           (hook-warn (open-output-string))
            (img-hk (make-live-image
-                    #:debugger-hook (lambda (_i _e _f) (display "FROM-HOOK"))))
-           (res (parameterize ((current-output-port hook-sink))
-                  (image-eval-region img-hk "(display \"FROM-EVAL\") (+ 1 \"bad\")"
-                                     #:module (make-fresh-user-module)))))
+                    #:debugger-hook
+                    (lambda (_i _e _f)
+                      (display "HOOK-OUT")
+                      (display "HOOK-ERR" (current-error-port))
+                      (display "HOOK-WARN" (current-warning-port))
+                      (error "hook-boom-ignored"))))
+           (res (parameterize ((current-output-port hook-out)
+                               (current-error-port hook-err)
+                               (current-warning-port hook-warn))
+                  (image-eval-region
+                   img-hk
+                   "(display \"EVAL-OUT\") (display \"EVAL-ERR\" (current-error-port)) (display \"EVAL-WARN\" (current-warning-port)) (+ 1 \"bad\")"
+                   #:module (make-fresh-user-module)))))
       (test-assert "hook error ok" (err? res))
-      (test-equal "eval-error-stdout excludes hook output" "FROM-EVAL"
+      (test-equal "eval-error-stdout excludes hook output" "EVAL-OUT"
                   (eval-error-stdout (err-error res)))
-      (test-equal "hook output reached outer port" "FROM-HOOK" (get-output-string hook-sink))
-      (close-port hook-sink))
+      (test-equal "eval-error-stderr excludes hook stderr" "EVAL-ERR"
+                  (eval-error-stderr (err-error res)))
+      (test-equal "eval-error-warnings excludes hook warnings" "EVAL-WARN"
+                  (eval-error-warnings (err-error res)))
+      (test-equal "hook stdout reached outer port" "HOOK-OUT" (get-output-string hook-out))
+      (test-equal "hook stderr reached outer port" "HOOK-ERR" (get-output-string hook-err))
+      (test-equal "hook warnings reached outer port" "HOOK-WARN" (get-output-string hook-warn))
+      (close-port hook-out)
+      (close-port hook-err)
+      (close-port hook-warn))
 
     ;; 9. image-reload-module! & resolve-target-module traversal refusal, mismatch refusal,
     ;;    runtime export reconciliation (incl. define-public/rollback) & Fibers serialization
@@ -1203,14 +1416,306 @@
              #:parallelism 2 #:hz 100 #:drain? #f)))
         #:unwind? #t)
       (set! %load-path old-lp)
+      (rm-rf-temp! tmp-dir))
+
+    ;; 10. Bounded file reads (sync & #:pool, /dev/zero, dir, sparse, /proc) & strict slice-file-lines (Finding #11)
+    (let* ((tmp-dir (make-temp-dir "gm-img-adv-io"))
+           (f-nl (string-append tmp-dir "/three-nl.scm"))
+           (f-nonl (string-append tmp-dir "/two-nonl.scm"))
+           (f-small (string-append tmp-dir "/small.scm"))
+           (f-big (string-append tmp-dir "/big-17m.scm")))
+      (with-exception-handler
+        (lambda (ex)
+          (rm-rf-temp! tmp-dir)
+          (raise-exception ex))
+        (lambda ()
+          (write-text-file f-nl "(define a 1)\n(define b 2)\n(define c 3)\n")
+          (write-text-file f-nonl "(define x 10)\n(define y 20)")
+          (write-text-file f-small "(+ 10 20)\n")
+          (let ((p (open-file f-big "wb")))
+            (truncate-file p (* 17 1024 1024))
+            (close-port p))
+
+          ;; Strict end-line validation in slice-file-lines
+          (test-assert "file-region exact 1..3 (trailing nl) ok"
+                       (ok? (image-eval-file-region img f-nl 1 3 #:module (make-fresh-user-module))))
+          (let ((r-over-nl (image-eval-file-region img f-nl 1 4 #:module (make-fresh-user-module))))
+            (test-assert "file-region end-line past EOF (trailing nl) is err" (err? r-over-nl))
+            (test-equal "file-region end-line past EOF errno EINVAL"
+                        GM_EINVAL (kernel-error-errno (err-error r-over-nl))))
+          (test-assert "file-region exact 1..2 (no trailing nl) ok"
+                       (ok? (image-eval-file-region img f-nonl 1 2 #:module (make-fresh-user-module))))
+          (let ((r-over-nonl (image-eval-file-region img f-nonl 1 3 #:module (make-fresh-user-module))))
+            (test-assert "file-region end-line past EOF (no trailing nl) is err" (err? r-over-nonl))
+            (test-equal "file-region end-line past EOF (no nl) errno EINVAL"
+                        GM_EINVAL (kernel-error-errno (err-error r-over-nonl))))
+
+          ;; Exact boundary & over-limit max-file-bytes (sync)
+          (let ((r-eq (image-load-file img f-small #:max-file-bytes 10))
+                (r-gt (image-load-file img f-small #:max-file-bytes 9))
+                (r-big (image-load-file img f-big)))
+            (test-assert "sync load at exact max-file-bytes ok" (ok? r-eq))
+            (test-equal "sync load at exact max-file-bytes value"
+                        '(30) (eval-outcome-values (ok-value r-eq)))
+            (test-assert "sync load 1 byte over max-file-bytes is err" (err? r-gt))
+            (test-equal "sync load 1 byte over errno EFBIG"
+                        GM_EFBIG (kernel-error-errno (err-error r-gt)))
+            (test-assert "sync load 17 MiB sparse file is err" (err? r-big))
+            (test-equal "sync load 17 MiB sparse file errno EFBIG"
+                        GM_EFBIG (kernel-error-errno (err-error r-big))))
+
+          ;; Non-regular files (/dev/zero, directory) refused synchronously with GM_EINVAL
+          (let ((r-zero (image-load-file img "/dev/zero"))
+                (r-dir (image-load-file img tmp-dir)))
+            (test-assert "sync load /dev/zero refused" (err? r-zero))
+            (test-equal "sync load /dev/zero errno EINVAL"
+                        GM_EINVAL (kernel-error-errno (err-error r-zero)))
+            (test-assert "sync load directory refused" (err? r-dir))
+            (test-equal "sync load directory errno EINVAL"
+                        GM_EINVAL (kernel-error-errno (err-error r-dir))))
+
+          ;; /proc pseudo-file (stat:size == 0, non-empty content) bounded by chunk reader
+          (when (file-exists? "/proc/self/stat")
+            (let ((r-proc (image-load-file img "/proc/self/stat" #:max-file-bytes 16)))
+              (test-assert "sync load /proc/self/stat bounded by max-file-bytes" (err? r-proc))
+              (test-equal "sync load /proc/self/stat errno EFBIG"
+                          GM_EFBIG (kernel-error-errno (err-error r-proc)))))
+
+          ;; Same bounded & non-regular checks with #:pool inside Fibers
+          (run-fibers
+           (lambda ()
+             (with-io-pool
+              (lambda (pool)
+                (let ((r-eq (image-load-file img f-small #:pool pool #:max-file-bytes 10))
+                      (r-gt (image-load-file img f-small #:pool pool #:max-file-bytes 9))
+                      (r-big (image-load-file img f-big #:pool pool))
+                      (r-zero (image-load-file img "/dev/zero" #:pool pool))
+                      (r-dir (image-load-file img tmp-dir #:pool pool)))
+                  (test-assert "pool load at exact max-file-bytes ok" (ok? r-eq))
+                  (test-equal "pool load at exact max-file-bytes value"
+                              '(30) (eval-outcome-values (ok-value r-eq)))
+                  (test-assert "pool load 1 byte over max-file-bytes is err" (err? r-gt))
+                  (test-equal "pool load 1 byte over errno EFBIG"
+                              GM_EFBIG (kernel-error-errno (err-error r-gt)))
+                  (test-assert "pool load 17 MiB sparse file is err" (err? r-big))
+                  (test-equal "pool load 17 MiB sparse file errno EFBIG"
+                              GM_EFBIG (kernel-error-errno (err-error r-big)))
+                  (test-assert "pool load /dev/zero refused" (err? r-zero))
+                  (test-equal "pool load /dev/zero errno EINVAL"
+                              GM_EINVAL (kernel-error-errno (err-error r-zero)))
+                  (test-assert "pool load directory refused" (err? r-dir))
+                  (test-equal "pool load directory errno EINVAL"
+                              GM_EINVAL (kernel-error-errno (err-error r-dir)))))))
+           #:parallelism 2 #:hz 100 #:drain? #f))
+        #:unwind? #t)
+      (rm-rf-temp! tmp-dir)))
+
+  ;; 11. Async cancellable file-region, file-load & module-reload APIs (Finding #6)
+  (let* ((tmp-dir (make-temp-dir "gm-async-file-cancel"))
+         (sleep-file (string-append tmp-dir "/sleep-file.scm"))
+         (mod-dir (string-append tmp-dir "/mods"))
+         (mod-file (string-append mod-dir "/gmtest-cancel-rel.scm")))
+    (mkdir mod-dir #o700)
+    (write-text-file sleep-file "(use-modules (fibers))\n(sleep 10)\n'never\n")
+    (write-text-file mod-file
+                     "(define-module (gmtest-cancel-rel) #:export (rel-v))\n(define (rel-v) 'v1)\n")
+    (let ((orig-load-path %load-path))
+      (set! %load-path (cons mod-dir %load-path))
+      (with-exception-handler
+        (lambda (ex)
+          (set! %load-path orig-load-path)
+          (rm-rf-temp! tmp-dir)
+          (raise-exception ex))
+        (lambda ()
+          (let ((img (make-live-image)))
+            (test-assert "initial cancel-rel module load ok"
+                         (ok? (image-eval-region img "(use-modules (gmtest-cancel-rel)) (rel-v)")))
+            (run-fibers
+             (lambda ()
+               ;; Cancel image-eval-file-region-async
+               (let* ((h1 (image-eval-file-region-async img sleep-file 1 3))
+                      (t0 (begin (sleep 0.02) (monotonic-ns))))
+                 (eval-handle-interrupt! h1)
+                 (let* ((r1 (eval-handle-await h1))
+                        (ms1 (/ (- (monotonic-ns) t0) 1000000.0)))
+                   (test-assert "image-eval-file-region-async interrupted"
+                                (and (err? r1)
+                                     (eval-error? (err-error r1))
+                                     (eq? (eval-error-kind (err-error r1)) 'interrupted)))
+                   (test-assert "image-eval-file-region-async interrupted < 300ms" (< ms1 300.0))))
+
+               ;; Cancel image-load-file-async
+               (let* ((h2 (image-load-file-async img sleep-file))
+                      (t0 (begin (sleep 0.02) (monotonic-ns))))
+                 (eval-handle-interrupt! h2)
+                 (let* ((r2 (eval-handle-await h2))
+                        (ms2 (/ (- (monotonic-ns) t0) 1000000.0)))
+                   (test-assert "image-load-file-async interrupted"
+                                (and (err? r2)
+                                     (eval-error? (err-error r2))
+                                     (eq? (eval-error-kind (err-error r2)) 'interrupted)))
+                   (test-assert "image-load-file-async interrupted < 300ms" (< ms2 300.0))))
+
+               ;; Cancel image-reload-module-async! -> restores interface & releases gate
+               (write-text-file
+                mod-file
+                "(define-module (gmtest-cancel-rel) #:export (rel-v rel-bad))\n(use-modules (fibers))\n(sleep 10)\n(define (rel-v) 'v-bad)\n(define (rel-bad) #t)\n")
+               (let* ((h3 (image-reload-module-async! img '(gmtest-cancel-rel)))
+                      (t0 (begin (sleep 0.02) (monotonic-ns))))
+                 (eval-handle-interrupt! h3)
+                 (let* ((r3 (eval-handle-await h3))
+                        (ms3 (/ (- (monotonic-ns) t0) 1000000.0)))
+                   (test-assert "image-reload-module-async! interrupted"
+                                (and (err? r3)
+                                     (eval-error? (err-error r3))
+                                     (eq? (eval-error-kind (err-error r3)) 'interrupted)))
+                   (test-assert "image-reload-module-async! interrupted < 300ms" (< ms3 300.0))))
+               ;; Original export intact and subsequent clean reload succeeds (gate released)
+               (let ((chk (image-eval-region img "(use-modules (gmtest-cancel-rel)) (rel-v)")))
+                 (test-assert "cancelled reload preserves original binding"
+                              (and (ok? chk) (equal? '(v1) (eval-outcome-values (ok-value chk))))))
+               (write-text-file
+                mod-file
+                "(define-module (gmtest-cancel-rel) #:export (rel-v))\n(define (rel-v) 'v2)\n")
+               (let* ((h4 (image-reload-module-async! img '(gmtest-cancel-rel)))
+                      (r4 (eval-handle-await h4)))
+                 (test-assert "subsequent reload succeeds after cancelled reload" (ok? r4))
+                 (let ((chk2 (image-eval-region img "(use-modules (gmtest-cancel-rel)) (rel-v)")))
+                   (test-equal "subsequent reload updates binding to v2"
+                               '(v2) (eval-outcome-values (ok-value chk2))))))
+             #:parallelism 2 #:hz 100 #:drain? #f))
+          (set! %load-path orig-load-path)
+          (rm-rf-temp! tmp-dir))
+        #:unwind? #t))))
+
+;;; --- Group 11: Whole-unit read-and-compile & optimization-level ---
+
+(test-group "whole-unit-compile-and-optimization-level"
+  (let ((img (make-live-image)))
+    ;; 1. Forward references under whole-unit? #t emit zero false unbound-variable warnings
+    (let* ((mod (make-fresh-user-module))
+           (res (image-eval-region
+                 img
+                 "(define (fwd-a) (fwd-b))\n(define (fwd-b) 42)\n(fwd-a)\n"
+                 #:module mod
+                 #:filename "virtual/fwd.scm"
+                 #:line 10
+                 #:col 0
+                 #:whole-unit? #t)))
+      (test-assert "whole-unit forward ref ok" (ok? res))
+      (let ((out (ok-value res)))
+        (test-equal "whole-unit forward ref value" '(42) (eval-outcome-values out))
+        (test-equal "whole-unit forward ref forms-count 3" 3 (eval-outcome-forms-count out))
+        (test-equal "whole-unit forward ref zero warnings" "" (eval-outcome-warnings out)))
+      (let* ((proc (module-ref mod 'fwd-a))
+             (src (source-file-line-col (program-source proc 0))))
+        (test-equal "whole-unit preserves source file:line:col" '("virtual/fwd.scm" 10 0) src)))
+
+    ;; 2. Genuine unbound-variable & arity-mismatch warnings still captured under whole-unit? #t and -O0
+    (let* ((mod (make-fresh-user-module))
+           (res (image-eval-region
+                 img
+                 "(define (one-arg x) x)\n(define (bad-fn) (one-arg 1 2) (gm-genuinely-unbound-999))\n'ok\n"
+                 #:module mod
+                 #:optimization-level 0
+                 #:whole-unit? #t)))
+      (test-assert "whole-unit with real warnings ok" (ok? res))
+      (let ((w (eval-outcome-warnings (ok-value res))))
+        (test-assert "whole-unit catches real unbound-variable"
+                     (and (string-contains w "gm-genuinely-unbound-999") #t))
+        (test-assert "whole-unit catches arity-mismatch at -O0"
+                     (and (string-contains w "wrong number of arguments") #t))))
+
+    ;; 3. Empty/comment-only, read-error & compile-error classification under whole-unit? #t
+    (let ((r-empty (image-eval-region img " ; only comment\n" #:whole-unit? #t))
+          (r-read (image-eval-region img "(+ 1 2" #:module (make-fresh-user-module) #:whole-unit? #t))
+          (r-syn (image-eval-region img "(let ((x)) x)" #:module (make-fresh-user-module) #:whole-unit? #t)))
+      (test-assert "whole-unit empty ok" (ok? r-empty))
+      (test-equal "whole-unit empty forms-count 0" 0 (eval-outcome-forms-count (ok-value r-empty)))
+      (test-assert "whole-unit read-error is err" (err? r-read))
+      (test-equal "whole-unit read-error kind" 'read-error (eval-error-kind (err-error r-read)))
+      (test-assert "whole-unit compile-error is err" (err? r-syn))
+      (test-equal "whole-unit compile-error kind" 'compile-error (eval-error-kind (err-error r-syn))))
+
+    ;; 4. Optimization levels 0..3 accepted & INV-E2 rejections
+    (for-each
+     (lambda (lvl)
+       (let ((r (image-eval-region img "(+ 20 22)" #:optimization-level lvl)))
+         (test-assert (format #f "optimization-level ~a ok" lvl)
+                      (and (ok? r) (equal? '(42) (eval-outcome-values (ok-value r)))))))
+     '(#f 0 1 2 3))
+    (for-each
+     (lambda (bad)
+       (test-assert (format #f "rejects invalid optimization-level ~s" bad)
+                    (raises-assertion?
+                     (lambda () (image-eval-region img "1" #:optimization-level bad)))))
+     '(-1 4 "0" 1.5 opt))
+    (test-assert "rejects non-boolean whole-unit?"
+                 (raises-assertion? (lambda () (image-eval-region img "1" #:whole-unit? 'yes))))
+
+    ;; 5. Default -O0 preserves helper stack frames and local bindings
+    (let ((r-bt (image-eval-region
+                 img
+                 "(define (tiny-helper x) (+ x \"boom\"))\n(define (tiny-caller y) (let ((local-secret (+ y 100))) (+ local-secret (tiny-helper y))))\n(tiny-caller 7)\n"
+                 #:module (make-fresh-user-module)
+                 #:filename "opt0-bt.scm"
+                 #:whole-unit? #t)))
+      (test-assert "-O0 whole-unit runtime error" (err? r-bt))
+      (let ((frames (eval-error-frames (err-error r-bt))))
+        (test-assert "-O0 preserves tiny-helper or opt0-bt.scm frame"
+                     (any (lambda (fr) (equal? (stack-frame-filename fr) "opt0-bt.scm")) frames))
+        (test-assert "-O0 preserves local-secret=107 binding"
+                     (any (lambda (fr)
+                            (any (lambda (b)
+                                   (let ((id (object-ref-id (cdr b))))
+                                     (and id (equal? (ok 107) (image-object-ref img id)))))
+                                 (stack-frame-bindings fr)))
+                          frames))))
+
+    ;; 6. image-load-file and image-reload-module! default whole-unit? #t eliminates forward-ref warnings
+    (let* ((tmp-dir (make-temp-dir "gm-img-whole-unit"))
+           (load-file (string-append tmp-dir "/fwd-load.scm"))
+           (mod-dir (string-append tmp-dir "/gmtest-fwd-mod"))
+           (mod-file (string-append mod-dir "/unit.scm"))
+           (orig-load-path %load-path))
+      (mkdir mod-dir #o700)
+      (write-text-file
+       load-file
+       "(define (fl-a) (fl-b))\n(define (fl-b) 77)\n(fl-a)\n")
+      (write-text-file
+       mod-file
+       "(define-module (gmtest-fwd-mod unit) #:export (m-a m-b))\n(define (m-a) (m-b))\n(define (m-b) 'v1)\n")
+      (set! %load-path (cons tmp-dir %load-path))
+      (with-exception-handler
+        (lambda (ex)
+          (set! %load-path orig-load-path)
+          (rm-rf-temp! tmp-dir)
+          (raise-exception ex))
+        (lambda ()
+          (let ((rl (image-load-file img load-file)))
+            (test-assert "image-load-file forward ref ok" (ok? rl))
+            (test-equal "image-load-file forward ref value 77" '(77) (eval-outcome-values (ok-value rl)))
+            (test-equal "image-load-file forward ref zero warnings" "" (eval-outcome-warnings (ok-value rl))))
+          (let ((rm1 (image-reload-module! img '(gmtest-fwd-mod unit))))
+            (test-assert "image-reload-module! v1 forward ref ok" (ok? rm1))
+            (test-equal "image-reload-module! v1 zero warnings" "" (reload-report-warnings (ok-value rm1))))
+          ;; Reload adding brand-new forward-referenced export m-c
+          (write-text-file
+           mod-file
+           "(define-module (gmtest-fwd-mod unit) #:export (m-a m-b m-c))\n(define (m-a) (list (m-b) (m-c)))\n(define (m-b) 'v2)\n(define (m-c) 'new-fwd)\n")
+          (let ((rm2 (image-reload-module! img '(gmtest-fwd-mod unit))))
+            (test-assert "image-reload-module! v2 forward ref ok" (ok? rm2))
+            (test-equal "image-reload-module! v2 zero warnings" "" (reload-report-warnings (ok-value rm2)))
+            (test-equal "image-reload-module! v2 added-exports" '(m-c) (reload-report-added-exports (ok-value rm2)))
+            (let ((chk (image-eval-string img "(use-modules (gmtest-fwd-mod unit)) (m-a)")))
+              (test-equal "image-reload-module! v2 live call result"
+                          '((v2 new-fwd)) (eval-outcome-values (ok-value chk))))))
+        #:unwind? #t)
+      (set! %load-path orig-load-path)
       (rm-rf-temp! tmp-dir))))
 
 ;;; ============================================================================
 ;;; Exit with explicit status
 ;;; ============================================================================
 
-(let* ((runner (test-runner-current))
-       (fails (+ (test-runner-fail-count runner)
-                 (test-runner-xpass-count runner))))
-  (test-end "guixmacs-image")
-  (exit (if (= fails 0) 0 1)))
+(finish-test-suite! "guixmacs-image")

@@ -23,6 +23,7 @@
             implementation-name
             implementation-contract
             implements?
+            procedure-accepts-arity?
             contract-ref
             contract-invoke
             make-implementation
@@ -254,6 +255,15 @@
           (if hi
               (any (lambda (cl) (clause-accepts-n? cl lo)) clauses)
               (clauses-cover-from? clauses lo))))))
+
+(define (procedure-accepts-arity? proc n)
+  (unless (procedure? proc)
+    (raise-assertion-error 'procedure-accepts-arity?
+                           (format #f "expected procedure, got ~s" proc)))
+  (unless (and (integer? n) (exact? n) (>= n 0))
+    (raise-assertion-error 'procedure-accepts-arity?
+                           (format #f "expected non-negative exact integer, got ~s" n)))
+  (proc-satisfies-arity? proc (cons n n)))
 
 (define (implements? impl contract)
   (and (implementation? impl)

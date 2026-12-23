@@ -31,10 +31,11 @@
     "  --info                  Print full runtime & platform capability summary\n"
     "  --eval EXPR             Evaluate Scheme expression(s) in (guile-user)\n"
     "  --run-script FILE ...   Execute Scheme script in (guile-user)\n"
-    "  --repl [--socket PATH]  Start concurrent Fibers REPL (optional Unix socket)\n"
-    "  --daemon [--socket PATH]\n"
+    "  --repl [--socket PATH | --socket=PATH]\n"
+    "                          Start concurrent Fibers REPL (optional Unix socket)\n"
+    "  --daemon [--socket PATH | --socket=PATH]\n"
     "                          Start headless Unix-socket S-exp RPC REPL daemon\n"
-    "  --connect [--socket PATH | PATH]\n"
+    "  --connect [--socket PATH | --socket=PATH | PATH]\n"
     "                          Attach interactive client to a running daemon\n"
     "  -h, --help              Display this help message\n")))
 
@@ -67,6 +68,10 @@
          (null? (cddr tail))
          (> (string-length (cadr tail)) 0))
     (values #t (cadr tail)))
+   ((and (null? (cdr tail))
+         (> (string-length (car tail)) 9)
+         (string=? (substring (car tail) 0 9) "--socket="))
+    (values #t (substring (car tail) 9)))
    ((and allow-positional?
          (null? (cdr tail))
          (> (string-length (car tail)) 0)

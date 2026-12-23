@@ -9,10 +9,9 @@
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
+  #:use-module (guixmacs util)
   #:use-module (guixmacs kernel reactor)
   #:autoload (fibers) (spawn-fiber)
-  #:autoload (fibers scheduler) (current-scheduler)
-  #:autoload (fibers channels) (make-channel get-operation put-operation)
   #:autoload (fibers conditions) (make-condition signal-condition! wait-operation)
   #:autoload (fibers operations) (choice-operation wrap-operation perform-operation)
   #:export (<io-stat>
@@ -75,34 +74,43 @@
   (atomic-box-ref (pool-reply-val-box reply)))
 
 (define-record-type <io-pool>
-  (%make-io-pool raw notify-mfd cmd-ch stop-req-cond stop-done-cond destroyed-cond closed-box)
+  (%make-io-pool raw-box notify-mfd cmd-queue-box cmd-wake-box
+                 stop-req-cond stop-done-cond destroyed-cond closed-box)
   io-pool?
-  (raw io-pool-raw)
+  (raw-box io-pool-raw-box)
   (notify-mfd io-pool-notify-mfd)
-  (cmd-ch io-pool-cmd-ch)
+  (cmd-queue-box io-pool-cmd-queue-box)
+  (cmd-wake-box io-pool-cmd-wake-box)
   (stop-req-cond io-pool-stop-req-cond)
   (stop-done-cond io-pool-stop-done-cond)
   (destroyed-cond io-pool-destroyed-cond)
   (closed-box io-pool-closed-box))
 
+(define (io-pool-raw pool)
+  (atomic-box-ref (io-pool-raw-box pool)))
+
+(define %io-pool-guardian (make-guardian))
+
+(define (finalize-abandoned-io-pool! p)
+  (atomic-box-compare-and-swap! (io-pool-closed-box p) #f 'cancel)
+  (atomic-box-set! (io-pool-cmd-queue-box p) 'stopped)
+  (let ((raw (atomic-box-swap! (io-pool-raw-box p) #f)))
+    (when raw
+      (false-if-exception (gm-pool-begin-shutdown! raw #t))))
+  (false-if-exception (signal-condition! (io-pool-stop-req-cond p)))
+  (false-if-exception (managed-fd-close! (io-pool-notify-mfd p) 'gc-io-pool))
+  (false-if-exception (signal-condition! (io-pool-destroyed-cond p))))
+
+;; Non-blocking 3-state after-GC drain: breaks Fibers's
+;; fdes-finalizers[notify_fd] -> fd-waiters -> actor-task -> {notify-mfd, raw}
+;; root cycle via close-fdes (INV-F2) whenever an <io-pool> is dropped
+;; without stop-io-pool!.
+(define pump-io-pool-guardian!
+  (make-guardian-pump %io-pool-guardian finalize-abandoned-io-pool!))
+
+(register-after-gc-callback! pump-io-pool-guardian!)
+
 ;;; --- Caller-side validation helpers ---
-
-(define (assert-exact-int-range who name val lo hi)
-  (unless (and (integer? val) (exact? val) (>= val lo) (<= val hi))
-    (raise-assertion-error
-     who
-     (format #f "~a must be an exact integer in [~a, ~a], got ~s"
-             name lo hi val))))
-
-(define (assert-nul-free-string who name val)
-  (unless (string? val)
-    (raise-assertion-error
-     who
-     (format #f "~a must be a string, got ~s" name val)))
-  (when (string-index val #\nul)
-    (raise-assertion-error
-     who
-     (format #f "~a contains NUL character" name))))
 
 (define (path->c-bytes who path)
   (cond
@@ -146,9 +154,10 @@
     #:unwind? #t))
 
 (define (spawn-actor! pool)
-  (let ((raw (io-pool-raw pool))
+  (let ((raw-box (io-pool-raw-box pool))
         (notify-mfd (io-pool-notify-mfd pool))
-        (cmd-ch (io-pool-cmd-ch pool))
+        (cmd-queue-box (io-pool-cmd-queue-box pool))
+        (cmd-wake-box (io-pool-cmd-wake-box pool))
         (stop-req-cond (io-pool-stop-req-cond pool))
         (stop-done-cond (io-pool-stop-done-cond pool))
         (closed-box (io-pool-closed-box pool)))
@@ -157,8 +166,6 @@
        (let ((waiters (make-hash-table 64))
              (stop-op (wrap-operation (wait-operation stop-req-cond)
                                       (lambda () '(stop))))
-             (cmd-op (wrap-operation (get-operation cmd-ch)
-                                     (lambda (msg) (cons 'cmd msg))))
              (poll-op
               (wrap-operation
                (make-managed-fd-operation
@@ -166,132 +173,183 @@
                 'read
                 'io-pool-poll
                 (lambda (_fd)
-                  (call-with-values (lambda () (gm-pool-poll! raw))
-                    (lambda (jid op err-code payload)
-                      (if jid
-                          (ok (list jid op err-code payload))
-                          'would-block)))))
+                  (let ((raw (atomic-box-ref raw-box)))
+                    (if (not raw)
+                        (err (make-kernel-error 'io-pool-poll GM_ECANCELED "io pool stopped"))
+                        (call-with-values (lambda () (gm-pool-poll! raw))
+                          (lambda (jid op err-code payload)
+                            (if jid
+                                (ok (list jid op err-code payload))
+                                'would-block)))))))
                (lambda (res) (cons 'poll res)))))
-         (let ((choice-op (choice-operation stop-op cmd-op poll-op)))
-           (define (cancel-all-and-signal!)
-             (let ((canceled
-                    (cons 'result
-                          (err (make-kernel-error 'io-pool
-                                                  GM_ECANCELED
-                                                  "io pool stopped")))))
-               (hash-for-each
-                (lambda (_jid reply)
-                  (complete-reply! reply canceled))
-                waiters)
-               (hash-clear! waiters)
-               (signal-condition! stop-done-cond)))
-           (define (deliver-poll-result! poll-res)
-             (let* ((item (ok-value poll-res))
-                    (jid (car item))
-                    (op (cadr item))
-                    (err-code (caddr item))
-                    (payload (cadddr item))
-                    (reply (hashv-ref waiters jid)))
-               (when reply
-                 (hashv-remove! waiters jid)
-                 (complete-reply!
-                  reply
+         (define (cancel-reply! op reply)
+           (complete-reply!
+            reply
+            (cons 'result
+                  (err (make-kernel-error op GM_ECANCELED "io pool stopped")))))
+         (define (submit-one! msg)
+           (let* ((op (car msg))
+                  (submit-proc (cadr msg))
+                  (reply (caddr msg))
+                  (raw (atomic-box-ref raw-box)))
+             (if (not raw)
+                 (cancel-reply! op reply)
+                 (let ((sub-res
+                        (with-exception-handler
+                          (lambda (ex) (cons 'raise ex))
+                          (lambda () (cons 'ok (submit-proc raw)))
+                          #:unwind? #t)))
+                   (if (eq? (car sub-res) 'raise)
+                       (complete-reply! reply sub-res)
+                       (hashv-set! waiters (cdr sub-res) reply))))))
+         (define (take-pending-cmds!)
+           (let lp ()
+             (let ((cur (atomic-box-ref cmd-queue-box)))
+               (if (or (null? cur) (eq? cur 'stopped))
+                   '()
+                   (let ((prev (atomic-box-compare-and-swap!
+                                cmd-queue-box cur '())))
+                     (if (eq? prev cur)
+                         (reverse cur)
+                         (lp)))))))
+         (define (cancel-all-and-signal!)
+           (let ((rem (atomic-box-swap! cmd-queue-box 'stopped)))
+             (when (pair? rem)
+               (for-each (lambda (msg) (cancel-reply! (car msg) (caddr msg)))
+                         rem)))
+           (let ((canceled
                   (cons 'result
-                        (safe-poll-result->result op err-code payload))))))
-           (define (drain-loop! mode)
-             (let ((cancel-queued? (not (eq? mode 'drain))))
-               (if (not (gm-pool-begin-shutdown! raw cancel-queued?))
-                   (cancel-all-and-signal!)
-                   (let dloop ()
-                     (if (= (hash-count (const #t) waiters) 0)
-                         (signal-condition! stop-done-cond)
-                         (let* ((ev (perform-operation poll-op))
-                                (poll-res (cdr ev)))
-                           (if (err? poll-res)
-                               (cancel-all-and-signal!)
-                               (begin
-                                 (deliver-poll-result! poll-res)
-                                 (dloop)))))))))
-           (with-exception-handler
-             (lambda (_ex)
-               (cancel-all-and-signal!))
-             (lambda ()
-               (let loop ()
-                 (let ((mode (atomic-box-ref closed-box)))
-                   (if mode
-                       (drain-loop! mode)
-                       (let ((ev (perform-operation choice-op)))
-                         (case (car ev)
-                           ((stop)
-                            (drain-loop! (or (atomic-box-ref closed-box) 'cancel)))
-                           ((cmd)
-                            (let* ((msg (cdr ev))
-                                   (op (cadr msg))
-                                   (submit-thunk (caddr msg))
-                                   (reply (cadddr msg))
-                                   (cur-mode (atomic-box-ref closed-box)))
-                              (if cur-mode
-                                  (begin
-                                    (complete-reply!
-                                     reply
-                                     (cons 'result
-                                           (err (make-kernel-error op
-                                                                   GM_ECANCELED
-                                                                   "io pool stopped"))))
-                                    (drain-loop! cur-mode))
-                                  (let ((sub-res
-                                         (with-exception-handler
-                                           (lambda (ex) (cons 'raise ex))
-                                           (lambda () (cons 'ok (submit-thunk)))
-                                           #:unwind? #t)))
-                                    (if (eq? (car sub-res) 'raise)
-                                        (complete-reply! reply sub-res)
-                                        (hashv-set! waiters (cdr sub-res) reply))
-                                    (loop)))))
-                           ((poll)
-                            (let ((poll-res (cdr ev)))
-                              (if (err? poll-res)
-                                  (cancel-all-and-signal!)
-                                  (begin
-                                    (deliver-poll-result! poll-res)
-                                    (loop)))))))))))
-             #:unwind? #t)))))))
+                        (err (make-kernel-error 'io-pool
+                                                GM_ECANCELED
+                                                "io pool stopped")))))
+             (hash-for-each
+              (lambda (_jid reply)
+                (complete-reply! reply canceled))
+              waiters)
+             (hash-clear! waiters)
+             (signal-condition! stop-done-cond)))
+         (define (deliver-poll-result! poll-res)
+           (let* ((item (ok-value poll-res))
+                  (jid (car item))
+                  (op (cadr item))
+                  (err-code (caddr item))
+                  (payload (cadddr item))
+                  (reply (hashv-ref waiters jid)))
+             (when reply
+               (hashv-remove! waiters jid)
+               (complete-reply!
+                reply
+                (cons 'result
+                      (safe-poll-result->result op err-code payload))))))
+         (define (drain-loop! mode)
+           (let ((rem (atomic-box-swap! cmd-queue-box 'stopped)))
+             (when (pair? rem)
+               (if (eq? mode 'drain)
+                   (for-each submit-one! (reverse rem))
+                   (for-each (lambda (msg)
+                               (cancel-reply! (car msg) (caddr msg)))
+                             rem))))
+           (let ((cancel-queued? (not (eq? mode 'drain)))
+                 (raw (atomic-box-ref raw-box)))
+             (if (not (and raw (gm-pool-begin-shutdown! raw cancel-queued?)))
+                 (cancel-all-and-signal!)
+                 (let dloop ()
+                   (if (= (hash-count (const #t) waiters) 0)
+                       (signal-condition! stop-done-cond)
+                       (let* ((ev (perform-operation poll-op))
+                              (poll-res (cdr ev)))
+                         (if (err? poll-res)
+                             (cancel-all-and-signal!)
+                             (begin
+                               (deliver-poll-result! poll-res)
+                               (dloop)))))))))
+         (with-exception-handler
+           (lambda (_ex)
+             (cancel-all-and-signal!))
+           (lambda ()
+             (let loop ()
+               (let ((mode (atomic-box-ref closed-box)))
+                 (if mode
+                     (drain-loop! mode)
+                     (let ((batch (take-pending-cmds!)))
+                       (if (pair? batch)
+                           (begin
+                             (for-each submit-one! batch)
+                             (loop))
+                           (let ((wake-cvar (make-condition)))
+                             (atomic-box-set! cmd-wake-box wake-cvar)
+                             (let ((batch2 (take-pending-cmds!)))
+                               (if (pair? batch2)
+                                   (begin
+                                     (for-each submit-one! batch2)
+                                     (loop))
+                                   (let* ((wake-op
+                                           (wrap-operation
+                                            (wait-operation wake-cvar)
+                                            (lambda () '(wake))))
+                                          (ev (perform-operation
+                                               (choice-operation stop-op
+                                                                 wake-op
+                                                                 poll-op))))
+                                     (case (car ev)
+                                       ((stop)
+                                        (drain-loop!
+                                         (or (atomic-box-ref closed-box)
+                                             'cancel)))
+                                       ((wake)
+                                        (loop))
+                                       ((poll)
+                                        (let ((poll-res (cdr ev)))
+                                          (if (err? poll-res)
+                                              (cancel-all-and-signal!)
+                                              (begin
+                                                (deliver-poll-result! poll-res)
+                                                (loop))))))))))))))))
+           #:unwind? #t))))))
 
 ;;; --- Pool lifecycle ---
 
 (define* (start-io-pool #:key (threads 4))
   (assert-exact-int-range 'start-io-pool 'threads threads 1 %i32-max)
-  (unless (current-scheduler)
-    (raise-assertion-error
-     'start-io-pool
-     "must be called inside a Fibers scheduler"))
+  (require-fibers-scheduler 'start-io-pool)
   (let ((raw (gm-pool-create threads)))
     (if (integer? raw)
         (err (errno->kernel-error 'io-pool-create raw))
-        (let* ((notify-mfd (make-managed-fd (gm-pool-notify-fd raw) #:guarded? #f))
-               (cmd-ch (make-channel))
-               (stop-req-cond (make-condition))
-               (stop-done-cond (make-condition))
-               (destroyed-cond (make-condition))
-               (pool (%make-io-pool raw
-                                    notify-mfd
-                                    cmd-ch
-                                    stop-req-cond
-                                    stop-done-cond
-                                    destroyed-cond
-                                    (make-atomic-box #f))))
-          (spawn-actor! pool)
-          (ok pool)))))
+        (let* ((dup-err #f)
+               (notify-mfd
+                (adopt-managed-fd!
+                 (lambda ()
+                   (let ((dfd (gm-pool-dup-notify-fd raw)))
+                     (when (< dfd 0)
+                       (set! dup-err dfd))
+                     dfd)))))
+          (if dup-err
+              (begin
+                (gm-pool-destroy! raw)
+                (err (errno->kernel-error 'io-pool-create dup-err)))
+              (let* ((cmd-queue-box (make-atomic-box '()))
+                     (cmd-wake-box (make-atomic-box (make-condition)))
+                     (stop-req-cond (make-condition))
+                     (stop-done-cond (make-condition))
+                     (destroyed-cond (make-condition))
+                     (pool (%make-io-pool (make-atomic-box raw)
+                                          notify-mfd
+                                          cmd-queue-box
+                                          cmd-wake-box
+                                          stop-req-cond
+                                          stop-done-cond
+                                          destroyed-cond
+                                          (make-atomic-box #f))))
+                (%io-pool-guardian pool)
+                (spawn-actor! pool)
+                (ok pool)))))))
 
 (define* (stop-io-pool! pool #:key (drain? #f))
   (unless (io-pool? pool)
     (raise-assertion-error
      'stop-io-pool!
      (format #f "expected io-pool, got ~s" pool)))
-  (unless (current-scheduler)
-    (raise-assertion-error
-     'stop-io-pool!
-     "must be called inside a Fibers scheduler"))
+  (require-fibers-scheduler 'stop-io-pool!)
   (let ((destroyed-cond (io-pool-destroyed-cond pool))
         (mode (if drain? 'drain 'cancel)))
     (if (atomic-box-compare-and-swap! (io-pool-closed-box pool) #f mode)
@@ -305,12 +363,12 @@
           (lambda ()
             (signal-condition! (io-pool-stop-req-cond pool))
             (perform-operation (wait-operation (io-pool-stop-done-cond pool)))
+            (let ((raw (atomic-box-swap! (io-pool-raw-box pool) #f)))
+              (when raw
+                (gm-pool-destroy! raw)))
             (let ((res (managed-fd-close!
                         (io-pool-notify-mfd pool)
-                        'io-pool-close
-                        #:before-close
-                        (lambda (_fd)
-                          (gm-pool-destroy-detach-fd! (io-pool-raw pool))))))
+                        'io-pool-close)))
               (signal-condition! destroyed-cond)
               res))
           #:unwind? #t))))
@@ -337,34 +395,35 @@
          (cleanup!)
          res)))))
 
-(define (pool-request pool op submit-thunk)
+(define (enqueue-pool-cmd! pool msg)
+  (let ((box (io-pool-cmd-queue-box pool)))
+    (let lp ()
+      (let ((cur (atomic-box-ref box)))
+        (if (eq? cur 'stopped)
+            #f
+            (let ((prev (atomic-box-compare-and-swap! box cur (cons msg cur))))
+              (if (eq? prev cur)
+                  (begin
+                    (signal-condition!
+                     (atomic-box-ref (io-pool-cmd-wake-box pool)))
+                    #t)
+                  (lp))))))))
+
+(define (pool-request pool op submit-proc)
   (unless (io-pool? pool)
     (raise-assertion-error
      op
      (format #f "expected io-pool, got ~s" pool)))
-  (unless (current-scheduler)
-    (raise-assertion-error
-     op
-     "must be called inside a Fibers scheduler"))
+  (require-fibers-scheduler op)
   (if (atomic-box-ref (io-pool-closed-box pool))
       (err (make-kernel-error op GM_ECANCELED "io pool stopped"))
-      (let* ((reply (make-pool-reply))
-             (sent?
-              (perform-operation
-               (choice-operation
-                (wrap-operation
-                 (put-operation (io-pool-cmd-ch pool)
-                                (list 'submit op submit-thunk reply))
-                 (lambda () #t))
-                (wrap-operation
-                 (wait-operation (io-pool-stop-req-cond pool))
-                 (lambda () #f))
-                (wrap-operation
-                 (wait-operation (io-pool-stop-done-cond pool))
-                 (lambda () #f))))))
-        (if (not sent?)
+      (let ((reply (make-pool-reply)))
+        (if (not (enqueue-pool-cmd! pool (list op submit-proc reply)))
             (err (make-kernel-error op GM_ECANCELED "io pool stopped"))
             (let ((res (await-reply reply)))
+              ;; Retain `pool' across `await-reply' so `%io-pool-guardian'
+              ;; cannot collect an ephemeral pool while a request is in flight.
+              (atomic-box-ref (io-pool-closed-box pool))
               (if (eq? (car res) 'raise)
                   (raise-exception (cdr res))
                   (cdr res)))))))
@@ -378,8 +437,8 @@
     (when max-bytes
       (assert-exact-int-range 'io-read-file 'max-bytes max-bytes 0 %u64-max))
     (pool-request pool 'read-file
-                  (lambda ()
-                    (gm-pool-submit-read-file! (io-pool-raw pool) c-path max-bytes)))))
+                  (lambda (raw)
+                    (gm-pool-submit-read-file! raw c-path max-bytes)))))
 
 (define* (io-write-file pool path data #:key (start 0) (count #f) (atomic? #f))
   "Write DATA (bytevector or string encoded as UTF-8) to PATH.
@@ -394,34 +453,29 @@ START and COUNT are byte offsets into the encoded bytevector."
                (raise-assertion-error
                 'io-write-file
                 (format #f "expected bytevector or string, got ~s" data)))))
-         (blen (bytevector-length bv)))
-    (assert-exact-int-range 'io-write-file 'start start 0 blen)
-    (let* ((avail (- blen start))
-           (len (if count
-                    (begin
-                      (assert-exact-int-range 'io-write-file 'count count 0 avail)
-                      count)
-                    avail)))
-      (pool-request pool 'write-file
-                    (lambda ()
-                      (gm-pool-submit-write-file! (io-pool-raw pool)
-                                                  c-path bv start len atomic?))))))
+         (len (validate-bv-slice 'io-write-file bv start count)))
+    (pool-request pool 'write-file
+                  (lambda (raw)
+                    (gm-pool-submit-write-file! raw
+                                                c-path bv start len atomic?)))))
 
 (define* (io-stat pool path #:key (follow-links? #t))
   (unless (io-pool? pool)
     (raise-assertion-error 'io-stat (format #f "expected io-pool, got ~s" pool)))
   (let ((c-path (path->c-bytes 'io-stat path)))
     (pool-request pool 'stat
-                  (lambda ()
-                    (gm-pool-submit-stat! (io-pool-raw pool) c-path follow-links?)))))
+                  (lambda (raw)
+                    (gm-pool-submit-stat! raw c-path follow-links?)))))
 
-(define (io-readdir pool path)
+(define* (io-readdir pool path #:key (max-bytes #f))
   (unless (io-pool? pool)
     (raise-assertion-error 'io-readdir (format #f "expected io-pool, got ~s" pool)))
   (let ((c-path (path->c-bytes 'io-readdir path)))
+    (when max-bytes
+      (assert-exact-int-range 'io-readdir 'max-bytes max-bytes 0 %u64-max))
     (pool-request pool 'readdir
-                  (lambda ()
-                    (gm-pool-submit-readdir! (io-pool-raw pool) c-path)))))
+                  (lambda (raw)
+                    (gm-pool-submit-readdir! raw c-path max-bytes)))))
 
 (define* (io-getaddrinfo pool host #:key (service #f))
   (unless (io-pool? pool)
@@ -430,8 +484,8 @@ START and COUNT are byte offsets into the encoded bytevector."
   (when service
     (assert-nul-free-string 'io-getaddrinfo 'service service))
   (pool-request pool 'getaddrinfo
-                (lambda ()
-                  (gm-pool-submit-getaddrinfo! (io-pool-raw pool) host service))))
+                (lambda (raw)
+                  (gm-pool-submit-getaddrinfo! raw host service))))
 
 (define (io-fsync pool target)
   (unless (io-pool? pool)
@@ -449,13 +503,13 @@ START and COUNT are byte offsets into the encoded bytevector."
             (format #f "expected exact fd integer, os-path, or string, got ~s"
                     target))))))
     (pool-request pool 'fsync
-                  (lambda ()
-                    (gm-pool-submit-fsync! (io-pool-raw pool) c-target)))))
+                  (lambda (raw)
+                    (gm-pool-submit-fsync! raw c-target)))))
 
 (define (io-sleep-us pool usec)
   (unless (io-pool? pool)
     (raise-assertion-error 'io-sleep-us (format #f "expected io-pool, got ~s" pool)))
   (assert-exact-int-range 'io-sleep-us 'usec usec 0 %u64-max)
   (pool-request pool 'sleep-us
-                (lambda ()
-                  (gm-pool-submit-sleep-us! (io-pool-raw pool) usec))))
+                (lambda (raw)
+                  (gm-pool-submit-sleep-us! raw usec))))

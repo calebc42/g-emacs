@@ -16,16 +16,18 @@ GUILE_EFF_VER := $(patsubst guile-%,%,$(GUILE_PKG))
 
 ifeq ($(GUILE_PKG),guile-4.0)
   WHIPPET_FLAG := -DGUIXMACS_WHIPPET=1
+  TOOL_GC_ENV  := GUILE_GC_OPTIONS="$${GUILE_GC_OPTIONS:-heap-size-policy=growable,heap-size=128m,heap-expansiveness=3.0}"
 else
   WHIPPET_FLAG := -DGUIXMACS_WHIPPET=0
+  TOOL_GC_ENV  :=
 endif
 
 GUILE        ?= $(shell $(PKG_CONFIG) --variable=guile $(GUILE_PKG) 2>/dev/null || echo guile)
 GUILD        ?= $(shell $(PKG_CONFIG) --variable=guild $(GUILE_PKG) 2>/dev/null || echo guild)
-GUILE_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(GUILE_PKG) 2>/dev/null)
+GUILE_CFLAGS := $(subst -I,-isystem ,$(shell $(PKG_CONFIG) --cflags $(GUILE_PKG) 2>/dev/null))
 GUILE_LIBS   := $(shell $(PKG_CONFIG) --libs $(GUILE_PKG) 2>/dev/null)
 
-TS_CFLAGS := $(shell $(PKG_CONFIG) --cflags tree-sitter 2>/dev/null)
+TS_CFLAGS := $(subst -I,-isystem ,$(shell $(PKG_CONFIG) --cflags tree-sitter 2>/dev/null))
 TS_LIBS   := $(shell $(PKG_CONFIG) --libs tree-sitter 2>/dev/null)
 
 # Optional store paths baked into bin/guixmacs by Guix (avoids outer shell wrapper)
@@ -42,7 +44,7 @@ GUILE_CCACHE_DIR := $(LIBDIR)/guile/$(GUILE_EFF_VER)/site-ccache
 GUILE_EXT_DIR    := $(LIBDIR)/guile/$(GUILE_EFF_VER)/extensions
 
 # --- Directories & Sources ---
-BUILD_DIR    := build
+BUILD_DIR    ?= build
 OBJ_DIR      := $(BUILD_DIR)/obj
 CCACHE_DIR   := $(BUILD_DIR)/ccache
 SCM_DIR      := scm
@@ -65,8 +67,12 @@ TS_SMOKE_BIN := $(BUILD_DIR)/test-treesitter-smoke
 # --- Strict C11 & Guile Compiler Flags ---
 BASE_CFLAGS := -std=c11 -O2 -g -D_GNU_SOURCE \
                -Wall -Wextra -Werror -Wpedantic -Wshadow \
+               -Wformat=2 -Wformat-security -Wstrict-prototypes -Wvla \
+               -fstack-protector-strong -fstack-clash-protection \
+               -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
                -MMD -MP
-KERNEL_CFLAGS   := $(BASE_CFLAGS) -fPIC $(GUILE_CFLAGS) -Ic/kernel \
+HARDEN_LDFLAGS := -Wl,-z,relro,-z,now -Wl,-z,noexecstack
+KERNEL_CFLAGS   := $(BASE_CFLAGS) -fPIC -fvisibility=hidden $(GUILE_CFLAGS) $(TS_CFLAGS) -Ic/kernel \
                    $(WHIPPET_FLAG) \
                    -DGUIXMACS_VERSION='"$(VERSION)"'
 LAUNCHER_CFLAGS := $(BASE_CFLAGS) $(GUILE_CFLAGS) $(TS_CFLAGS) -Ic/kernel \
@@ -74,7 +80,8 @@ LAUNCHER_CFLAGS := $(BASE_CFLAGS) $(GUILE_CFLAGS) $(TS_CFLAGS) -Ic/kernel \
                    -DGUIXMACS_VERSION='"$(VERSION)"' \
                    -DGUIXMACS_GUILE_EFF_VER='"$(GUILE_EFF_VER)"' \
                    -DGUIXMACS_BAKED_LOAD_PATH='"$(BAKED_GUILE_LOAD_PATH)"' \
-                   -DGUIXMACS_BAKED_COMPILED_PATH='"$(BAKED_GUILE_COMPILED_PATH)"'
+                   -DGUIXMACS_BAKED_COMPILED_PATH='"$(BAKED_GUILE_COMPILED_PATH)"' \
+                   -DGUIXMACS_BAKED_TS_GRAMMAR_PATHS='"$(TS_GRAMMAR_PATHS)"'
 
 GUILD_FLAGS := -O2 \
                -Warity-mismatch \
@@ -83,8 +90,8 @@ GUILD_FLAGS := -O2 \
                -Wshadowed-toplevel
 
 # --- Primary Targets ---
-.PHONY: all check check-invariants check-unit check-image check-inspect check-repl check-treesitter check-stress \
-        bench-boot repl install clean print-config check-toolchain
+.PHONY: all check check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-stress \
+        check-ubsan bench-boot bench-rope repl install clean print-config check-toolchain
 
 all: check-toolchain $(KERNEL_LIB) $(LAUNCHER_BIN) $(SCM_GOS) $(CORE_GO)
 
@@ -106,8 +113,8 @@ $(OBJ_DIR)/kernel/%.o: c/kernel/%.c | $(OBJ_DIR)/kernel
 
 $(KERNEL_LIB): $(KERNEL_OBJS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC) -shared -Wl,-soname,libguixmacs-kernel.so $(LDFLAGS) \
-	      -o $@ $(KERNEL_OBJS) $(GUILE_LIBS) -lpthread
+	$(CC) -shared -Wl,-soname,libguixmacs-kernel.so $(HARDEN_LDFLAGS) $(LDFLAGS) \
+	      -o $@ $(KERNEL_OBJS) $(GUILE_LIBS) $(TS_LIBS) -ldl -lpthread
 
 # C11 ELF Launcher (triggers Guix make-dynamic-linker-cache)
 $(LAUNCHER_OBJ): $(LAUNCHER_SRC) | $(OBJ_DIR)/launcher
@@ -116,15 +123,15 @@ $(LAUNCHER_OBJ): $(LAUNCHER_SRC) | $(OBJ_DIR)/launcher
 
 $(LAUNCHER_BIN): $(LAUNCHER_OBJ) $(KERNEL_LIB) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC) $(LDFLAGS) -o $@ $(LAUNCHER_OBJ) \
+	$(CC) $(HARDEN_LDFLAGS) $(LDFLAGS) -o $@ $(LAUNCHER_OBJ) \
 	      -L$(BUILD_DIR) -Wl,-rpath,$(LIBDIR) \
 	      -lguixmacs-kernel $(GUILE_LIBS) \
 	      -Wl,--no-as-needed $(TS_LIBS) -Wl,--as-needed -lpthread
 
 # Auto-generated topological per-module .go DAG (parallel make -j safe)
-$(SCM_DEPS_MK): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/gen-scm-deps.scm
+$(SCM_DEPS_MK): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/gen-scm-deps.scm tools/manifest-lib.scm
 	@mkdir -p $(dir $@)
-	GUILE_AUTO_COMPILE=0 \
+	$(TOOL_GC_ENV) GUILE_AUTO_COMPILE=0 \
 	$(GUILE) --no-auto-compile tools/gen-scm-deps.scm $(SCM_DIR)/manifest.scm $(SCM_DIR) $(CCACHE_DIR) $@
 
 NO_SCM_DEPS_GOALS := clean print-config
@@ -138,7 +145,7 @@ endif
 # Per-module Scheme .go compilation (strict warning-as-error + atomic rename)
 $(CCACHE_DIR)/%.go: $(SCM_DIR)/%.scm tools/compile-go.scm $(KERNEL_LIB)
 	@mkdir -p $(dir $@)
-	GUILE_AUTO_COMPILE=0 \
+	$(TOOL_GC_ENV) GUILE_AUTO_COMPILE=0 \
 	GUILE_LOAD_PATH="$(CURDIR)/$(SCM_DIR)$${GUILE_LOAD_PATH:+:$$GUILE_LOAD_PATH}" \
 	GUILE_LOAD_COMPILED_PATH="$(CURDIR)/$(CCACHE_DIR)$${GUILE_LOAD_COMPILED_PATH:+:$$GUILE_LOAD_COMPILED_PATH}" \
 	GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}" \
@@ -146,9 +153,9 @@ $(CCACHE_DIR)/%.go: $(SCM_DIR)/%.scm tools/compile-go.scm $(KERNEL_LIB)
 	$(GUILE) --no-auto-compile tools/compile-go.scm $< $@
 
 # Consolidated single-file core.go ELF bytecode archive
-$(CORE_GO): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/bundle-go.scm $(KERNEL_LIB) | $(BUILD_DIR)
+$(CORE_GO): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/bundle-go.scm tools/manifest-lib.scm $(KERNEL_LIB) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	GUILE_AUTO_COMPILE=0 \
+	$(TOOL_GC_ENV) GUILE_AUTO_COMPILE=0 \
 	GUILE_LOAD_PATH="$(CURDIR)/$(SCM_DIR)$${GUILE_LOAD_PATH:+:$$GUILE_LOAD_PATH}" \
 	GUILE_EXTENSIONS_PATH="$(CURDIR)/$(BUILD_DIR)$${GUILE_EXTENSIONS_PATH:+:$$GUILE_EXTENSIONS_PATH}" \
 	LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
@@ -156,7 +163,7 @@ $(CORE_GO): $(SCM_DIR)/manifest.scm $(SCM_SRCS) tools/bundle-go.scm $(KERNEL_LIB
 
 # Pure-C11 Tree-sitter Smoke Test Binary
 $(TS_SMOKE_BIN): tests/test-treesitter-smoke.c | $(BUILD_DIR)
-	$(CC) $(BASE_CFLAGS) $(TS_CFLAGS) $(CFLAGS) $(LDFLAGS) \
+	$(CC) $(BASE_CFLAGS) $(TS_CFLAGS) $(CFLAGS) $(HARDEN_LDFLAGS) $(LDFLAGS) \
 	      -o $@ $< $(TS_LIBS) -ldl
 
 # Verification Targets (in-tree LD_LIBRARY_PATH; zero build-dir rpath leak)
@@ -175,7 +182,7 @@ DEV_ENV = GUILE_AUTO_COMPILE=0 \
 repl: check-toolchain $(LAUNCHER_BIN)
 	$(DEV_ENV) $(LAUNCHER_BIN) --repl
 
-check: check-invariants check-unit check-image check-inspect check-repl check-treesitter check-stress
+check: check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-stress
 
 check-invariants: $(KERNEL_LIB) $(LAUNCHER_BIN)
 	bash tests/test-static-invariants.sh $(KERNEL_LIB) $(LAUNCHER_BIN)
@@ -192,11 +199,31 @@ check-inspect: $(LAUNCHER_BIN) $(CORE_GO)
 check-repl: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-repl.scm
 
-check-treesitter: $(TS_SMOKE_BIN)
+check-rope: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-rope.scm
+
+bench-rope: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/bench-rope.scm
+
+check-treesitter: $(TS_SMOKE_BIN) $(LAUNCHER_BIN) $(CORE_GO)
 	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(TS_SMOKE_BIN)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-treesitter.scm
+
+check-buffer: $(LAUNCHER_BIN) $(CORE_GO)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-buffer-fuzz.scm
+
+check-display-map: $(LAUNCHER_BIN) $(CORE_GO)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-display-map.scm
 
 check-stress: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-fibers-stress.scm
+
+check-ubsan:
+	$(MAKE) BUILD_DIR=build-ubsan \
+	  CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" \
+	  LDFLAGS="-fsanitize=undefined" \
+	  clean all check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-stress
+	rm -rf build-ubsan
 
 bench-boot: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(GUILE) --no-auto-compile tests/bench-boot.scm $(LAUNCHER_BIN)

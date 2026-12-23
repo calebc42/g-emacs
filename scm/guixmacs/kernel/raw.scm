@@ -18,7 +18,9 @@
             GM_ENOENT
             GM_EACCES
             GM_ESRCH
+            GM_ECHILD
             GM_EMFILE
+            GM_ENAMETOOLONG
             ;; UTF-8 & raw-bytes boundary primitives
             gm-utf8-valid?
             gm-utf8-scan-prefix
@@ -36,12 +38,12 @@
             gm-epoll-poll!
             gm-signalfd-create
             gm-signalfd-read!
-            gm-signalfd-unblock!
             gm-signalfd-release-fd!
             gm-timerfd-create
             gm-timerfd-arm!
             gm-timerfd-read!
             ;; epoll & signal constants
+            GM_EPOLL_MAX_BATCH
             GM_EPOLL_CTL_ADD
             GM_EPOLL_CTL_MOD
             GM_EPOLL_CTL_DEL
@@ -60,7 +62,6 @@
             GM_SIGUSR1
             GM_SIGUSR2
             ;; PTY primitives
-            <gm-pty>
             gm-pty-spawn
             gm-pty?
             gm-pty-fd
@@ -76,10 +77,10 @@
             gm-pty-detach-fd!
             gm-pty-close!
             ;; Pure-C11 worker pool primitives
-            <gm-pool>
             gm-pool-create
             gm-pool?
             gm-pool-notify-fd
+            gm-pool-dup-notify-fd
             gm-pool-submit-read-file!
             gm-pool-submit-write-file!
             gm-pool-submit-stat!
@@ -90,7 +91,67 @@
             gm-pool-poll!
             gm-pool-begin-shutdown!
             gm-pool-destroy!
-            gm-pool-destroy-detach-fd!))
+            gm-pool-destroy-detach-fd!
+            ;; M1A 128-byte Rope chunk C11 bitmask primitives
+            gm-chunk-analyze!
+            gm-chunk-build-masks
+            gm-chunk-byte->point
+            gm-chunk-point->byte
+            gm-chunk-byte->counts
+            gm-chunk-count->byte
+            gm-chunk-valid-split-offset
+            gm-chunk-char-boundary?
+            gm-rope-chunk-bytevector
+            GM_CHUNK_BLOCK_BYTES
+            GM_CHUNK_MAX_BYTES
+            GM_CHUNK_MIN_BYTES
+            GM_CHUNK_BLOCK_MASKS_LEN
+            GM_CHUNK_MASKS_LEN
+            GM_CHUNK_FLAG_NON_ASCII
+            GM_CHUNK_FLAG_TABS
+            GM_CHUNK_FLAG_RAW_BYTES
+            GM_CHUNK_FLAG_CR
+            ;; M1B Incremental Tree-sitter C11 leaf primitives
+            gm-ts-load-language
+            gm-ts-language-abi-version
+            gm-ts-parser-new
+            gm-ts-parser?
+            gm-ts-parser-free!
+            gm-ts-parser-set-language!
+            gm-ts-parser-reset!
+            gm-ts-parser-set-included-ranges!
+            gm-ts-parser-parse-slice!
+            gm-ts-tree?
+            gm-ts-tree-copy
+            gm-ts-tree-free!
+            gm-ts-tree-edit!
+            gm-ts-tree-changed-ranges
+            gm-ts-tree-root-node
+            gm-ts-node-type
+            gm-ts-node-symbol
+            gm-ts-node-flags
+            gm-ts-node-range
+            gm-ts-node-child-counts
+            gm-ts-node-child
+            gm-ts-node-named-child
+            gm-ts-node-child-by-field-name
+            gm-ts-node-parent
+            gm-ts-node-next-named-sibling
+            gm-ts-node-prev-named-sibling
+            gm-ts-node-descendant-for-byte-range
+            gm-ts-node-named-descendant-for-byte-range
+            gm-ts-node-sexp
+            gm-ts-query-new
+            gm-ts-query?
+            gm-ts-query-free!
+            gm-ts-query-capture-names
+            gm-ts-query-pattern-count
+            gm-ts-query-captures-in-range
+            GM_TS_NODE_FLAG_NAMED
+            GM_TS_NODE_FLAG_HAS_ERROR
+            GM_TS_NODE_FLAG_MISSING
+            GM_TS_NODE_FLAG_EXTRA
+            GM_TS_NODE_FLAG_ERROR))
 
 (eval-when (expand load eval)
   (load-extension "libguixmacs-kernel" "scm_init_guixmacs_kernel"))

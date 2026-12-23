@@ -94,20 +94,31 @@ with zero Rust or Node.js build dependencies."
                   (let ((so-name (string-append "libtree-sitter-" #$lang ".so")))
                     (cond
                      ((file-exists? "src/scanner.cc")
-                      (invoke #$(cc-for-target) "-std=c11" "-O2" "-g" "-fPIC" "-Isrc"
-                              "-c" "src/parser.c" "-o" "parser.o")
-                      (invoke #$(cxx-for-target) "-O2" "-g" "-fPIC" "-fno-exceptions" "-Isrc"
-                              "-c" "src/scanner.cc" "-o" "scanner.o")
+                      (invoke #$(cc-for-target) "-std=c11" "-O2" "-g" "-fPIC"
+                              "-fstack-protector-strong" "-fstack-clash-protection"
+                              "-U_FORTIFY_SOURCE" "-D_FORTIFY_SOURCE=2"
+                              "-Isrc" "-c" "src/parser.c" "-o" "parser.o")
+                      (invoke #$(cxx-for-target) "-O2" "-g" "-fPIC" "-fno-exceptions"
+                              "-fstack-protector-strong" "-fstack-clash-protection"
+                              "-U_FORTIFY_SOURCE" "-D_FORTIFY_SOURCE=2"
+                              "-Isrc" "-c" "src/scanner.cc" "-o" "scanner.o")
                       (invoke #$(cxx-for-target) "-shared"
+                              "-Wl,-z,relro,-z,now" "-Wl,-z,noexecstack"
                               (string-append "-Wl,-soname," so-name)
                               "-o" so-name "parser.o" "scanner.o"))
                      ((file-exists? "src/scanner.c")
                       (invoke #$(cc-for-target) "-std=c11" "-O2" "-g" "-shared" "-fPIC"
+                              "-fstack-protector-strong" "-fstack-clash-protection"
+                              "-U_FORTIFY_SOURCE" "-D_FORTIFY_SOURCE=2"
+                              "-Wl,-z,relro,-z,now" "-Wl,-z,noexecstack"
                               (string-append "-Wl,-soname," so-name)
                               "-Isrc" "src/parser.c" "src/scanner.c"
                               "-o" so-name))
                      (else
                       (invoke #$(cc-for-target) "-std=c11" "-O2" "-g" "-shared" "-fPIC"
+                              "-fstack-protector-strong" "-fstack-clash-protection"
+                              "-U_FORTIFY_SOURCE" "-D_FORTIFY_SOURCE=2"
+                              "-Wl,-z,relro,-z,now" "-Wl,-z,noexecstack"
                               (string-append "-Wl,-soname," so-name)
                               "-Isrc" "src/parser.c"
                               "-o" so-name)))))))

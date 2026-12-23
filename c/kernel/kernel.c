@@ -7,7 +7,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -27,6 +30,13 @@ gm_set_nonblock_cloexec (int fd)
     return -errno;
 
   return 0;
+}
+
+void
+gm_assert_mutable_bytevector (SCM bv, int bv_arg_pos, const char *func_name)
+{
+  if (!gm_is_mutable_bytevector (bv))
+    scm_wrong_type_arg_msg (func_name, bv_arg_pos, bv, "mutable bytevector");
 }
 
 void
@@ -54,15 +64,143 @@ gm_bytevector_slice_bounds (SCM bv, int bv_arg_pos, SCM s_start, SCM s_count,
 }
 
 void
+gm_mutable_bytevector_slice_bounds (SCM bv, int bv_arg_pos, SCM s_start, SCM s_count,
+                                    size_t *out_start, size_t *out_len,
+                                    const char *func_name)
+{
+  gm_assert_mutable_bytevector (bv, bv_arg_pos, func_name);
+  gm_bytevector_slice_bounds (bv, bv_arg_pos, s_start, s_count,
+                              out_start, out_len, func_name);
+}
+
+void
 gm_bytevector_slice (SCM bv, int bv_arg_pos, SCM s_start, SCM s_count,
-                     uint8_t **out_ptr, size_t *out_len,
+                     const uint8_t **out_ptr, size_t *out_len,
                      const char *func_name)
 {
   size_t start = 0;
   size_t count = 0;
   gm_bytevector_slice_bounds (bv, bv_arg_pos, s_start, s_count, &start, &count, func_name);
-  *out_ptr = ((uint8_t *) SCM_BYTEVECTOR_CONTENTS (bv)) + start;
+  const uint8_t *base = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (bv);
+  *out_ptr = (count == 0) ? NULL : (base + start);
   *out_len = count;
+}
+
+#if UINTPTR_MAX > 0xffffffffUL
+#define GM_HANDLE_IDX_BITS 20U
+#else
+#define GM_HANDLE_IDX_BITS 14U
+#endif
+
+#define GM_HANDLE_MAX_SLOTS ((size_t) 1U << GM_HANDLE_IDX_BITS)
+#define GM_HANDLE_IDX_MASK  (((uintptr_t) 1U << GM_HANDLE_IDX_BITS) - (uintptr_t) 1U)
+#define GM_HANDLE_TAG_MASK  ((~(uintptr_t) 0U) >> GM_HANDLE_IDX_BITS)
+
+static _Atomic uint64_t g_handle_salt = 0x9e3779b97f4a7c15ULL;
+
+static uint64_t
+gm_splitmix64 (uint64_t x)
+{
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31U);
+}
+
+void
+gm_handle_seed_init (void)
+{
+  uint64_t seed = 0;
+  ssize_t r = getrandom (&seed, sizeof (seed), GRND_NONBLOCK);
+  if (r != (ssize_t) sizeof (seed) || seed == 0)
+    {
+      struct timespec ts;
+      uint64_t clk = 0;
+      if (clock_gettime (CLOCK_MONOTONIC, &ts) == 0)
+        clk = ((uint64_t) ts.tv_sec << 32U) ^ (uint64_t) ts.tv_nsec;
+      seed = gm_splitmix64 (clk ^ (uint64_t) (uintptr_t) &g_handle_salt
+                            ^ (uint64_t) getpid ());
+      if (seed == 0)
+        seed = 0x9e3779b97f4a7c15ULL;
+    }
+  atomic_store_explicit (&g_handle_salt, seed, memory_order_relaxed);
+}
+
+uintptr_t
+gm_handle_register_locked (gm_handle_table_t *ht, void *ptr)
+{
+  if (!ptr)
+    return 0;
+  if (ht->free_head == GM_HANDLE_NONE)
+    {
+      if (ht->cap >= GM_HANDLE_MAX_SLOTS)
+        return 0;
+      size_t new_cap = (ht->cap == 0) ? 16U : (ht->cap * 2U);
+      if (new_cap > GM_HANDLE_MAX_SLOTS)
+        new_cap = GM_HANDLE_MAX_SLOTS;
+      gm_handle_slot_t *ns = (gm_handle_slot_t *) realloc (
+        ht->slots, new_cap * sizeof (gm_handle_slot_t));
+      if (!ns)
+        return 0;
+      for (size_t i = ht->cap; i < new_cap; i++)
+        {
+          ns[i].ptr = NULL;
+          ns[i].token = 0;
+          ns[i].gen = 0;
+          ns[i].next_free = (i + 1U < new_cap) ? (i + 1U) : GM_HANDLE_NONE;
+        }
+      ht->slots = ns;
+      ht->free_head = ht->cap;
+      ht->cap = new_cap;
+    }
+
+  size_t idx = ht->free_head;
+  gm_handle_slot_t *slot = &ht->slots[idx];
+  ht->free_head = slot->next_free;
+  slot->next_free = GM_HANDLE_NONE;
+
+  uint64_t salt = atomic_load_explicit (&g_handle_salt, memory_order_relaxed);
+  uintptr_t salt_tag = (uintptr_t) (gm_splitmix64 (salt ^ (uint64_t) idx) >> GM_HANDLE_IDX_BITS);
+  slot->gen = (slot->gen + (uintptr_t) 1U) & GM_HANDLE_TAG_MASK;
+  uintptr_t tag = ((slot->gen * (uintptr_t) 0x9e3779b9UL) + salt_tag) & GM_HANDLE_TAG_MASK;
+  if (tag == 0)
+    {
+      slot->gen = (slot->gen + (uintptr_t) 1U) & GM_HANDLE_TAG_MASK;
+      tag = ((slot->gen * (uintptr_t) 0x9e3779b9UL) + salt_tag) & GM_HANDLE_TAG_MASK;
+    }
+
+  uintptr_t tok = (tag << GM_HANDLE_IDX_BITS) | ((uintptr_t) idx & GM_HANDLE_IDX_MASK);
+  slot->ptr = ptr;
+  slot->token = tok;
+  return tok;
+}
+
+void *
+gm_handle_lookup_locked (const gm_handle_table_t *ht, uintptr_t tok)
+{
+  if (tok == 0)
+    return NULL;
+  size_t idx = (size_t) (tok & GM_HANDLE_IDX_MASK);
+  if (idx >= ht->cap || ht->slots[idx].token != tok)
+    return NULL;
+  return ht->slots[idx].ptr;
+}
+
+void *
+gm_handle_take_locked (gm_handle_table_t *ht, uintptr_t tok)
+{
+  if (tok == 0)
+    return NULL;
+  size_t idx = (size_t) (tok & GM_HANDLE_IDX_MASK);
+  if (idx >= ht->cap || ht->slots[idx].token != tok)
+    return NULL;
+  gm_handle_slot_t *slot = &ht->slots[idx];
+  void *ptr = slot->ptr;
+  slot->ptr = NULL;
+  slot->token = 0;
+  slot->next_free = ht->free_head;
+  ht->free_head = idx;
+  return ptr;
 }
 
 static SCM
@@ -112,6 +250,19 @@ gm_fd_set_nonblock_x (SCM s_fd)
   return scm_from_int (gm_set_nonblock_cloexec (fd));
 }
 
+static inline const char *
+gm_strerror_from_gnu (char *res, const char *buf)
+{
+  (void) buf;
+  return res ? res : "unknown error";
+}
+
+static inline const char *
+gm_strerror_from_xsi (int rc, const char *buf)
+{
+  return (rc == 0 && buf[0] != '\0') ? buf : "unknown error";
+}
+
 static SCM
 gm_errno_to_string (SCM s_err)
 {
@@ -119,14 +270,19 @@ gm_errno_to_string (SCM s_err)
   unsigned int ucode = (code < 0) ? (0U - (unsigned int) code) : (unsigned int) code;
   int ecode = (ucode > (unsigned int) INT_MAX) ? 0 : (int) ucode;
   char buf[256];
-  const char *msg = strerror_r (ecode, buf, sizeof (buf));
-  const char *res = msg ? msg : "unknown error";
+  buf[0] = '\0';
+  const char *res = _Generic (strerror_r (ecode, buf, sizeof (buf)),
+                              char *: gm_strerror_from_gnu,
+                              int: gm_strerror_from_xsi) (
+    strerror_r (ecode, buf, sizeof (buf)), buf);
   return gm_utf8_to_scm_lossy (res, strlen (res));
 }
 
 GM_API void
 scm_init_guixmacs_kernel (void)
 {
+  gm_handle_seed_init ();
+
   GM_DEF_GSUBR ("gm-kernel-abi-version", 0, 0, 0, gm_kernel_abi_version);
   GM_DEF_GSUBR ("gm-kernel-version", 0, 0, 0, gm_kernel_version);
   GM_DEF_GSUBR ("gm-kernel-whippet?", 0, 0, 0, gm_kernel_whippet_p);
@@ -142,10 +298,14 @@ scm_init_guixmacs_kernel (void)
   scm_c_define ("GM_ENOENT", scm_from_int (ENOENT));
   scm_c_define ("GM_EACCES", scm_from_int (EACCES));
   scm_c_define ("GM_ESRCH", scm_from_int (ESRCH));
+  scm_c_define ("GM_ECHILD", scm_from_int (ECHILD));
   scm_c_define ("GM_EMFILE", scm_from_int (EMFILE));
+  scm_c_define ("GM_ENAMETOOLONG", scm_from_int (ENAMETOOLONG));
 
   gm_init_utf8 ();
   gm_init_fds ();
   gm_init_pty ();
   gm_init_pool ();
+  gm_init_chunk ();
+  gm_init_treesitter ();
 }

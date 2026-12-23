@@ -47,7 +47,9 @@
             os-path-basename
             ;; Raw process argv & environment bytes
             raw-command-line-paths
-            getenv-os-path))
+            getenv-os-path
+            ;; Shared bytevector slice validation
+            validate-bv-slice))
 
 ;;; --- Slice validation helpers ---
 
@@ -331,10 +333,10 @@
   (unless (bytevector? bv)
     (raise-assertion-error 'bytevector->os-path
                            (format #f "expected bytevector, got ~s" bv)))
-  (when (bv-contains-nul? bv)
-    (raise-assertion-error 'bytevector->os-path
-                           "path bytevector contains NUL byte"))
   (let ((copy (bytevector-copy bv)))
+    (when (bv-contains-nul? copy)
+      (raise-assertion-error 'bytevector->os-path
+                             "path bytevector contains NUL byte"))
     (call-with-values (lambda () (gm-utf8-decode-strict copy 0 (bytevector-length copy)))
       (lambda (str _bad)
         (%make-os-path copy str)))))

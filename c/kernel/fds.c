@@ -94,10 +94,8 @@ gm_epoll_poll_x (SCM s_epfd, SCM s_fds_bv, SCM s_events_bv)
   static const char fn[] = "gm-epoll-poll!";
   int epfd = scm_to_int (s_epfd);
 
-  if (!scm_is_bytevector (s_fds_bv))
-    scm_wrong_type_arg (fn, 2, s_fds_bv);
-  if (!scm_is_bytevector (s_events_bv))
-    scm_wrong_type_arg (fn, 3, s_events_bv);
+  gm_assert_mutable_bytevector (s_fds_bv, 2, fn);
+  gm_assert_mutable_bytevector (s_events_bv, 3, fn);
 
   size_t cap_fds = SCM_BYTEVECTOR_LENGTH (s_fds_bv) / sizeof (int32_t);
   size_t cap_evs = SCM_BYTEVECTOR_LENGTH (s_events_bv) / sizeof (uint32_t);
@@ -112,6 +110,8 @@ gm_epoll_poll_x (SCM s_epfd, SCM s_fds_bv, SCM s_events_bv)
   GM_RETRY_EINTR (n, epoll_wait (epfd, evs, (int) cap, 0));
   if (n < 0)
     return scm_from_int (-errno);
+  if (n == 0)
+    return scm_from_int (0);
 
   uint8_t *fds_out = (uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_fds_bv);
   uint8_t *evs_out = (uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_events_bv);
@@ -176,31 +176,15 @@ default_sig_bit (int sig)
 }
 
 static int
-gm_is_forbidden_signal (int sig)
+gm_is_managed_signal (int sig)
 {
-  if (sig <= 0 || sig >= NSIG)
-    return 1;
-  if (sig == SIGKILL || sig == SIGSTOP)
-    return 1;
-#ifdef SIGPWR
-  if (sig == SIGPWR)
-    return 1;
-#endif
-#ifdef SIGXCPU
-  if (sig == SIGXCPU)
-    return 1;
-#endif
-  if (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE || sig == SIGILL)
-    return 1;
-#ifdef SIGSYS
-  if (sig == SIGSYS)
-    return 1;
-#endif
-#ifdef SIGRTMIN
-  if (sig > 31 && sig < SIGRTMIN)
-    return 1;
-#endif
-  return 0;
+  return (sig == SIGINT
+          || sig == SIGTERM
+          || sig == SIGHUP
+          || sig == SIGCHLD
+          || sig == SIGWINCH
+          || sig == SIGUSR1
+          || sig == SIGUSR2);
 }
 
 static int
@@ -218,7 +202,7 @@ parse_signal_list (const char *fn, SCM s_sig_list,
   for (long i = 0; i < llen; i++, cur = scm_cdr (cur))
     {
       int sig = scm_to_int (scm_car (cur));
-      if (gm_is_forbidden_signal (sig))
+      if (!gm_is_managed_signal (sig))
         return -EINVAL;
       if (sigaddset (out_mask, sig) != 0)
         return -errno;
@@ -326,6 +310,22 @@ sub_default_refcounts_locked (uint8_t bits)
   return rearmed;
 }
 
+static int
+purge_sfd_entry_locked (int sfd)
+{
+  for (size_t i = 0; i < g_sfd_len; i++)
+    {
+      if (g_sfd_entries[i].fd == sfd)
+        {
+          uint8_t bits = g_sfd_entries[i].default_bits;
+          g_sfd_entries[i] = g_sfd_entries[g_sfd_len - 1];
+          g_sfd_len--;
+          return sub_default_refcounts_locked (bits);
+        }
+    }
+  return 0;
+}
+
 /* Returns 0 on success, 1 if replacing a stale reused FD re-armed a signal,
  * or -ENOMEM on allocation failure. */
 static int
@@ -414,7 +414,6 @@ sig_watchdog_main (void *arg)
           int signo = (r == (ssize_t) sizeof (ssi)) ? (int) ssi.ssi_signo : 0;
           int slot = default_sig_slot (signo);
           int should_deliver = (slot >= 0 && g_default_refcount[slot] == 0);
-          pthread_mutex_unlock (&g_sig_lock);
 
           if (should_deliver)
             {
@@ -444,6 +443,7 @@ sig_watchdog_main (void *arg)
                     }
                 }
             }
+          pthread_mutex_unlock (&g_sig_lock);
         }
 
       if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
@@ -533,12 +533,13 @@ gm_signalfd_create (SCM s_sig_list)
   sigset_t mask;
   uint8_t default_bits = 0;
 
+  (void) pthread_once (&g_atfork_once, register_sig_atfork);
+
   int prc = parse_signal_list (fn, s_sig_list, &mask, &default_bits);
   if (prc < 0)
     return scm_from_int (prc);
 
-  sigset_t prev_mask;
-  int rc = pthread_sigmask (SIG_BLOCK, &mask, &prev_mask);
+  int rc = pthread_sigmask (SIG_BLOCK, &mask, NULL);
   if (rc != 0)
     return scm_from_int (-rc);
 
@@ -559,7 +560,6 @@ gm_signalfd_create (SCM s_sig_list)
           update_default_sfd_locked (rearmed);
         }
       pthread_mutex_unlock (&g_sig_lock);
-      (void) pthread_sigmask (SIG_SETMASK, &prev_mask, NULL);
       return scm_from_int (-saved_err);
     }
 
@@ -572,31 +572,18 @@ gm_signalfd_create (SCM s_sig_list)
           int rearmed = sub_default_refcounts_locked (default_bits);
           update_default_sfd_locked (rearmed);
           pthread_mutex_unlock (&g_sig_lock);
-          (void) pthread_sigmask (SIG_SETMASK, &prev_mask, NULL);
           return scm_from_int (rrc);
         }
       if (rrc > 0)
         update_default_sfd_locked (1);
     }
+  else if (purge_sfd_entry_locked (sfd))
+    {
+      update_default_sfd_locked (1);
+    }
 
   pthread_mutex_unlock (&g_sig_lock);
   return scm_from_int (sfd);
-}
-
-static SCM
-gm_signalfd_unblock_x (SCM s_sig_list)
-{
-  static const char fn[] = "gm-signalfd-unblock!";
-  sigset_t mask;
-
-  int prc = parse_signal_list (fn, s_sig_list, &mask, NULL);
-  if (prc < 0)
-    return scm_from_int (prc);
-
-  int rc = pthread_sigmask (SIG_UNBLOCK, &mask, NULL);
-  if (rc != 0)
-    return scm_from_int (-rc);
-  return scm_from_int (0);
 }
 
 static SCM
@@ -607,19 +594,8 @@ gm_signalfd_release_fd_x (SCM s_fd)
     return scm_from_int (0);
 
   pthread_mutex_lock (&g_sig_lock);
-  for (size_t i = 0; i < g_sfd_len; i++)
-    {
-      if (g_sfd_entries[i].fd == sfd)
-        {
-          uint8_t bits = g_sfd_entries[i].default_bits;
-          g_sfd_entries[i] = g_sfd_entries[g_sfd_len - 1];
-          g_sfd_len--;
-          int rearmed = sub_default_refcounts_locked (bits);
-          if (rearmed)
-            update_default_sfd_locked (1);
-          break;
-        }
-    }
+  if (purge_sfd_entry_locked (sfd))
+    update_default_sfd_locked (1);
   pthread_mutex_unlock (&g_sig_lock);
   return scm_from_int (0);
 }
@@ -657,6 +633,25 @@ gm_timerfd_create (void)
   return scm_from_int (tfd);
 }
 
+static void
+ns_to_timespec (uint64_t ns, struct timespec *out)
+{
+  uint64_t sec = ns / 1000000000ULL;
+  uint64_t rem = ns % 1000000000ULL;
+  uint64_t max_sec = (sizeof (time_t) >= 8) ? (uint64_t) (INT64_MAX / 2)
+                                            : (uint64_t) (INT32_MAX - 2);
+  if (sec > max_sec)
+    {
+      out->tv_sec = (time_t) max_sec;
+      out->tv_nsec = 0;
+    }
+  else
+    {
+      out->tv_sec = (time_t) sec;
+      out->tv_nsec = (long) rem;
+    }
+}
+
 static SCM
 gm_timerfd_arm_x (SCM s_fd, SCM s_initial_ns, SCM s_interval_ns)
 {
@@ -665,10 +660,8 @@ gm_timerfd_arm_x (SCM s_fd, SCM s_initial_ns, SCM s_interval_ns)
   uint64_t interval_ns = scm_to_uint64 (s_interval_ns);
 
   struct itimerspec its;
-  its.it_value.tv_sec = (time_t) (initial_ns / 1000000000ULL);
-  its.it_value.tv_nsec = (long) (initial_ns % 1000000000ULL);
-  its.it_interval.tv_sec = (time_t) (interval_ns / 1000000000ULL);
-  its.it_interval.tv_nsec = (long) (interval_ns % 1000000000ULL);
+  ns_to_timespec (initial_ns, &its.it_value);
+  ns_to_timespec (interval_ns, &its.it_interval);
 
   if (timerfd_settime (tfd, 0, &its, NULL) != 0)
     return scm_from_int (-errno);
@@ -705,13 +698,13 @@ gm_init_fds (void)
 
   GM_DEF_GSUBR ("gm-signalfd-create", 1, 0, 0, gm_signalfd_create);
   GM_DEF_GSUBR ("gm-signalfd-read!", 1, 0, 0, gm_signalfd_read_x);
-  GM_DEF_GSUBR ("gm-signalfd-unblock!", 1, 0, 0, gm_signalfd_unblock_x);
   GM_DEF_GSUBR ("gm-signalfd-release-fd!", 1, 0, 0, gm_signalfd_release_fd_x);
 
   GM_DEF_GSUBR ("gm-timerfd-create", 0, 0, 0, gm_timerfd_create);
   GM_DEF_GSUBR ("gm-timerfd-arm!", 3, 0, 0, gm_timerfd_arm_x);
   GM_DEF_GSUBR ("gm-timerfd-read!", 1, 0, 0, gm_timerfd_read_x);
 
+  scm_c_define ("GM_EPOLL_MAX_BATCH", scm_from_int (GM_EPOLL_MAX_BATCH));
   scm_c_define ("GM_EPOLL_CTL_ADD", scm_from_int (EPOLL_CTL_ADD));
   scm_c_define ("GM_EPOLL_CTL_MOD", scm_from_int (EPOLL_CTL_MOD));
   scm_c_define ("GM_EPOLL_CTL_DEL", scm_from_int (EPOLL_CTL_DEL));

@@ -1,7 +1,14 @@
 ;;; guixmacs --- Deterministic single-file core.go ELF bytecode bundler
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;
+;;; Compiles each manifest module independently to an ELF bytecode image with
+;;; authentic `guixmacs/<path>.scm' source locations (INV-B4), then links a
+;;; single mmap'd `core.go' driver that loads each embedded `.rodata' ELF image
+;;; zero-copy via `(system vm loader) load-thunk-from-memory'. This scales
+;;; linearly O(sum |m_i|) on both Guile 3.0.11 and Guile 4.0 Whippet.
 
-(use-modules (ice-9 ftw)
+(use-modules (rnrs io ports)
+             (ice-9 ftw)
              (ice-9 ports)
              (ice-9 receive)
              (srfi srfi-1)
@@ -10,128 +17,74 @@
 
 (fluid-set! %default-port-encoding "UTF-8")
 
-(define (fail fmt . args)
-  (apply format (current-error-port) (string-append "bundle-go: " fmt "~%") args)
-  (exit 1))
+(primitive-load (string-append (dirname (current-filename)) "/manifest-lib.scm"))
 
-(define (strip-trailing-slashes dir)
-  (let loop ((s dir))
-    (if (and (> (string-length s) 1)
-             (char=? (string-ref s (- (string-length s) 1)) #\/))
-        (loop (substring s 0 (- (string-length s) 1)))
-        s)))
-
-(define (read-manifest manifest-path)
-  (unless (file-exists? manifest-path)
-    (fail "manifest not found: ~a" manifest-path))
-  (let ((entries (call-with-input-file manifest-path read)))
-    (unless (and (list? entries)
-                 (not (null? entries))
-                 (every string? entries))
-      (fail "manifest ~a must contain a non-empty list of relative .scm path strings"
-            manifest-path))
-    (let loop ((rest entries) (seen '()))
-      (when (pair? rest)
-        (when (member (car rest) seen)
-          (fail "duplicate entry in ~a: ~a" manifest-path (car rest)))
-        (loop (cdr rest) (cons (car rest) seen))))
-    entries))
-
-(define (discover-scm-files scm-dir)
-  (let* ((root (strip-trailing-slashes scm-dir))
-         (prefix (string-append root "/"))
-         (plen (string-length prefix))
-         (pkg-root (string-append root "/guixmacs")))
-    (unless (file-exists? pkg-root)
-      (fail "source root not found: ~a" pkg-root))
-    (sort
-     (file-system-fold
-      (lambda (name _stat _acc)
-        (or (string=? name pkg-root)
-            (not (string-prefix? "." (basename name)))))
-      (lambda (name _stat acc)
-        (let ((base (basename name)))
-          (if (and (not (string-prefix? "." base))
-                   (string-suffix? ".scm" base))
-              (cons (if (string-prefix? prefix name)
-                        (substring name plen)
-                        name)
-                    acc)
-              acc)))
-      (lambda (_name _stat acc) acc)
-      (lambda (_name _stat acc) acc)
-      (lambda (_name _stat acc) acc)
-      (lambda (name _stat errno _acc)
-        (fail "failed to scan ~a (errno ~a)" name errno))
-      '()
-      pkg-root)
-     string<?)))
-
-(define (validate-manifest-completeness manifest-entries scm-dir)
-  (let ((root (strip-trailing-slashes scm-dir))
-        (on-disk (discover-scm-files scm-dir)))
-    (for-each
-     (lambda (rel)
-       (let ((full (string-append root "/" rel)))
-         (unless (file-exists? full)
-           (fail "manifest entry missing on disk: ~a" full))))
-     manifest-entries)
-    (let ((unlisted (lset-difference string=? on-disk manifest-entries)))
-      (unless (null? unlisted)
-        (fail "unmanifested .scm files under ~a/guixmacs: ~s" root unlisted)))))
+(define fail (make-tool-fail "bundle-go"))
 
 (define (compile-manifest-to-bytecode manifest-entries scm-dir)
   (let* ((root (strip-trailing-slashes scm-dir))
          (from (lookup-language 'scheme))
          (joint (lookup-language 'tree-il))
          (to (lookup-language 'bytecode))
-         (opts (list #:to-file? #t
-                     #:warnings '(arity-mismatch
-                                  unbound-variable
-                                  unused-variable
-                                  shadowed-toplevel)))
+         (printer (language-printer to))
+         (warning-types '(arity-mismatch
+                          unbound-variable
+                          unused-variable
+                          shadowed-toplevel
+                          format))
+         (opts (list #:to-file? #t #:warnings warning-types))
          (compile1 (compute-compiler from joint 2 (default-warning-level) opts))
+         (analyze1 ((language-analyzer joint) (default-warning-level) warning-types))
+         (lower1 ((language-lowerer joint) 2 opts))
          (reader (language-reader from))
          (joiner (language-joiner joint)))
-    (let flp ((rest manifest-entries) (exps '()) (last-env #f))
+    (let flp ((rest manifest-entries) (mod-bvs '()) (last-env #f))
       (if (null? rest)
           (begin
-            (when (null? exps)
+            (when (null? mod-bvs)
               (fail "no expressions compiled from manifest"))
-            (let* ((final-env (or last-env (default-environment joint)))
-                   (joined (joiner (reverse exps) final-env)))
-              (compile joined
-                       #:from joint
+            (let ((driver-form
+                   `(let ((load-mem (@ (system vm loader) load-thunk-from-memory)))
+                      ,@(map (lambda (bv) `((load-mem ,bv))) (reverse mod-bvs)))))
+              (compile driver-form
+                       #:from from
                        #:to to
-                       #:env final-env
                        #:optimization-level 2
-                       #:opts opts)))
+                       #:opts '(#:to-file? #t #:warnings ()))))
           (let* ((rel (car rest))
                  (full (string-append root "/" rel)))
-            (receive (exps* env*)
+            (receive (fexps env*)
                 (call-with-input-file full
                   (lambda (in)
                     (set-port-encoding! in "UTF-8")
                     (set-port-filename! in rel)
-                    (let rlp ((exps exps)
+                    (let rlp ((fexps '())
                               (env last-env)
                               (cenv (default-environment from)))
                       (let ((form (reader in cenv)))
                         (if (eof-object? form)
-                            (values exps env)
+                            (values (reverse fexps) env)
                             (receive (exp env* cenv*) (compile1 form cenv)
-                              (rlp (cons exp exps) env* cenv*)))))))
-              (flp (cdr rest) exps* env*)))))))
-
-(define (safe-delete! path)
-  (when (file-exists? path)
-    (false-if-exception (delete-file path))))
+                              (rlp (cons exp fexps) env* cenv*)))))))
+              (let* ((menv (or env* (default-environment joint)))
+                     (mtil (joiner fexps menv)))
+                (analyze1 mtil menv)
+                (let ((bc (compile (lower1 mtil menv)
+                                   #:from joint
+                                   #:to to
+                                   #:env menv
+                                   #:optimization-level 2
+                                   #:opts '(#:to-file? #t #:warnings ()))))
+                  (call-with-values (lambda () (open-bytevector-output-port))
+                    (lambda (port get-bv)
+                      (printer bc port)
+                      (flp (cdr rest) (cons (get-bv) mod-bvs) menv)))))))))))
 
 (define (bundle-core! manifest-path scm-dir output-go)
-  (let* ((entries (read-manifest manifest-path))
+  (let* ((entries (read-manifest manifest-path fail))
          (tmp-go (string-append output-go ".tmp"))
          (printer (language-printer (lookup-language 'bytecode))))
-    (validate-manifest-completeness entries scm-dir)
+    (validate-manifest-completeness entries scm-dir fail)
     (dynamic-wind
       (lambda () #f)
       (lambda ()

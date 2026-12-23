@@ -6,7 +6,6 @@
   #:use-module (srfi srfi-9)
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 atomic)
-  #:use-module (ice-9 binary-ports)
   #:use-module (ice-9 control)
   #:use-module (ice-9 exceptions)
   #:use-module (ice-9 ports)
@@ -16,21 +15,24 @@
   #:use-module ((guixmacs kernel raw) #:select (GM_ENOENT GM_EINVAL GM_EFBIG))
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
+  #:use-module (guixmacs util)
   #:use-module (guixmacs env)
   #:autoload (fibers) (spawn-fiber)
   #:autoload (fibers scheduler) (current-scheduler)
   #:autoload (fibers conditions) (make-condition
                                   signal-condition!
                                   wait-operation)
-  #:autoload (fibers operations) (wrap-operation
+  #:autoload (fibers operations) (choice-operation
+                                  wrap-operation
                                   perform-operation)
-  #:autoload (guixmacs kernel pool) (io-pool? io-read-file)
-  #:autoload (system base compile) (compile)
+  #:autoload (guixmacs kernel pool) (io-pool? io-read-file io-stat io-stat-type io-stat-size)
+  #:autoload (system base compile) (compile read-and-compile)
   #:autoload (system vm loader) (load-thunk-from-memory)
   #:autoload (system vm frame) (frame-bindings
                                 binding-name
+                                binding-slot
+                                binding-index
                                 binding-ref)
-  #:autoload (ice-9 pretty-print) (truncated-print)
   #:export (;; Live image
             <live-image>
             make-live-image
@@ -47,8 +49,10 @@
             object-ref-id
             object-ref-type
             object-ref-repr
+            object-ref->wire
             image-register-object!
             image-object-ref
+            image-object-entry
             image-recent-objects
             ;; Structured stack frames
             <stack-frame>
@@ -115,18 +119,19 @@
             image-eval-string
             image-eval-async
             image-load-file
+            image-load-file-async
             image-eval-file-region
-            image-reload-module!))
+            image-eval-file-region-async
+            image-reload-module!
+            image-reload-module-async!))
 
 ;;; --- Constants & private sentinels ---
 
 (define %not-found (list 'gm-image-not-found))
-(define %max-repr-width 120)
 (define %max-captured-frames 64)
 (define %max-captured-bindings 32)
 (define %image-max-error-bindings-total 128)
 (define %image-max-error-msg-chars 4096)
-(define %image-max-exact-int-bits 1024)
 (define %image-max-error-irritants 64)
 (define %image-max-irritant-chars 256)
 (define %image-max-origin-chars 120)
@@ -136,6 +141,7 @@
 (define %image-max-i32 2147483647)
 (define %cancel-preempt-grace-ns 25000000)
 (define %default-warnings '(arity-mismatch unbound-variable))
+(define %image-default-optimization-level 0)
 
 (define %image-cancel-cell (make-parameter #f))
 (define %image-eval-cleanup-box (make-parameter #f))
@@ -251,26 +257,6 @@
 
 ;;; --- Validation helpers ---
 
-(define (exact-nonneg-int? x)
-  (and (integer? x) (exact? x) (>= x 0)))
-
-(define (exact-pos-int? x)
-  (and (integer? x) (exact? x) (> x 0)))
-
-(define (image-valid-module-segment? sym)
-  (and (symbol? sym)
-       (let ((s (symbol->string sym)))
-         (and (> (string-length s) 0)
-              (not (string=? s "."))
-              (not (string=? s ".."))
-              (not (string-index s #\/))
-              (not (string-index s #\nul))))))
-
-(define (module-name-list? x)
-  (and (list? x)
-       (not (null? x))
-       (every symbol? x)))
-
 (define (assert-live-image who img)
   (unless (live-image? img)
     (raise-assertion-error who (format #f "expected live-image, got ~s" img))))
@@ -279,17 +265,10 @@
   (unless (eval-handle? handle)
     (raise-assertion-error who (format #f "expected eval-handle, got ~s" handle))))
 
-(define (assert-image-nul-free-string who label val)
-  (unless (string? val)
-    (raise-assertion-error who (format #f "~a must be a string, got ~s" label val)))
-  (when (string-index val #\nul)
-    (raise-assertion-error who (format #f "~a contains NUL character" label))))
-
 (define (assert-module-spec who mod)
   (unless (or (not mod)
               (module? mod)
-              (and (module-name-list? mod)
-                   (every image-valid-module-segment? mod)))
+              (valid-module-name? mod))
     (raise-assertion-error
      who
      (format #f "module must be #f, a module, or a non-empty list of valid module name symbols, got ~a"
@@ -300,20 +279,6 @@
     (raise-assertion-error
      who
      (format #f "warnings must be a list of symbols, got ~s" warns))))
-
-(define (require-fibers-scheduler who)
-  (let ((sched (current-scheduler)))
-    (unless sched
-      (raise-assertion-error who "must be called inside a Fibers scheduler"))
-    sched))
-
-(define (atomic-next-id! box)
-  (let loop ()
-    (let* ((cur (atomic-box-ref box))
-           (next (+ cur 1)))
-      (if (= (atomic-box-compare-and-swap! box cur next) cur)
-          next
-          (loop)))))
 
 ;;; --- Live image lifecycle ---
 
@@ -393,65 +358,19 @@
           'record)))
    (else 'other)))
 
-(define (image-huge-number-repr val)
-  (cond
-   ((and (integer? val) (exact? val))
-    (let ((bits (integer-length val)))
-      (and (> bits %image-max-exact-int-bits)
-           (format #f "#<bignum ~a-bit>" bits))))
-   ((and (rational? val) (exact? val))
-    (and (or (> (integer-length (numerator val)) %image-max-exact-int-bits)
-             (> (integer-length (denominator val)) %image-max-exact-int-bits))
-         "#<big-rational>"))
-   ((and (complex? val) (not (real? val)))
-    (and (or (image-huge-number-repr (real-part val))
-             (image-huge-number-repr (imag-part val)))
-         "#<big-complex>"))
-   (else #f)))
-
-(define (image-scrub-for-repr val depth)
-  (cond
-   ((image-huge-number-repr val) => identity)
-   ((<= depth 0) val)
-   ((pair? val)
-    (let loop ((xs val) (k 32) (acc '()))
-      (cond
-       ((null? xs) (reverse acc))
-       ((<= k 0) (append (reverse acc) '(...)))
-       ((pair? xs)
-        (loop (cdr xs) (- k 1) (cons (image-scrub-for-repr (car xs) (- depth 1)) acc)))
-       (else
-        (let ((tail (image-scrub-for-repr xs (- depth 1))))
-          (let build ((rev acc) (res tail))
-            (if (null? rev) res (build (cdr rev) (cons (car rev) res)))))))))
-   ((vector? val)
-    (let* ((len (vector-length val))
-           (take (min len 32))
-           (out (make-vector (if (> len 32) 33 take))))
-      (do ((i 0 (+ i 1))) ((>= i take))
-        (vector-set! out i (image-scrub-for-repr (vector-ref val i) (- depth 1))))
-      (when (> len 32)
-        (vector-set! out 32 '...))
-      out))
-   (else val)))
-
-(define (safe-value-repr val)
-  (or (image-huge-number-repr val)
-      (let ((p (open-output-string))
-            (scrubbed (image-scrub-for-repr val 8)))
-        (with-exception-handler
-          (lambda (_ex)
-            (false-if-exception (close-port p))
-            "#<unprintable>")
-          (lambda ()
-            (truncated-print scrubbed p #:width %max-repr-width)
-            (let ((s (get-output-string p)))
-              (close-port p)
-              s))
-          #:unwind? #t))))
-
 (define (make-unspecified-ref)
   (%make-object-ref #f 'unspecified "#<unspecified>"))
+
+(define* (object-ref->wire ref #:key (max-repr-bytes #f))
+  (unless (object-ref? ref)
+    (raise-assertion-error 'object-ref->wire
+                           (format #f "expected object-ref, got ~s" ref)))
+  (let ((repr (object-ref-repr ref)))
+    `((id . ,(object-ref-id ref))
+      (type . ,(object-ref-type ref))
+      (repr . ,(if max-repr-bytes
+                   (bound-wire-string repr max-repr-bytes)
+                   repr)))))
 
 (define (image-register-object! img val)
   (assert-live-image 'image-register-object! img)
@@ -491,6 +410,20 @@
                                 (format #f "object $~a not found or evicted" id)))
         (ok (car hit)))))
 
+(define (image-object-entry img id)
+  (assert-live-image 'image-object-entry img)
+  (unless (exact-pos-int? id)
+    (raise-assertion-error
+     'image-object-entry
+     (format #f "object id must be a positive exact integer, got ~s" id)))
+  (let ((hit (with-mutex (live-image-lock img)
+               (hashv-ref (live-image-objects img) id %not-found))))
+    (if (eq? hit %not-found)
+        (err (make-kernel-error 'image-object-entry
+                                GM_ENOENT
+                                (format #f "object $~a not found or evicted" id)))
+        (ok hit))))
+
 (define* (image-recent-objects img #:optional (limit 20))
   (assert-live-image 'image-recent-objects img)
   (unless (exact-nonneg-int? limit)
@@ -513,11 +446,6 @@
 
 ;;; --- Exception formatting & prompt-narrowed stack capture ---
 
-(define (image-truncate-str s limit)
-  (if (<= (string-length s) limit)
-      s
-      (string-append (substring s 0 limit) "...")))
-
 (define (image-take-at-most xs n)
   (let loop ((rest xs) (k n) (acc '()))
     (if (or (<= k 0) (not (pair? rest)))
@@ -527,22 +455,22 @@
 (define (image-sanitize-origin origin)
   (cond
    ((not origin) #f)
-   ((symbol? origin) (image-truncate-str (symbol->string origin) %image-max-origin-chars))
-   ((string? origin) (image-truncate-str origin %image-max-origin-chars))
-   (else (image-truncate-str (safe-value-repr origin) %image-max-origin-chars))))
+   ((symbol? origin) (truncate-string (symbol->string origin) %image-max-origin-chars))
+   ((string? origin) (truncate-string origin %image-max-origin-chars))
+   (else (truncate-string (safe-value-repr origin) %image-max-origin-chars))))
 
 (define (image-sanitize-irritant val)
   (cond
-   ((image-huge-number-repr val) => identity)
+   ((huge-number-repr val) => identity)
    ((or (number? val) (boolean? val) (null? val) (char? val))
     val)
    ((symbol? val)
     (let ((s (symbol->string val)))
       (if (<= (string-length s) %image-max-irritant-chars)
           val
-          (image-truncate-str s %image-max-irritant-chars))))
+          (truncate-string s %image-max-irritant-chars))))
    ((string? val)
-    (image-truncate-str val %image-max-irritant-chars))
+    (truncate-string val %image-max-irritant-chars))
    (else (safe-value-repr val))))
 
 (define (format-guile-exception ex)
@@ -553,7 +481,7 @@
            ((exception-with-message? ex)
             (let* ((raw-msg (exception-message ex))
                    (safe-msg (if (string? raw-msg)
-                                 (image-truncate-str raw-msg %image-max-error-msg-chars)
+                                 (truncate-string raw-msg %image-max-error-msg-chars)
                                  (safe-value-repr raw-msg))))
               (if (and (string? raw-msg) (exception-with-irritants? ex))
                   (let ((irrs (exception-irritants ex)))
@@ -571,7 +499,7 @@
          (full (if origin
                    (format #f "In procedure ~a: ~a" origin body)
                    body)))
-    (image-truncate-str full %image-max-error-msg-chars)))
+    (truncate-string full %image-max-error-msg-chars)))
 
 (define (format-eval-error e)
   (unless (eval-error? e)
@@ -579,32 +507,23 @@
                            (format #f "expected eval-error, got ~s" e)))
   (format #f "~a: ~a" (eval-error-kind e) (eval-error-message e)))
 
-(define (extract-source-loc src)
-  ;; Handles both Guile source tuples (offset file line . col) and #(file line col).
-  (cond
-   ((and (pair? src) (pair? (cdr src)) (pair? (cddr src)))
-    (let ((file (cadr src))
-          (line (caddr src))
-          (col (cdddr src)))
-      (values (and (string? file) file)
-              (and (exact-nonneg-int? line) (+ line 1))
-              (and (exact-nonneg-int? col) col))))
-   ((and (vector? src) (>= (vector-length src) 3))
-    (let ((file (vector-ref src 0))
-          (line (vector-ref src 1))
-          (col (vector-ref src 2)))
-      (values (and (string? file) file)
-              (and (exact-nonneg-int? line) (+ line 1))
-              (and (exact-nonneg-int? col) col))))
-   (else (values #f #f #f))))
-
 (define (image-frame-filename? filename)
   (and (string? filename)
        (string-suffix? "guixmacs/image.scm" filename)))
 
 (define (internal-handler-frame? proc-name filename)
   (or (memq proc-name '(raise-exception with-exception-handler scm-error throw))
-      (image-frame-filename? filename)))
+      (and (eq? proc-name 'error)
+           (string? filename)
+           (string-suffix? "ice-9/boot-9.scm" filename))
+      (image-frame-filename? filename)
+      (and (string? filename)
+           (string-suffix? "ice-9/eval.scm" filename))))
+
+(define (synthetic-closure-binding? b bname)
+  (and (eq? bname 'closure)
+       (eqv? (false-if-exception (binding-slot b)) 0)
+       (eqv? (false-if-exception (binding-index b)) 0)))
 
 (define (capture-frame-bindings img fr budget)
   ;; Returns (values bindings-alist remaining-budget).
@@ -614,7 +533,8 @@
           (values (reverse acc) rem)
           (let* ((b (car rest))
                  (bname (false-if-exception (binding-name b))))
-            (if (symbol? bname)
+            (if (and (symbol? bname)
+                     (not (synthetic-closure-binding? b bname)))
                 (let ((val (with-exception-handler
                              (lambda (_ex) %not-found)
                              (lambda () (binding-ref b))
@@ -623,6 +543,9 @@
                    ((eq? val %not-found)
                     (loop (cdr rest) (+ n 1) rem
                           (cons (cons bname (%make-object-ref #f 'unreadable "#<unreadable>")) acc)))
+                   ((unspecified? val)
+                    (loop (cdr rest) (+ n 1) rem
+                          (cons (cons bname (make-unspecified-ref)) acc)))
                    ((> rem 0)
                     (loop (cdr rest) (+ n 1) (- rem 1)
                           (cons (cons bname (image-register-object! img val)) acc)))
@@ -632,19 +555,21 @@
                                 acc)))))
                 (loop (cdr rest) n rem acc)))))))
 
-(define (capture-stack-frames img escape-tag)
-  (let ((st (or (false-if-exception (make-stack #t 1 escape-tag))
-                (false-if-exception (make-stack #t 1)))))
+(define (capture-stack-frames img frame-tag)
+  (let ((st (or (false-if-exception (make-stack #t raise-exception frame-tag))
+                (false-if-exception (make-stack #t 1 frame-tag)))))
     (if (not st)
         '()
-        (let ((total (stack-length st)))
-          (let loop ((i 0) (skipping? #t) (idx 0) (rem %image-max-error-bindings-total) (acc '()))
+        (let ((total (stack-length st))
+              (budget (min %image-max-error-bindings-total
+                           (max 1 (quotient (live-image-object-limit img) 4)))))
+          (let loop ((i 0) (skipping? #t) (idx 0) (rem budget) (acc '()))
             (if (or (>= i total) (>= idx %max-captured-frames))
                 (reverse acc)
                 (let* ((fr (stack-ref st i))
                        (pname (false-if-exception (frame-procedure-name fr)))
                        (src (false-if-exception (frame-source fr))))
-                  (call-with-values (lambda () (extract-source-loc src))
+                  (call-with-values (lambda () (extract-guile-source-loc src))
                     (lambda (file line col)
                       (cond
                        ((and skipping? (internal-handler-frame? pname file))
@@ -727,6 +652,9 @@
                   (false-if-exception (put-string outer-port str start count)))
               count)
             #f #f #f)))
+      (setvbuf port 'none)
+      (set-port-encoding! port "UTF-8")
+      (set-port-conversion-strategy! port 'substitute)
       (define (get-text!)
         (false-if-exception (force-output port))
         (with-mutex lock
@@ -746,17 +674,6 @@
 
 ;;; --- Synchronous Fibers-safe eval & live eval region ---
 
-(define (resolve-target-module mod)
-  (cond
-   ((not mod) (resolve-module '(guile-user)))
-   ((module? mod) mod)
-   (else
-    (let ((m (resolve-module mod)))
-      (when (and (null? (module-uses m))
-                 (not (equal? (module-name m) '(guile))))
-        (module-use! m (resolve-interface '(guile))))
-      m))))
-
 (define (register-outcome-values! img vals)
   (cond
    ((and (pair? vals) (null? (cdr vals)) (unspecified? (car vals)))
@@ -774,6 +691,35 @@
     ((compile) 'compile-error)
     (else 'runtime-error)))
 
+(define (resolve-optimization-level who level)
+  (cond
+   ((not level) %image-default-optimization-level)
+   ((and (integer? level) (exact? level) (>= level 0) (<= level 3)) level)
+   (else
+    (raise-assertion-error
+     who
+     (format #f "optimization-level must be #f or exact integer in [0, 3], got ~s" level)))))
+
+(define (assert-whole-unit who val)
+  (unless (boolean? val)
+    (raise-assertion-error
+     who
+     (format #f "whole-unit? must be boolean, got ~s" val))))
+
+(define (read-error-exception? ex)
+  (or (lexical-error? ex)
+      (and (exception? ex)
+           (eq? (false-if-exception (exception-kind ex)) 'read-error))))
+
+(define (image-count-forms code)
+  (false-if-exception
+   (call-with-input-string code
+     (lambda (p)
+       (let loop ((n 0))
+         (if (eof-object? (read-syntax p))
+             n
+             (loop (+ n 1))))))))
+
 (define* (image-eval-region img code
                             #:key
                             (module '(guile-user))
@@ -782,14 +728,16 @@
                             (col 0)
                             (capture-output? #t)
                             (max-output-bytes %image-default-max-output-bytes)
-                            (warnings %default-warnings))
+                            (warnings %default-warnings)
+                            (optimization-level #f)
+                            (whole-unit? #f))
   (assert-live-image 'image-eval-region img)
   (unless (string? code)
     (raise-assertion-error
      'image-eval-region
      (format #f "code must be a string, got ~s" code)))
   (assert-module-spec 'image-eval-region module)
-  (assert-image-nul-free-string 'image-eval-region 'filename filename)
+  (assert-nul-free-string 'image-eval-region 'filename filename)
   (unless (and (exact-nonneg-int? line) (<= line %image-max-i32))
     (raise-assertion-error
      'image-eval-region
@@ -807,150 +755,172 @@
      'image-eval-region
      (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
   (assert-warnings-spec 'image-eval-region warnings)
+  (assert-whole-unit 'image-eval-region whole-unit?)
+  (let ((opt-level (resolve-optimization-level 'image-eval-region optimization-level)))
+    (let* ((start-ns (monotonic-ns))
+           (target-mod (resolve-user-module! module))
+           (in (open-input-string code))
+           (orig-out (current-output-port))
+           (orig-err (current-error-port))
+           (orig-warn (current-warning-port))
+           (escape-tag (make-prompt-tag 'gm-eval-escape))
+           (frame-tag (make-prompt-tag 'gm-eval-frame))
+           (phase 'read)
+           (out-port #f) (get-out! (lambda () "")) (deact-out! (lambda () #f)) (detach-out! (lambda () #f))
+           (err-port #f) (get-err! (lambda () "")) (deact-err! (lambda () #f)) (detach-err! (lambda () #f))
+           (warn-port #f) (get-warn! (lambda () "")) (deact-warn! (lambda () #f)) (detach-warn! (lambda () #f)))
+      (when capture-output?
+        (call-with-values (lambda () (image-make-capture-port "gm-eval-out" orig-out max-output-bytes))
+          (lambda (p g d dt) (set! out-port p) (set! get-out! g) (set! deact-out! d) (set! detach-out! dt)))
+        (call-with-values (lambda () (image-make-capture-port "gm-eval-err" orig-err max-output-bytes))
+          (lambda (p g d dt) (set! err-port p) (set! get-err! g) (set! deact-err! d) (set! detach-err! dt)))
+        (call-with-values (lambda () (image-make-capture-port "gm-eval-warn" orig-warn max-output-bytes))
+          (lambda (p g d dt) (set! warn-port p) (set! get-warn! g) (set! deact-warn! d) (set! detach-warn! dt))))
+      (set-port-filename! in filename)
+      (set-port-line! in line)
+      (set-port-column! in col)
 
-  (let* ((start-ns (monotonic-ns))
-         (target-mod (resolve-target-module module))
-         (in (open-input-string code))
-         (orig-out (current-output-port))
-         (orig-err (current-error-port))
-         (orig-warn (current-warning-port))
-         (escape-tag (make-prompt-tag 'gm-eval-escape))
-         (phase 'read)
-         (out-port #f) (get-out! (lambda () "")) (deact-out! (lambda () #f)) (detach-out! (lambda () #f))
-         (err-port #f) (get-err! (lambda () "")) (deact-err! (lambda () #f)) (detach-err! (lambda () #f))
-         (warn-port #f) (get-warn! (lambda () "")) (deact-warn! (lambda () #f)) (detach-warn! (lambda () #f)))
-    (when capture-output?
-      (call-with-values (lambda () (image-make-capture-port "gm-eval-out" orig-out max-output-bytes))
-        (lambda (p g d dt) (set! out-port p) (set! get-out! g) (set! deact-out! d) (set! detach-out! dt)))
-      (call-with-values (lambda () (image-make-capture-port "gm-eval-err" orig-err max-output-bytes))
-        (lambda (p g d dt) (set! err-port p) (set! get-err! g) (set! deact-err! d) (set! detach-err! dt)))
-      (call-with-values (lambda () (image-make-capture-port "gm-eval-warn" orig-warn max-output-bytes))
-        (lambda (p g d dt) (set! warn-port p) (set! get-warn! g) (set! deact-warn! d) (set! detach-warn! dt))))
-    (set-port-filename! in filename)
-    (set-port-line! in line)
-    (set-port-column! in col)
+      (let ((cleaned? #f)
+            (cbox (%image-eval-cleanup-box))
+            (dbox (%image-eval-detach-box))
+            (abort-check (%image-eval-abort-check))
+            (eof-check (%image-eval-eof-cancel-check)))
+        (define (detach-ports!)
+          (detach-out!)
+          (detach-err!)
+          (detach-warn!))
+        (define (cleanup-ports!)
+          (unless cleaned?
+            (set! cleaned? #t)
+            (false-if-exception (close-port in))
+            (deact-out!)
+            (deact-err!)
+            (deact-warn!)
+            (image-box-remove! cbox cleanup-ports!)
+            (image-box-remove! dbox detach-ports!)))
 
-    (let ((cleaned? #f)
-          (cbox (%image-eval-cleanup-box))
-          (dbox (%image-eval-detach-box))
-          (abort-check (%image-eval-abort-check))
-          (eof-check (%image-eval-eof-cancel-check)))
-      (define (detach-ports!)
-        (detach-out!)
-        (detach-err!)
-        (detach-warn!))
-      (define (cleanup-ports!)
-        (unless cleaned?
-          (set! cleaned? #t)
-          (false-if-exception (close-port in))
-          (deact-out!)
-          (deact-err!)
-          (deact-warn!)
-          (when cbox
-            (let pop ()
-              (let ((cur (atomic-box-ref cbox)))
-                (when (memq cleanup-ports! cur)
-                  (unless (eq? (atomic-box-compare-and-swap! cbox cur (delq cleanup-ports! cur)) cur)
-                    (pop))))))
-          (when dbox
-            (let pop ()
-              (let ((cur (atomic-box-ref dbox)))
-                (when (memq detach-ports! cur)
-                  (unless (eq? (atomic-box-compare-and-swap! dbox cur (delq detach-ports! cur)) cur)
-                    (pop))))))))
+        (image-box-push! cbox cleanup-ports!)
+        (image-box-push! dbox detach-ports!)
 
-      (when cbox
-        (let push ()
-          (let ((cur (atomic-box-ref cbox)))
-            (unless (eq? (atomic-box-compare-and-swap! cbox cur (cons cleanup-ports! cur)) cur)
-              (push)))))
-      (when dbox
-        (let push ()
-          (let ((cur (atomic-box-ref dbox)))
-            (unless (eq? (atomic-box-compare-and-swap! dbox cur (cons detach-ports! cur)) cur)
-              (push)))))
+        (define (run-body)
+          (call-with-prompt escape-tag
+            (lambda ()
+              (with-exception-handler
+                (lambda (ex)
+                  (let* ((elapsed (max 0 (- (monotonic-ns) start-ns)))
+                         (kind (if (and (eq? phase 'compile) (read-error-exception? ex))
+                                   'read-error
+                                   (phase->error-kind phase)))
+                         (msg (format-guile-exception ex))
+                         (frames (if (eq? phase 'runtime)
+                                     (capture-stack-frames img frame-tag)
+                                     '()))
+                         (hook (and (eq? kind 'runtime-error)
+                                    (live-image-debugger-hook img))))
+                    (when hook
+                      (false-if-exception
+                       (parameterize ((current-output-port orig-out)
+                                      (current-error-port orig-err)
+                                      (current-warning-port orig-warn))
+                         (hook img ex frames))))
+                    (abort-to-prompt
+                     escape-tag
+                     (err (%make-eval-error kind
+                                            ex
+                                            msg
+                                            frames
+                                            (get-out!)
+                                            (get-err!)
+                                            (get-warn!)
+                                            elapsed)))))
+                (lambda ()
+                  (if whole-unit?
+                      (begin
+                        (when abort-check (abort-check))
+                        (set! phase 'compile)
+                        (let* ((bv (read-and-compile in
+                                                     #:from 'scheme
+                                                     #:to 'bytecode
+                                                     #:env (current-module)
+                                                     #:optimization-level opt-level
+                                                     #:opts (list #:warnings warnings)))
+                               (thunk (load-thunk-from-memory bv)))
+                          (when abort-check (abort-check))
+                          (set! phase 'runtime)
+                          (call-with-values
+                            (lambda ()
+                              (call-with-prompt frame-tag
+                                thunk
+                                (lambda (_k . vals) (apply values vals))))
+                            (lambda vals
+                              (when eof-check (eof-check))
+                              (let* ((elapsed (max 0 (- (monotonic-ns) start-ns)))
+                                     (refs (register-outcome-values! img vals))
+                                     (fcount (or (image-count-forms code) 1)))
+                                (ok (%make-eval-outcome vals
+                                                        refs
+                                                        fcount
+                                                        (get-out!)
+                                                        (get-err!)
+                                                        (get-warn!)
+                                                        (module-name (current-module))
+                                                        elapsed)))))))
+                      (let loop ((last-vals (list *unspecified*)) (count 0))
+                        (when abort-check (abort-check))
+                        (set! phase 'read)
+                        (let ((stx (read-syntax in)))
+                          (if (eof-object? stx)
+                              (begin
+                                (when eof-check (eof-check))
+                                (let* ((elapsed (max 0 (- (monotonic-ns) start-ns)))
+                                       (refs (register-outcome-values! img last-vals)))
+                                  (ok (%make-eval-outcome last-vals
+                                                          refs
+                                                          count
+                                                          (get-out!)
+                                                          (get-err!)
+                                                          (get-warn!)
+                                                          (module-name (current-module))
+                                                          elapsed))))
+                              (begin
+                                (set! phase 'compile)
+                                (let* ((bv (compile stx
+                                                    #:from 'scheme
+                                                    #:to 'bytecode
+                                                    #:env (current-module)
+                                                    #:optimization-level opt-level
+                                                    #:opts (list #:warnings warnings)))
+                                       (thunk (load-thunk-from-memory bv)))
+                                  (when abort-check (abort-check))
+                                  (set! phase 'runtime)
+                                  (call-with-values
+                                    (lambda ()
+                                      (call-with-prompt frame-tag
+                                        thunk
+                                        (lambda (_k . vals) (apply values vals))))
+                                    (lambda vals
+                                      (loop vals (+ count 1)))))))))))
+                #:unwind? #f))
+            (lambda (_k err-res) err-res)))
 
-      (define (run-body)
-        (call-with-prompt escape-tag
-          (lambda ()
-            (with-exception-handler
-              (lambda (ex)
-                (let* ((elapsed (max 0 (- (monotonic-ns) start-ns)))
-                       (kind (phase->error-kind phase))
-                       (msg (format-guile-exception ex))
-                       (frames (if (eq? phase 'read)
-                                   '()
-                                   (capture-stack-frames img escape-tag)))
-                       (hook (and (eq? kind 'runtime-error)
-                                  (live-image-debugger-hook img))))
-                  (when hook
-                    (false-if-exception
-                     (parameterize ((current-output-port orig-out)
-                                    (current-error-port orig-err)
-                                    (current-warning-port orig-warn))
-                       (hook img ex frames))))
-                  (abort-to-prompt
-                   escape-tag
-                   (err (%make-eval-error kind
-                                          ex
-                                          msg
-                                          frames
-                                          (get-out!)
-                                          (get-err!)
-                                          (get-warn!)
-                                          elapsed)))))
-              (lambda ()
-                (let loop ((last-vals (list *unspecified*)) (count 0))
-                  (when abort-check (abort-check))
-                  (set! phase 'read)
-                  (let ((stx (read-syntax in)))
-                    (if (eof-object? stx)
-                        (begin
-                          (when eof-check (eof-check))
-                          (let* ((elapsed (max 0 (- (monotonic-ns) start-ns)))
-                                 (refs (register-outcome-values! img last-vals)))
-                            (ok (%make-eval-outcome last-vals
-                                                    refs
-                                                    count
-                                                    (get-out!)
-                                                    (get-err!)
-                                                    (get-warn!)
-                                                    (module-name (current-module))
-                                                    elapsed))))
-                        (begin
-                          (set! phase 'compile)
-                          (let* ((bv (compile stx
-                                              #:from 'scheme
-                                              #:to 'bytecode
-                                              #:env (current-module)
-                                              #:opts (list #:warnings warnings)))
-                                 (thunk (load-thunk-from-memory bv)))
-                            (when abort-check (abort-check))
-                            (set! phase 'runtime)
-                            (call-with-values thunk
-                              (lambda vals
-                                (loop vals (+ count 1))))))))))
-              #:unwind? #f))
-          (lambda (_k err-res) err-res)))
-
-      (let ((res
-             (with-exception-handler
-               (lambda (ex)
-                 (cleanup-ports!)
-                 (raise-exception ex))
-               (lambda ()
-                 (save-module-excursion
-                  (lambda ()
-                    (set-current-module target-mod)
-                    (if capture-output?
-                        (parameterize ((current-output-port out-port)
-                                       (current-error-port err-port)
-                                       (current-warning-port warn-port))
-                          (run-body))
-                        (run-body)))))
-               #:unwind? #t)))
-        (cleanup-ports!)
-        res))))
+        (let ((res
+               (with-exception-handler
+                 (lambda (ex)
+                   (cleanup-ports!)
+                   (raise-exception ex))
+                 (lambda ()
+                   (save-module-excursion
+                    (lambda ()
+                      (set-current-module target-mod)
+                      (if capture-output?
+                          (parameterize ((current-output-port out-port)
+                                         (current-error-port err-port)
+                                         (current-warning-port warn-port))
+                            (run-body))
+                          (run-body)))))
+                 #:unwind? #t)))
+          (cleanup-ports!)
+          res)))))
 
 (define* (image-eval-string img code
                             #:key
@@ -960,7 +930,9 @@
                             (col 0)
                             (capture-output? #t)
                             (max-output-bytes %image-default-max-output-bytes)
-                            (warnings %default-warnings))
+                            (warnings %default-warnings)
+                            (optimization-level #f)
+                            (whole-unit? #f))
   (image-eval-region img code
                      #:module module
                      #:filename filename
@@ -968,7 +940,9 @@
                      #:col col
                      #:capture-output? capture-output?
                      #:max-output-bytes max-output-bytes
-                     #:warnings warnings))
+                     #:warnings warnings
+                     #:optimization-level optimization-level
+                     #:whole-unit? whole-unit?))
 
 ;;; --- Concurrent & interruptible async eval ---
 
@@ -1066,44 +1040,8 @@
   (with-mutex (live-image-lock img)
     (hashv-ref (live-image-active-evals-table img) id #f)))
 
-(define* (image-eval-async img code
-                           #:key
-                           (module '(guile-user))
-                           (filename "repl")
-                           (line 0)
-                           (col 0)
-                           (capture-output? #t)
-                           (max-output-bytes %image-default-max-output-bytes)
-                           (warnings %default-warnings))
-  (assert-live-image 'image-eval-async img)
-  (unless (string? code)
-    (raise-assertion-error
-     'image-eval-async
-     (format #f "code must be a string, got ~s" code)))
-  (assert-module-spec 'image-eval-async module)
-  (assert-image-nul-free-string 'image-eval-async 'filename filename)
-  (unless (and (exact-nonneg-int? line) (<= line %image-max-i32))
-    (raise-assertion-error
-     'image-eval-async
-     (format #f "line must be an exact integer in [0, ~a], got ~s" %image-max-i32 line)))
-  (unless (and (exact-nonneg-int? col) (<= col %image-max-i32))
-    (raise-assertion-error
-     'image-eval-async
-     (format #f "col must be an exact integer in [0, ~a], got ~s" %image-max-i32 col)))
-  (unless (boolean? capture-output?)
-    (raise-assertion-error
-     'image-eval-async
-     (format #f "capture-output? must be boolean, got ~s" capture-output?)))
-  (unless (exact-pos-int? max-output-bytes)
-    (raise-assertion-error
-     'image-eval-async
-     (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
-  (assert-warnings-spec 'image-eval-async warnings)
-  (require-fibers-scheduler 'image-eval-async)
-
+(define (image-spawn-cancellable-eval! img mod-name filename line thunk)
   (let* ((id (atomic-next-id! (live-image-next-eval-id img)))
-         (target-mod (resolve-target-module module))
-         (mod-name (module-name target-mod))
          (started-ns (monotonic-ns))
          (cancel-box (make-atomic-box #f))
          (cancel-cond (make-condition))
@@ -1164,15 +1102,7 @@
                               (lambda ()
                                 (dynamic-wind
                                   check-cancel-abort!
-                                  (lambda ()
-                                    (image-eval-region img code
-                                                       #:module target-mod
-                                                       #:filename filename
-                                                       #:line line
-                                                       #:col col
-                                                       #:capture-output? capture-output?
-                                                       #:max-output-bytes max-output-bytes
-                                                       #:warnings warnings))
+                                  thunk
                                   (lambda () #f)))
                               (lambda (_k _reason)
                                 (run-cleanup!)
@@ -1181,9 +1111,71 @@
            (finish! res)))))
     handle))
 
+(define* (image-eval-async img code
+                           #:key
+                           (module '(guile-user))
+                           (filename "repl")
+                           (line 0)
+                           (col 0)
+                           (capture-output? #t)
+                           (max-output-bytes %image-default-max-output-bytes)
+                           (warnings %default-warnings)
+                           (optimization-level #f)
+                           (whole-unit? #f))
+  (assert-live-image 'image-eval-async img)
+  (unless (string? code)
+    (raise-assertion-error
+     'image-eval-async
+     (format #f "code must be a string, got ~s" code)))
+  (assert-module-spec 'image-eval-async module)
+  (assert-nul-free-string 'image-eval-async 'filename filename)
+  (unless (and (exact-nonneg-int? line) (<= line %image-max-i32))
+    (raise-assertion-error
+     'image-eval-async
+     (format #f "line must be an exact integer in [0, ~a], got ~s" %image-max-i32 line)))
+  (unless (and (exact-nonneg-int? col) (<= col %image-max-i32))
+    (raise-assertion-error
+     'image-eval-async
+     (format #f "col must be an exact integer in [0, ~a], got ~s" %image-max-i32 col)))
+  (unless (boolean? capture-output?)
+    (raise-assertion-error
+     'image-eval-async
+     (format #f "capture-output? must be boolean, got ~s" capture-output?)))
+  (unless (exact-pos-int? max-output-bytes)
+    (raise-assertion-error
+     'image-eval-async
+     (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
+  (assert-warnings-spec 'image-eval-async warnings)
+  (assert-whole-unit 'image-eval-async whole-unit?)
+  (let ((opt-level (resolve-optimization-level 'image-eval-async optimization-level)))
+    (require-fibers-scheduler 'image-eval-async)
+
+    (let* ((target-mod (resolve-user-module! module))
+           (mod-name (module-name target-mod)))
+      (image-spawn-cancellable-eval!
+       img mod-name filename line
+       (lambda ()
+         (image-eval-region img code
+                            #:module target-mod
+                            #:filename filename
+                            #:line line
+                            #:col col
+                            #:capture-output? capture-output?
+                            #:max-output-bytes max-output-bytes
+                            #:warnings warnings
+                            #:optimization-level opt-level
+                            #:whole-unit? whole-unit?))))))
+
 ;;; --- File loading, file-region slicing & live module hot-reload ---
 
-(define (read-utf8-source-file who path pool)
+(define (assert-max-file-bytes who val)
+  (unless (and (exact-pos-int? val) (<= val %image-max-i32))
+    (raise-assertion-error
+     who
+     (format #f "max-file-bytes must be an exact integer in [1, ~a], got ~s"
+             %image-max-i32 val))))
+
+(define (read-utf8-source-file who path pool max-bytes)
   (let ((ospath (cond
                  ((os-path? path) path)
                  ((string? path)
@@ -1200,44 +1192,28 @@
        (format #f "pool must be #f or an io-pool, got ~s" pool)))
     (let ((bytes-res
            (if pool
-               (io-read-file pool ospath)
+               (result-and-then
+                (io-stat pool ospath)
+                (lambda (st)
+                  (cond
+                   ((not (eq? (io-stat-type st) 'regular))
+                    (err (make-kernel-error
+                          who GM_EINVAL
+                          (format #f "refusing to read non-regular file (type=~a)"
+                                  (io-stat-type st)))))
+                   ((> (io-stat-size st) max-bytes)
+                    (err (make-kernel-error
+                          who GM_EFBIG
+                          (format #f "source file size ~a exceeds ~a-byte limit"
+                                  (io-stat-size st) max-bytes))))
+                   (else
+                    (io-read-file pool ospath #:max-bytes max-bytes)))))
                (let ((str-res (os-path->string ospath)))
                  (if (err? str-res)
                      (err (make-kernel-error who
                                              GM_EINVAL
                                              "non-UTF-8 path requires #:pool for raw OS read"))
-                     (let ((str-path (ok-value str-res)))
-                       (catch 'system-error
-                         (lambda ()
-                           (let ((st (stat str-path)))
-                             (cond
-                              ((not (eq? (stat:type st) 'regular))
-                               (err (make-kernel-error
-                                     who GM_EINVAL
-                                     (format #f "refusing to read non-regular file (type=~a)"
-                                             (stat:type st)))))
-                              ((> (stat:size st) %image-max-source-file-bytes)
-                               (err (make-kernel-error
-                                     who GM_EFBIG
-                                     (format #f "source file size ~a exceeds ~a-byte limit"
-                                             (stat:size st) %image-max-source-file-bytes))))
-                              (else
-                               (let ((p (open-file str-path "rb")))
-                                 (let ((bv
-                                        (with-exception-handler
-                                          (lambda (ex)
-                                            (false-if-exception (close-port p))
-                                            (raise-exception ex))
-                                          (lambda ()
-                                            (let ((raw (get-bytevector-all p)))
-                                              (if (eof-object? raw)
-                                                  (make-bytevector 0)
-                                                  raw)))
-                                          #:unwind? #t)))
-                                   (false-if-exception (close-port p))
-                                   (ok bv)))))))
-                         (lambda args
-                           (err (errno->kernel-error who (system-error-errno args)))))))))))
+                     (read-regular-file-bounded who (ok-value str-res) max-bytes))))))
       (result-and-then bytes-res
                        (lambda (bv)
                          (result-map (lambda (text) (cons ospath text))
@@ -1245,6 +1221,7 @@
 
 (define (slice-file-lines text start-line end-line)
   ;; 1-based inclusive line slice preserving exact newlines.
+  ;; Rejects both start-line and end-line past the file's line count with GM_EINVAL.
   (let ((len (string-length text)))
     (if (= len 0)
         (err (make-kernel-error 'image-eval-file-region
@@ -1253,13 +1230,15 @@
         (let loop ((pos 0) (line-no 1) (slice-start #f))
           (cond
            ((>= pos len)
-            (if slice-start
-                (ok (substring text slice-start len))
-                (err (make-kernel-error
-                      'image-eval-file-region
-                      GM_EINVAL
-                      (format #f "start-line ~a exceeds file line count ~a"
-                              start-line (- line-no 1))))))
+            (let ((total-lines (- line-no 1)))
+              (err (make-kernel-error
+                    'image-eval-file-region
+                    GM_EINVAL
+                    (if slice-start
+                        (format #f "end-line ~a exceeds file line count ~a"
+                                end-line total-lines)
+                        (format #f "start-line ~a exceeds file line count ~a"
+                                start-line total-lines))))))
            (else
             (let* ((next-nl (string-index text #\newline pos))
                    (line-end (if next-nl (+ next-nl 1) len))
@@ -1273,8 +1252,11 @@
                           (module #f)
                           (capture-output? #t)
                           (max-output-bytes %image-default-max-output-bytes)
+                          (max-file-bytes %image-max-source-file-bytes)
                           (pool #f)
-                          (warnings %default-warnings))
+                          (warnings %default-warnings)
+                          (optimization-level #f)
+                          (whole-unit? #t))
   (assert-live-image 'image-load-file img)
   (assert-module-spec 'image-load-file module)
   (unless (boolean? capture-output?)
@@ -1285,39 +1267,107 @@
     (raise-assertion-error
      'image-load-file
      (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
+  (assert-max-file-bytes 'image-load-file max-file-bytes)
   (assert-warnings-spec 'image-load-file warnings)
-  (result-and-then
-   (read-utf8-source-file 'image-load-file path pool)
-   (lambda (pair)
-     (let ((ospath (car pair))
-           (text (cdr pair))
-           (target (or module (make-fresh-user-module))))
-       (image-eval-region img text
-                          #:module target
-                          #:filename (os-path->display-string ospath)
-                          #:line 0
-                          #:col 0
-                          #:capture-output? capture-output?
-                          #:max-output-bytes max-output-bytes
-                          #:warnings warnings)))))
+  (assert-whole-unit 'image-load-file whole-unit?)
+  (let ((opt-level (resolve-optimization-level 'image-load-file optimization-level)))
+    (result-and-then
+     (read-utf8-source-file 'image-load-file path pool max-file-bytes)
+     (lambda (pair)
+       (let ((ospath (car pair))
+             (text (cdr pair))
+             (target (or module (make-fresh-user-module))))
+         (image-eval-region img text
+                            #:module target
+                            #:filename (os-path->display-string ospath)
+                            #:line 0
+                            #:col 0
+                            #:capture-output? capture-output?
+                            #:max-output-bytes max-output-bytes
+                            #:warnings warnings
+                            #:optimization-level opt-level
+                            #:whole-unit? whole-unit?))))))
+
+(define (assert-image-source-path who path)
+  (cond
+   ((os-path? path) (os-path->display-string path))
+   ((string? path)
+    (when (string-index path #\nul)
+      (raise-assertion-error who "path string contains NUL character"))
+    path)
+   (else
+    (raise-assertion-error
+     who
+     (format #f "expected os-path or string, got ~s" path)))))
+
+(define* (image-load-file-async img path
+                                #:key
+                                (module #f)
+                                (capture-output? #t)
+                                (max-output-bytes %image-default-max-output-bytes)
+                                (max-file-bytes %image-max-source-file-bytes)
+                                (pool #f)
+                                (warnings %default-warnings)
+                                (optimization-level #f)
+                                (whole-unit? #t))
+  (assert-live-image 'image-load-file-async img)
+  (let ((display-path (assert-image-source-path 'image-load-file-async path)))
+    (assert-module-spec 'image-load-file-async module)
+    (unless (boolean? capture-output?)
+      (raise-assertion-error
+       'image-load-file-async
+       (format #f "capture-output? must be boolean, got ~s" capture-output?)))
+    (unless (exact-pos-int? max-output-bytes)
+      (raise-assertion-error
+       'image-load-file-async
+       (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
+    (assert-max-file-bytes 'image-load-file-async max-file-bytes)
+    (when (and pool (not (io-pool? pool)))
+      (raise-assertion-error
+       'image-load-file-async
+       (format #f "pool must be #f or an io-pool, got ~s" pool)))
+    (assert-warnings-spec 'image-load-file-async warnings)
+    (assert-whole-unit 'image-load-file-async whole-unit?)
+    (let ((opt-level (resolve-optimization-level 'image-load-file-async optimization-level)))
+      (require-fibers-scheduler 'image-load-file-async)
+      (let ((mod-name (cond
+                       ((module? module) (module-name module))
+                       (module module)
+                       (else '(guile-user)))))
+        (image-spawn-cancellable-eval!
+         img mod-name display-path 0
+         (lambda ()
+           (image-load-file img path
+                            #:module module
+                            #:capture-output? capture-output?
+                            #:max-output-bytes max-output-bytes
+                            #:max-file-bytes max-file-bytes
+                            #:pool pool
+                            #:warnings warnings
+                            #:optimization-level opt-level
+                            #:whole-unit? whole-unit?)))))))
 
 (define* (image-eval-file-region img path start-line end-line
                                  #:key
                                  (module #f)
                                  (capture-output? #t)
                                  (max-output-bytes %image-default-max-output-bytes)
+                                 (max-file-bytes %image-max-source-file-bytes)
                                  (pool #f)
-                                 (warnings %default-warnings))
+                                 (warnings %default-warnings)
+                                 (optimization-level #f)
+                                 (whole-unit? #f))
   (assert-live-image 'image-eval-file-region img)
-  (unless (exact-pos-int? start-line)
+  (unless (and (exact-pos-int? start-line) (<= start-line %image-max-i32))
     (raise-assertion-error
      'image-eval-file-region
-     (format #f "start-line must be a positive exact integer, got ~s" start-line)))
-  (unless (and (exact-pos-int? end-line) (>= end-line start-line))
+     (format #f "start-line must be an exact integer in [1, ~a], got ~s"
+             %image-max-i32 start-line)))
+  (unless (and (exact-pos-int? end-line) (>= end-line start-line) (<= end-line %image-max-i32))
     (raise-assertion-error
      'image-eval-file-region
-     (format #f "end-line must be an exact integer >= start-line (~a), got ~s"
-             start-line end-line)))
+     (format #f "end-line must be an exact integer in [~a, ~a], got ~s"
+             start-line %image-max-i32 end-line)))
   (assert-module-spec 'image-eval-file-region module)
   (unless (boolean? capture-output?)
     (raise-assertion-error
@@ -1327,35 +1377,85 @@
     (raise-assertion-error
      'image-eval-file-region
      (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
+  (assert-max-file-bytes 'image-eval-file-region max-file-bytes)
   (assert-warnings-spec 'image-eval-file-region warnings)
-  (result-and-then
-   (read-utf8-source-file 'image-eval-file-region path pool)
-   (lambda (pair)
-     (let ((ospath (car pair))
-           (text (cdr pair)))
-       (result-and-then
-        (slice-file-lines text start-line end-line)
-        (lambda (region-text)
-          (image-eval-region img region-text
-                             #:module (or module '(guile-user))
-                             #:filename (os-path->display-string ospath)
-                             #:line (- start-line 1)
-                             #:col 0
-                             #:capture-output? capture-output?
-                             #:max-output-bytes max-output-bytes
-                             #:warnings warnings)))))))
+  (assert-whole-unit 'image-eval-file-region whole-unit?)
+  (let ((opt-level (resolve-optimization-level 'image-eval-file-region optimization-level)))
+    (result-and-then
+     (read-utf8-source-file 'image-eval-file-region path pool max-file-bytes)
+     (lambda (pair)
+       (let ((ospath (car pair))
+             (text (cdr pair)))
+         (result-and-then
+          (slice-file-lines text start-line end-line)
+          (lambda (region-text)
+            (image-eval-region img region-text
+                               #:module (or module '(guile-user))
+                               #:filename (os-path->display-string ospath)
+                               #:line (- start-line 1)
+                               #:col 0
+                               #:capture-output? capture-output?
+                               #:max-output-bytes max-output-bytes
+                               #:warnings warnings
+                               #:optimization-level opt-level
+                               #:whole-unit? whole-unit?))))))))
 
-(define (module-name->rel-path mod-name)
-  (and (pair? mod-name)
-       (every image-valid-module-segment? mod-name)
-       (let loop ((rest mod-name) (acc ""))
-         (if (null? rest)
-             (string-append acc ".scm")
-             (let ((seg (symbol->string (car rest))))
-               (loop (cdr rest)
-                     (if (string-null? acc)
-                         seg
-                         (string-append acc "/" seg))))))))
+(define* (image-eval-file-region-async img path start-line end-line
+                                       #:key
+                                       (module #f)
+                                       (capture-output? #t)
+                                       (max-output-bytes %image-default-max-output-bytes)
+                                       (max-file-bytes %image-max-source-file-bytes)
+                                       (pool #f)
+                                       (warnings %default-warnings)
+                                       (optimization-level #f)
+                                       (whole-unit? #f))
+  (assert-live-image 'image-eval-file-region-async img)
+  (let ((display-path (assert-image-source-path 'image-eval-file-region-async path)))
+    (unless (and (exact-pos-int? start-line) (<= start-line %image-max-i32))
+      (raise-assertion-error
+       'image-eval-file-region-async
+       (format #f "start-line must be an exact integer in [1, ~a], got ~s"
+               %image-max-i32 start-line)))
+    (unless (and (exact-pos-int? end-line) (>= end-line start-line) (<= end-line %image-max-i32))
+      (raise-assertion-error
+       'image-eval-file-region-async
+       (format #f "end-line must be an exact integer in [~a, ~a], got ~s"
+               start-line %image-max-i32 end-line)))
+    (assert-module-spec 'image-eval-file-region-async module)
+    (unless (boolean? capture-output?)
+      (raise-assertion-error
+       'image-eval-file-region-async
+       (format #f "capture-output? must be boolean, got ~s" capture-output?)))
+    (unless (exact-pos-int? max-output-bytes)
+      (raise-assertion-error
+       'image-eval-file-region-async
+       (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
+    (assert-max-file-bytes 'image-eval-file-region-async max-file-bytes)
+    (when (and pool (not (io-pool? pool)))
+      (raise-assertion-error
+       'image-eval-file-region-async
+       (format #f "pool must be #f or an io-pool, got ~s" pool)))
+    (assert-warnings-spec 'image-eval-file-region-async warnings)
+    (assert-whole-unit 'image-eval-file-region-async whole-unit?)
+    (let ((opt-level (resolve-optimization-level 'image-eval-file-region-async optimization-level)))
+      (require-fibers-scheduler 'image-eval-file-region-async)
+      (let ((mod-name (cond
+                       ((module? module) (module-name module))
+                       (module module)
+                       (else '(guile-user)))))
+        (image-spawn-cancellable-eval!
+         img mod-name display-path (- start-line 1)
+         (lambda ()
+           (image-eval-file-region img path start-line end-line
+                                   #:module module
+                                   #:capture-output? capture-output?
+                                   #:max-output-bytes max-output-bytes
+                                   #:max-file-bytes max-file-bytes
+                                   #:pool pool
+                                   #:warnings warnings
+                                   #:optimization-level opt-level
+                                   #:whole-unit? whole-unit?)))))))
 
 (define (image-box-push! box item)
   (when box
@@ -1471,17 +1571,33 @@
          ((eq? action 'retry)
           (loop))
          (else
-          (perform-operation (wait-operation action))
-          (loop)))))))
+          (let ((cancel-cell (%image-cancel-cell)))
+            (if cancel-cell
+                (let ((ev (perform-operation
+                           (choice-operation
+                            (wrap-operation (wait-operation action) (lambda () 'ready))
+                            (wrap-operation (car cancel-cell) (lambda () 'cancelled))))))
+                  (if (eq? ev 'cancelled)
+                      (let ((eof-check (%image-eval-eof-cancel-check)))
+                        (if eof-check
+                            (eof-check)
+                            (loop)))
+                      (loop)))
+                (begin
+                  (perform-operation (wait-operation action))
+                  (loop))))))))))
 
 (define* (image-reload-module! img mod-name
                                #:key
                                (capture-output? #t)
                                (max-output-bytes %image-default-max-output-bytes)
+                               (max-file-bytes %image-max-source-file-bytes)
                                (pool #f)
-                               (warnings %default-warnings))
+                               (warnings %default-warnings)
+                               (optimization-level #f)
+                               (whole-unit? #t))
   (assert-live-image 'image-reload-module! img)
-  (unless (module-name-list? mod-name)
+  (unless (symbol-list-nonempty? mod-name)
     (raise-assertion-error
      'image-reload-module!
      (format #f "mod-name must be a non-empty list of symbols, got ~s" mod-name)))
@@ -1493,141 +1609,192 @@
     (raise-assertion-error
      'image-reload-module!
      (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
+  (assert-max-file-bytes 'image-reload-module! max-file-bytes)
   (assert-warnings-spec 'image-reload-module! warnings)
+  (assert-whole-unit 'image-reload-module! whole-unit?)
+  (let ((opt-level (resolve-optimization-level 'image-reload-module! optimization-level)))
+    (let ((rel (module-name->rel-path mod-name)))
+      (if (not rel)
+          (err (make-kernel-error 'image-reload-module!
+                                  GM_EINVAL
+                                  (format #f "invalid module name segment in ~a"
+                                          (safe-value-repr mod-name))))
+          (let ((found (search-path %load-path rel)))
+            (if (not found)
+                (err (make-kernel-error 'image-reload-module!
+                                        GM_ENOENT
+                                        (format #f "module source not found on %load-path: ~a" rel)))
+                (let ((release-gate! (acquire-module-reload-gate! img mod-name)))
+                  (let ((res
+                         (with-exception-handler
+                           (lambda (ex)
+                             (release-gate!)
+                             (raise-exception ex))
+                           (lambda ()
+                             (let* ((start-ns (monotonic-ns))
+                                    (prev-mod (resolve-module mod-name #f #:ensure #f))
+                                    (orig-iface (and prev-mod (module-public-interface prev-mod)))
+                                    (prev-exports (module-export-names prev-mod))
+                                    (ospath (string->os-path found)))
+                               (define (build-report outcome cur-mod)
+                                 (let* ((now-ns (monotonic-ns))
+                                        (cur-exports (module-export-names cur-mod))
+                                        (added (lset-difference eq? cur-exports prev-exports))
+                                        (removed (lset-difference eq? prev-exports cur-exports))
+                                        (report (%make-reload-report
+                                                 mod-name
+                                                 ospath
+                                                 (eval-outcome-forms-count outcome)
+                                                 prev-exports
+                                                 cur-exports
+                                                 added
+                                                 removed
+                                                 (eval-outcome-warnings outcome)
+                                                 (max 0 (- now-ns start-ns))
+                                                 now-ns)))
+                                   (with-mutex (live-image-lock img)
+                                     (hash-set! (live-image-reloads-table img) mod-name report))
+                                   (ok report)))
+                               (result-and-then
+                                (read-utf8-source-file 'image-reload-module! ospath pool max-file-bytes)
+                                (lambda (pair)
+                                  (let* ((text (cdr pair))
+                                         (scan (image-scan-reload-target text mod-name)))
+                                    (cond
+                                     ((eq? scan 'read-error)
+                                      ;; Let image-eval-region report the structured read-error.
+                                      (image-eval-region img text
+                                                         #:module (make-fresh-user-module)
+                                                         #:filename (os-path->display-string ospath)
+                                                         #:line 0
+                                                         #:col 0
+                                                         #:capture-output? capture-output?
+                                                         #:max-output-bytes max-output-bytes
+                                                         #:warnings warnings
+                                                         #:optimization-level opt-level
+                                                         #:whole-unit? whole-unit?))
+                                     ((eq? scan 'mismatch)
+                                      (err (make-kernel-error
+                                            'image-reload-module!
+                                            GM_EINVAL
+                                            (format #f "file ~a does not declare (define-module ~s ...)"
+                                                    rel mod-name))))
+                                     ((and prev-mod orig-iface)
+                                      (let ((staging (make-module))
+                                            (cbox (%image-eval-cleanup-box))
+                                            (restored? #f))
+                                        (define (restore-orig-iface!)
+                                          (unless restored?
+                                            (set! restored? #t)
+                                            (set-module-public-interface! prev-mod orig-iface)
+                                            (image-box-remove! cbox restore-orig-iface!)))
+                                        (set-module-name! staging (module-name orig-iface))
+                                        (set-module-kind! staging 'interface)
+                                        (image-box-push! cbox restore-orig-iface!)
+                                        (set-module-public-interface! prev-mod staging)
+                                        (let ((ev-res
+                                               (with-exception-handler
+                                                 (lambda (ex)
+                                                   (restore-orig-iface!)
+                                                   (raise-exception ex))
+                                                 (lambda ()
+                                                   (image-eval-region img text
+                                                                      #:module (make-fresh-user-module)
+                                                                      #:filename (os-path->display-string ospath)
+                                                                      #:line 0
+                                                                      #:col 0
+                                                                      #:capture-output? capture-output?
+                                                                      #:max-output-bytes max-output-bytes
+                                                                      #:warnings warnings
+                                                                      #:optimization-level opt-level
+                                                                      #:whole-unit? whole-unit?))
+                                                 #:unwind? #t)))
+                                          (if (err? ev-res)
+                                              (begin
+                                                (restore-orig-iface!)
+                                                ev-res)
+                                              (let* ((outcome (ok-value ev-res))
+                                                     (cur-mod (resolve-module mod-name #f #:ensure #f)))
+                                                (if (or (not cur-mod)
+                                                        (not (equal? (eval-outcome-module-name outcome) mod-name)))
+                                                    (begin
+                                                      (restore-orig-iface!)
+                                                      (err (make-kernel-error
+                                                            'image-reload-module!
+                                                            GM_EINVAL
+                                                            (format #f "file ~a switched current-module away from ~s"
+                                                                    rel mod-name))))
+                                                    (begin
+                                                      (set! restored? #t)
+                                                      (image-box-remove! cbox restore-orig-iface!)
+                                                      (image-reconcile-staged-interface!
+                                                       prev-mod orig-iface staging prev-exports)
+                                                      (build-report outcome cur-mod))))))))
+                                     (else
+                                      (result-and-then
+                                       (image-eval-region img text
+                                                          #:module (make-fresh-user-module)
+                                                          #:filename (os-path->display-string ospath)
+                                                          #:line 0
+                                                          #:col 0
+                                                          #:capture-output? capture-output?
+                                                          #:max-output-bytes max-output-bytes
+                                                          #:warnings warnings
+                                                          #:optimization-level opt-level
+                                                          #:whole-unit? whole-unit?)
+                                       (lambda (outcome)
+                                         (let ((cur-mod (resolve-module mod-name #f #:ensure #f)))
+                                           (if (or (not cur-mod)
+                                                   (not (equal? (eval-outcome-module-name outcome) mod-name)))
+                                               (err (make-kernel-error
+                                                     'image-reload-module!
+                                                     GM_EINVAL
+                                                     (format #f "file ~a switched current-module away from ~s"
+                                                             rel mod-name)))
+                                               (build-report outcome cur-mod))))))))))))
+                           #:unwind? #t)))
+                    (release-gate!)
+                    res))))))))
 
-  (let ((rel (module-name->rel-path mod-name)))
-    (if (not rel)
-        (err (make-kernel-error 'image-reload-module!
-                                GM_EINVAL
-                                (format #f "invalid module name segment in ~a"
-                                        (safe-value-repr mod-name))))
-        (let ((found (search-path %load-path rel)))
-          (if (not found)
-              (err (make-kernel-error 'image-reload-module!
-                                      GM_ENOENT
-                                      (format #f "module source not found on %load-path: ~a" rel)))
-              (let ((release-gate! (acquire-module-reload-gate! img mod-name)))
-                (let ((res
-                       (with-exception-handler
-                         (lambda (ex)
-                           (release-gate!)
-                           (raise-exception ex))
-                         (lambda ()
-                           (let* ((start-ns (monotonic-ns))
-                                  (prev-mod (resolve-module mod-name #f #:ensure #f))
-                                  (orig-iface (and prev-mod (module-public-interface prev-mod)))
-                                  (prev-exports (module-export-names prev-mod))
-                                  (ospath (string->os-path found)))
-                             (define (build-report outcome cur-mod)
-                               (let* ((now-ns (monotonic-ns))
-                                      (cur-exports (module-export-names cur-mod))
-                                      (added (lset-difference eq? cur-exports prev-exports))
-                                      (removed (lset-difference eq? prev-exports cur-exports))
-                                      (report (%make-reload-report
-                                               mod-name
-                                               ospath
-                                               (eval-outcome-forms-count outcome)
-                                               prev-exports
-                                               cur-exports
-                                               added
-                                               removed
-                                               (eval-outcome-warnings outcome)
-                                               (max 0 (- now-ns start-ns))
-                                               now-ns)))
-                                 (with-mutex (live-image-lock img)
-                                   (hash-set! (live-image-reloads-table img) mod-name report))
-                                 (ok report)))
-                             (result-and-then
-                              (read-utf8-source-file 'image-reload-module! ospath pool)
-                              (lambda (pair)
-                                (let* ((text (cdr pair))
-                                       (scan (image-scan-reload-target text mod-name)))
-                                  (cond
-                                   ((eq? scan 'read-error)
-                                    ;; Let image-eval-region report the structured read-error.
-                                    (image-eval-region img text
-                                                       #:module (make-fresh-user-module)
-                                                       #:filename (os-path->display-string ospath)
-                                                       #:line 0
-                                                       #:col 0
-                                                       #:capture-output? capture-output?
-                                                       #:max-output-bytes max-output-bytes
-                                                       #:warnings warnings))
-                                   ((eq? scan 'mismatch)
-                                    (err (make-kernel-error
-                                          'image-reload-module!
-                                          GM_EINVAL
-                                          (format #f "file ~a does not declare (define-module ~s ...)"
-                                                  rel mod-name))))
-                                   ((and prev-mod orig-iface)
-                                    (let ((staging (make-module))
-                                          (cbox (%image-eval-cleanup-box))
-                                          (restored? #f))
-                                      (define (restore-orig-iface!)
-                                        (unless restored?
-                                          (set! restored? #t)
-                                          (set-module-public-interface! prev-mod orig-iface)
-                                          (image-box-remove! cbox restore-orig-iface!)))
-                                      (set-module-name! staging (module-name orig-iface))
-                                      (set-module-kind! staging 'interface)
-                                      (image-box-push! cbox restore-orig-iface!)
-                                      (set-module-public-interface! prev-mod staging)
-                                      (let ((ev-res
-                                             (with-exception-handler
-                                               (lambda (ex)
-                                                 (restore-orig-iface!)
-                                                 (raise-exception ex))
-                                               (lambda ()
-                                                 (image-eval-region img text
-                                                                    #:module (make-fresh-user-module)
-                                                                    #:filename (os-path->display-string ospath)
-                                                                    #:line 0
-                                                                    #:col 0
-                                                                    #:capture-output? capture-output?
-                                                                    #:max-output-bytes max-output-bytes
-                                                                    #:warnings warnings))
-                                               #:unwind? #t)))
-                                        (if (err? ev-res)
-                                            (begin
-                                              (restore-orig-iface!)
-                                              ev-res)
-                                            (let* ((outcome (ok-value ev-res))
-                                                   (cur-mod (resolve-module mod-name #f #:ensure #f)))
-                                              (if (or (not cur-mod)
-                                                      (not (equal? (eval-outcome-module-name outcome) mod-name)))
-                                                  (begin
-                                                    (restore-orig-iface!)
-                                                    (err (make-kernel-error
-                                                          'image-reload-module!
-                                                          GM_EINVAL
-                                                          (format #f "file ~a switched current-module away from ~s"
-                                                                  rel mod-name))))
-                                                  (begin
-                                                    (set! restored? #t)
-                                                    (image-box-remove! cbox restore-orig-iface!)
-                                                    (image-reconcile-staged-interface!
-                                                     prev-mod orig-iface staging prev-exports)
-                                                    (build-report outcome cur-mod))))))))
-                                   (else
-                                    (result-and-then
-                                     (image-eval-region img text
-                                                        #:module (make-fresh-user-module)
-                                                        #:filename (os-path->display-string ospath)
-                                                        #:line 0
-                                                        #:col 0
-                                                        #:capture-output? capture-output?
-                                                        #:max-output-bytes max-output-bytes
-                                                        #:warnings warnings)
-                                     (lambda (outcome)
-                                       (let ((cur-mod (resolve-module mod-name #f #:ensure #f)))
-                                         (if (or (not cur-mod)
-                                                 (not (equal? (eval-outcome-module-name outcome) mod-name)))
-                                             (err (make-kernel-error
-                                                   'image-reload-module!
-                                                   GM_EINVAL
-                                                   (format #f "file ~a switched current-module away from ~s"
-                                                           rel mod-name)))
-                                             (build-report outcome cur-mod))))))))))))
-                         #:unwind? #t)))
-                  (release-gate!)
-                  res)))))))
+(define* (image-reload-module-async! img mod-name
+                                     #:key
+                                     (capture-output? #t)
+                                     (max-output-bytes %image-default-max-output-bytes)
+                                     (max-file-bytes %image-max-source-file-bytes)
+                                     (pool #f)
+                                     (warnings %default-warnings)
+                                     (optimization-level #f)
+                                     (whole-unit? #t))
+  (assert-live-image 'image-reload-module-async! img)
+  (unless (symbol-list-nonempty? mod-name)
+    (raise-assertion-error
+     'image-reload-module-async!
+     (format #f "mod-name must be a non-empty list of symbols, got ~s" mod-name)))
+  (unless (boolean? capture-output?)
+    (raise-assertion-error
+     'image-reload-module-async!
+     (format #f "capture-output? must be boolean, got ~s" capture-output?)))
+  (unless (exact-pos-int? max-output-bytes)
+    (raise-assertion-error
+     'image-reload-module-async!
+     (format #f "max-output-bytes must be a positive exact integer, got ~s" max-output-bytes)))
+  (assert-max-file-bytes 'image-reload-module-async! max-file-bytes)
+  (when (and pool (not (io-pool? pool)))
+    (raise-assertion-error
+     'image-reload-module-async!
+     (format #f "pool must be #f or an io-pool, got ~s" pool)))
+  (assert-warnings-spec 'image-reload-module-async! warnings)
+  (assert-whole-unit 'image-reload-module-async! whole-unit?)
+  (let ((opt-level (resolve-optimization-level 'image-reload-module-async! optimization-level)))
+    (require-fibers-scheduler 'image-reload-module-async!)
+    (image-spawn-cancellable-eval!
+     img mod-name (or (module-name->rel-path mod-name) "reload") 0
+     (lambda ()
+       (image-reload-module! img mod-name
+                             #:capture-output? capture-output?
+                             #:max-output-bytes max-output-bytes
+                             #:max-file-bytes max-file-bytes
+                             #:pool pool
+                             #:warnings warnings
+                             #:optimization-level opt-level
+                             #:whole-unit? whole-unit?)))))

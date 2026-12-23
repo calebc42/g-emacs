@@ -9,8 +9,8 @@
   #:use-module (ice-9 exceptions)
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs result)
-  #:autoload (fibers scheduler) (current-scheduler
-                                 suspend-current-task
+  #:use-module (guixmacs util)
+  #:autoload (fibers scheduler) (suspend-current-task
                                  schedule-task-when-fd-readable
                                  schedule-task-when-fd-writable
                                  cancel-fd-waiter)
@@ -27,6 +27,7 @@
             ;; close-safe, GC-guarded managed FD spine & CML primitives
             <managed-fd>
             make-managed-fd
+            adopt-managed-fd!
             managed-fd?
             managed-fd-fd
             with-managed-fd
@@ -80,6 +81,7 @@
             fd-multiplexer?
             mux-fd
             mux-capacity
+            mux-ready-count
             mux-add!
             mux-mod!
             mux-del!
@@ -91,20 +93,14 @@
             close-fd-multiplexer!
             call-with-fd-multiplexer))
 
-(define (require-scheduler who)
-  (let ((sched (current-scheduler)))
-    (unless sched
-      (raise-assertion-error who "must be called inside a Fibers scheduler"))
-    sched))
-
 (define (await-fd-readable fd)
-  (require-scheduler 'await-fd-readable)
+  (require-fibers-scheduler 'await-fd-readable)
   (suspend-current-task
    (lambda (sched task)
      (schedule-task-when-fd-readable sched fd task))))
 
 (define (await-fd-writable fd)
-  (require-scheduler 'await-fd-writable)
+  (require-fibers-scheduler 'await-fd-writable)
   (suspend-current-task
    (lambda (sched task)
      (schedule-task-when-fd-writable sched fd task))))
@@ -139,33 +135,18 @@ closing the OS descriptor."
   (before-close managed-fd-before-close))
 
 (define %managed-fd-guardian (make-guardian))
-(define %pumping-managed-fd-guardian? (make-atomic-box #f))
+(define %managed-fd-pump-state (make-atomic-box 'idle))
 
-(define (pump-managed-fd-guardian!)
-  ;; Runs inside Guile 3.0 after-gc-hook or Guile 4.0 add-after-gc-callback!:
-  ;; MUST NEVER touch suspendable ports or suspend a fiber.
-  (when (not (atomic-box-compare-and-swap! %pumping-managed-fd-guardian? #f #t))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (let loop ()
-          (let ((mfd (%managed-fd-guardian)))
-            (when mfd
-              (false-if-exception (managed-fd-close! mfd 'gc-managed-fd))
-              (loop)))))
-      (lambda ()
-        (atomic-box-set! %pumping-managed-fd-guardian? #f)))))
+;; Runs inside Guile 3.0 after-gc-hook or Guile 4.0 add-after-gc-callback!:
+;; MUST NEVER touch suspendable ports, lock a mutex, or suspend a fiber.
+(define pump-managed-fd-guardian!
+  (make-guardian-pump
+   %managed-fd-guardian
+   (lambda (mfd)
+     (false-if-exception (managed-fd-close! mfd 'gc-managed-fd)))
+   %managed-fd-pump-state))
 
-;; Portable Guile 4.0 (Whippet) / Guile 3.0 (BDW-GC) after-GC registration
-;; without triggering -Wunbound-variable on either matrix cell.
-(let* ((guile-mod (resolve-module '(guile)))
-       (add-after-gc (and (module-bound? guile-mod 'add-after-gc-callback!)
-                          (module-ref guile-mod 'add-after-gc-callback!))))
-  (cond
-   (add-after-gc
-    (add-after-gc pump-managed-fd-guardian!))
-   ((module-bound? guile-mod 'after-gc-hook)
-    (add-hook! (module-ref guile-mod 'after-gc-hook) pump-managed-fd-guardian!))))
+(register-after-gc-callback! pump-managed-fd-guardian!)
 
 (define* (make-managed-fd fd #:key (guarded? #t) (before-close #f))
   (let ((mfd (%make-managed-fd (make-mutex)
@@ -176,6 +157,39 @@ closing the OS descriptor."
     (when (and guarded? (>= fd 0))
       (%managed-fd-guardian mfd))
     mfd))
+
+(define* (adopt-managed-fd! detach-thunk #:key (guarded? #t) (before-close #f))
+  "Atomically transfer OS descriptor ownership from DETACH-THUNK into a fresh
+`<managed-fd>' without any zero-owner or two-owner window under OOM or
+asynchronous `system-async-mark' interrupts."
+  (unless (procedure? detach-thunk)
+    (raise-assertion-error
+     'adopt-managed-fd!
+     (format #f "expected procedure, got ~s" detach-thunk)))
+  (let ((mfd (%make-managed-fd (make-mutex)
+                               -1
+                               (make-atomic-box -1)
+                               (make-atomic-box #f)
+                               before-close)))
+    (when guarded?
+      (%managed-fd-guardian mfd))
+    (let ((bad-fd
+           (call-with-blocked-asyncs
+            (lambda ()
+              (let ((fd (detach-thunk)))
+                (cond
+                 ((not (and (integer? fd) (exact? fd))) (cons 'bad fd))
+                 ((>= fd 0)
+                  (set-managed-fd-raw-fd! mfd fd)
+                  (atomic-box-set! (managed-fd-fd-box mfd) fd)
+                  #f)
+                 (else #f)))))))
+      (when bad-fd
+        (raise-assertion-error
+         'adopt-managed-fd!
+         (format #f "detach-thunk must return an exact integer fd, got ~s"
+                 (cdr bad-fd))))
+      mfd)))
 
 (define (managed-fd-fd mfd)
   (atomic-box-ref (managed-fd-fd-box mfd)))
@@ -271,7 +285,7 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
                        ;; BLOCK phase:
                        (lambda (flag sched resume)
                          (unless sched
-                           (require-scheduler op-name))
+                           (require-fibers-scheduler op-name))
                          (letrec* ((commit
                                     (lambda ()
                                       (atomic-box-compare-and-swap! sched+task entry #f)
@@ -337,7 +351,7 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
                              #f))
                        (lambda (flag sched resume)
                          (unless sched
-                           (require-scheduler op-name))
+                           (require-fibers-scheduler op-name))
                          (letrec* ((commit
                                     (lambda ()
                                       (atomic-box-compare-and-swap! sched+task entry #f)
@@ -378,32 +392,12 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
   (make-managed-fd-ready-operation mfd 'write 'managed-fd-writable-operation))
 
 (define (managed-fd-await-readable mfd)
-  (require-scheduler 'managed-fd-await-readable)
+  (require-fibers-scheduler 'managed-fd-await-readable)
   (perform-operation (managed-fd-readable-operation mfd)))
 
 (define (managed-fd-await-writable mfd)
-  (require-scheduler 'managed-fd-await-writable)
+  (require-fibers-scheduler 'managed-fd-await-writable)
   (perform-operation (managed-fd-writable-operation mfd)))
-
-;;; --- Fibers-safe scoped cleanup helper (never uses dynamic-wind) ---
-
-(define (call-with-managed-resource make-res close-res proc)
-  (result-match (make-res)
-    ((err e) (err e))
-    ((ok obj)
-     (let ((closed? #f))
-       (define (cleanup!)
-         (unless closed?
-           (set! closed? #t)
-           (close-res obj)))
-       (let ((res (with-exception-handler
-                    (lambda (ex)
-                      (cleanup!)
-                      (raise-exception ex))
-                    (lambda () (proc obj))
-                    #:unwind? #t)))
-         (cleanup!)
-         res)))))
 
 ;;; --- eventfd ---
 
@@ -557,16 +551,20 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
 
 (define (make-signal-watcher signals)
   (validate-signal-list 'make-signal-watcher signals)
-  (let ((fd (gm-signalfd-create signals)))
-    (if (< fd 0)
-        (err (errno->kernel-error 'signalfd-create fd))
-        (ok (%make-signal-watcher
-             (make-managed-fd
-              fd
-              #:before-close
-              (lambda (raw-fd)
-                (gm-signalfd-release-fd! raw-fd)
-                raw-fd)))))))
+  (let* ((create-err #f)
+         (mfd (adopt-managed-fd!
+               (lambda ()
+                 (let ((fd (gm-signalfd-create signals)))
+                   (when (< fd 0)
+                     (set! create-err fd))
+                   fd))
+               #:before-close
+               (lambda (raw-fd)
+                 (gm-signalfd-release-fd! raw-fd)
+                 raw-fd))))
+    (if create-err
+        (err (errno->kernel-error 'signalfd-create create-err))
+        (ok (%make-signal-watcher mfd)))))
 
 (define (signal-watcher-read! watcher)
   (assert-signal-watcher 'signal-watcher-read! watcher)
@@ -617,30 +615,61 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
 ;;; --- epoll multiplexer (strictly timeout=0 poll + Fibers CML op on epfd) ---
 
 (define-record-type <fd-multiplexer>
-  (%make-fd-multiplexer mfd capacity fds-bv events-bv)
+  (%make-fd-multiplexer mfd capacity fds-bv events-bv ready-count-box)
   fd-multiplexer?
   (mfd mux-mfd)
-  (capacity mux-capacity)
+  (capacity %mux-capacity)
   (fds-bv mux-fds-bv)
-  (events-bv mux-events-bv))
+  (events-bv mux-events-bv)
+  (ready-count-box mux-ready-count-box))
+
+(define (assert-fd-multiplexer who mux)
+  (unless (fd-multiplexer? mux)
+    (raise-assertion-error
+     who
+     (format #f "expected fd-multiplexer, got ~s" mux))))
 
 (define (mux-fd mux)
+  (assert-fd-multiplexer 'mux-fd mux)
   (managed-fd-fd (mux-mfd mux)))
 
+(define (mux-capacity mux)
+  (assert-fd-multiplexer 'mux-capacity mux)
+  (%mux-capacity mux))
+
+(define (mux-ready-count mux)
+  (assert-fd-multiplexer 'mux-ready-count mux)
+  (atomic-box-ref (mux-ready-count-box mux)))
+
 (define* (make-fd-multiplexer #:optional (capacity 64))
-  (unless (and (integer? capacity) (exact? capacity) (> capacity 0))
+  (unless (and (integer? capacity)
+               (exact? capacity)
+               (>= capacity 1)
+               (<= capacity GM_EPOLL_MAX_BATCH))
     (raise-assertion-error
      'make-fd-multiplexer
-     (format #f "capacity must be a positive integer, got ~s" capacity)))
-  (let ((epfd (gm-epoll-create)))
-    (if (< epfd 0)
-        (err (errno->kernel-error 'epoll-create epfd))
-        (ok (%make-fd-multiplexer (make-managed-fd epfd)
-                                  capacity
-                                  (make-bytevector (* capacity 4) 0)
-                                  (make-bytevector (* capacity 4) 0))))))
+     (format #f "capacity must be an exact integer in [1, ~a], got ~s"
+             GM_EPOLL_MAX_BATCH capacity)))
+  (let* ((fds-bv (make-bytevector (* capacity 4) 0))
+         (events-bv (make-bytevector (* capacity 4) 0))
+         (rc-box (make-atomic-box 0))
+         (create-err #f)
+         (mfd (adopt-managed-fd!
+               (lambda ()
+                 (let ((epfd (gm-epoll-create)))
+                   (when (< epfd 0)
+                     (set! create-err epfd))
+                   epfd))
+               #:before-close
+               (lambda (raw-fd)
+                 (atomic-box-set! rc-box 0)
+                 raw-fd))))
+    (if create-err
+        (err (errno->kernel-error 'epoll-create create-err))
+        (ok (%make-fd-multiplexer mfd capacity fds-bv events-bv rc-box)))))
 
 (define (mux-add! mux fd events)
+  (assert-fd-multiplexer 'mux-add! mux)
   (with-managed-fd
    (mux-mfd mux)
    (lambda () (err (errno->kernel-error 'mux-add GM_EBADF)))
@@ -648,6 +677,7 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
      (rc->ok-or-err 'mux-add (gm-epoll-ctl! epfd GM_EPOLL_CTL_ADD fd events)))))
 
 (define (mux-mod! mux fd events)
+  (assert-fd-multiplexer 'mux-mod! mux)
   (with-managed-fd
    (mux-mfd mux)
    (lambda () (err (errno->kernel-error 'mux-mod GM_EBADF)))
@@ -655,6 +685,7 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
      (rc->ok-or-err 'mux-mod (gm-epoll-ctl! epfd GM_EPOLL_CTL_MOD fd events)))))
 
 (define (mux-del! mux fd)
+  (assert-fd-multiplexer 'mux-del! mux)
   (with-managed-fd
    (mux-mfd mux)
    (lambda () (err (errno->kernel-error 'mux-del GM_EBADF)))
@@ -662,18 +693,28 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
      (rc->ok-or-err 'mux-del (gm-epoll-ctl! epfd GM_EPOLL_CTL_DEL fd 0)))))
 
 (define (mux-poll-ready! mux)
-  (with-managed-fd
-   (mux-mfd mux)
-   (lambda () (err (errno->kernel-error 'mux-poll GM_EBADF)))
-   (lambda (epfd)
-     (let ((n (gm-epoll-poll! epfd (mux-fds-bv mux) (mux-events-bv mux))))
-       (if (< n 0)
-           (err (errno->kernel-error 'mux-poll n))
-           (ok n))))))
+  (assert-fd-multiplexer 'mux-poll-ready! mux)
+  (let ((rc-box (mux-ready-count-box mux)))
+    (with-managed-fd
+     (mux-mfd mux)
+     (lambda ()
+       (atomic-box-set! rc-box 0)
+       (err (errno->kernel-error 'mux-poll GM_EBADF)))
+     (lambda (epfd)
+       (let ((n (gm-epoll-poll! epfd (mux-fds-bv mux) (mux-events-bv mux))))
+         (if (< n 0)
+             (begin
+               (atomic-box-set! rc-box 0)
+               (err (errno->kernel-error 'mux-poll n)))
+             (begin
+               (atomic-box-set! rc-box n)
+               (ok n))))))))
 
 (define (mux-ready-operation mux)
+  (assert-fd-multiplexer 'mux-ready-operation mux)
   (let ((fds-bv (mux-fds-bv mux))
-        (events-bv (mux-events-bv mux)))
+        (events-bv (mux-events-bv mux))
+        (rc-box (mux-ready-count-box mux)))
     (make-managed-fd-operation
      (mux-mfd mux)
      'read
@@ -681,23 +722,65 @@ spurious wakeups) so unselected `choice-operation' branches never drain MFD."
      (lambda (epfd)
        (let ((n (gm-epoll-poll! epfd fds-bv events-bv)))
          (cond
-          ((< n 0) (err (errno->kernel-error 'await-mux-ready n)))
-          ((> n 0) (ok n))
-          (else 'would-block)))))))
+          ((< n 0)
+           (atomic-box-set! rc-box 0)
+           (err (errno->kernel-error 'await-mux-ready n)))
+          ((> n 0)
+           (atomic-box-set! rc-box n)
+           (ok n))
+          (else
+           (atomic-box-set! rc-box 0)
+           'would-block)))))))
 
 (define (await-mux-ready mux)
+  (assert-fd-multiplexer 'await-mux-ready mux)
   (perform-operation (mux-ready-operation mux)))
 
 (define (mux-ready-fd mux idx)
-  (bytevector-s32-native-ref (mux-fds-bv mux) (* idx 4)))
+  (assert-fd-multiplexer 'mux-ready-fd mux)
+  (unless (and (integer? idx) (exact? idx) (>= idx 0))
+    (raise-assertion-error
+     'mux-ready-fd
+     (format #f "index must be a non-negative exact integer, got ~s" idx)))
+  (let ((res
+         (with-mutex (managed-fd-lock (mux-mfd mux))
+           (let ((rc (atomic-box-ref (mux-ready-count-box mux))))
+             (if (< idx rc)
+                 (bytevector-s32-native-ref (mux-fds-bv mux) (* idx 4))
+                 (cons 'oob rc))))))
+    (if (pair? res)
+        (raise-assertion-error
+         'mux-ready-fd
+         (format #f "index ~a out of bounds for ready count ~a" idx (cdr res)))
+        res)))
 
 (define (mux-ready-events mux idx)
-  (bytevector-u32-native-ref (mux-events-bv mux) (* idx 4)))
+  (assert-fd-multiplexer 'mux-ready-events mux)
+  (unless (and (integer? idx) (exact? idx) (>= idx 0))
+    (raise-assertion-error
+     'mux-ready-events
+     (format #f "index must be a non-negative exact integer, got ~s" idx)))
+  (let ((res
+         (with-mutex (managed-fd-lock (mux-mfd mux))
+           (let ((rc (atomic-box-ref (mux-ready-count-box mux))))
+             (if (< idx rc)
+                 (bytevector-u32-native-ref (mux-events-bv mux) (* idx 4))
+                 (cons 'oob rc))))))
+    (if (pair? res)
+        (raise-assertion-error
+         'mux-ready-events
+         (format #f "index ~a out of bounds for ready count ~a" idx (cdr res)))
+        res)))
 
 (define (close-fd-multiplexer! mux)
+  (assert-fd-multiplexer 'close-fd-multiplexer! mux)
   (managed-fd-close! (mux-mfd mux) 'close-fd-multiplexer))
 
 (define* (call-with-fd-multiplexer proc #:key (capacity 64))
+  (unless (procedure? proc)
+    (raise-assertion-error
+     'call-with-fd-multiplexer
+     (format #f "expected procedure, got ~s" proc)))
   (call-with-managed-resource
    (lambda () (make-fd-multiplexer capacity))
    close-fd-multiplexer!

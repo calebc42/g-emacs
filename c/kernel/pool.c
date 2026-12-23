@@ -17,13 +17,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
-#define GM_POOL_DEFAULT_MAX_READ (64ULL * 1024ULL * 1024ULL)
+#define GM_POOL_DEFAULT_MAX_READ    (64ULL * 1024ULL * 1024ULL)
+#define GM_POOL_DEFAULT_MAX_READDIR (64ULL * 1024ULL * 1024ULL)
 #define GM_READ_FLAG_HAS_LIMIT   1
 #define GM_ERR_KIND_ERRNO        0
 #define GM_ERR_KIND_GAI          1
@@ -89,6 +91,8 @@ typedef struct
 
 static SCM pool_type;
 static int pool_type_init = 0;
+static pthread_mutex_t g_pool_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+static gm_handle_table_t g_pool_handles = GM_HANDLE_TABLE_INIT;
 
 static gm_job_t *
 alloc_job (gm_op_t op)
@@ -142,14 +146,33 @@ free_owned_ptrs (void *arg)
 }
 
 static int
-append_nul_entry (uint8_t **buf, size_t *len, size_t *cap, const char *s)
+append_nul_entry (uint8_t **buf, size_t *len, size_t *cap,
+                  const char *s, uint64_t max_bytes)
 {
-  size_t slen = strlen (s) + 1;
-  if (*len + slen > *cap)
+  size_t raw_len = strlen (s);
+  if (raw_len == SIZE_MAX)
+    return -ENOMEM;
+  size_t slen = raw_len + 1U;
+  if (slen > SIZE_MAX - *len)
+    return -ENOMEM;
+  size_t needed = *len + slen;
+  size_t max_cap = (max_bytes > (uint64_t) SIZE_MAX) ? SIZE_MAX : (size_t) max_bytes;
+  if (needed > max_cap)
+    return -EFBIG;
+  if (needed > *cap)
     {
-      size_t ncap = (*cap == 0) ? 256 : (*cap * 2);
-      while (ncap < *len + slen)
-        ncap *= 2;
+      size_t ncap = (*cap == 0) ? 256U : *cap;
+      if (ncap > max_cap)
+        ncap = max_cap;
+      while (ncap < needed)
+        {
+          if (ncap > max_cap / 2U)
+            {
+              ncap = max_cap;
+              break;
+            }
+          ncap *= 2U;
+        }
       uint8_t *nbuf = (uint8_t *) realloc (*buf, ncap);
       if (!nbuf)
         return -ENOMEM;
@@ -157,7 +180,7 @@ append_nul_entry (uint8_t **buf, size_t *len, size_t *cap, const char *s)
       *cap = ncap;
     }
   memcpy (*buf + *len, s, slen);
-  *len += slen;
+  *len = needed;
   return 0;
 }
 
@@ -182,37 +205,68 @@ write_all_fd (int fd, const uint8_t *buf, size_t len)
 /* --- Pure C11 worker operations (NEVER call libguile) --- */
 
 static void
+clear_nonblock_flag (int fd)
+{
+  int fl = fcntl (fd, F_GETFL, 0);
+  if (fl >= 0 && (fl & O_NONBLOCK))
+    (void) fcntl (fd, F_SETFL, fl & ~O_NONBLOCK);
+}
+
+static void
 exec_read_file (gm_job_t *job)
 {
   uint64_t max_bytes = (job->flags & GM_READ_FLAG_HAS_LIMIT)
                          ? job->limit
                          : GM_POOL_DEFAULT_MAX_READ;
   int fd;
-  GM_RETRY_EINTR (fd, open (job->path, O_RDONLY | O_CLOEXEC));
+  GM_RETRY_EINTR (fd, open (job->path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC));
   if (fd < 0)
     {
       job->err = errno;
       return;
     }
 
+  struct stat st;
+  if (fstat (fd, &st) != 0)
+    {
+      job->err = errno;
+      close (fd);
+      return;
+    }
+  if (S_ISDIR (st.st_mode))
+    {
+      close (fd);
+      job->err = EISDIR;
+      return;
+    }
+  if (S_ISFIFO (st.st_mode) || S_ISSOCK (st.st_mode))
+    {
+      close (fd);
+      job->err = EINVAL;
+      return;
+    }
+
   size_t max_alloc = (max_bytes > (uint64_t) SIZE_MAX) ? SIZE_MAX : (size_t) max_bytes;
   size_t cap = (max_alloc < 4096) ? max_alloc : 4096;
-  struct stat st;
-  if (fstat (fd, &st) == 0 && S_ISREG (st.st_mode) && st.st_size > 0)
+  if (S_ISREG (st.st_mode))
     {
-      if ((uint64_t) st.st_size > max_bytes)
+      clear_nonblock_flag (fd);
+      if (st.st_size > 0)
         {
-          close (fd);
-          job->err = EFBIG;
-          return;
+          if ((uint64_t) st.st_size > max_bytes)
+            {
+              close (fd);
+              job->err = EFBIG;
+              return;
+            }
+          if ((uint64_t) st.st_size > (uint64_t) SIZE_MAX)
+            {
+              close (fd);
+              job->err = ENOMEM;
+              return;
+            }
+          cap = (size_t) st.st_size;
         }
-      if ((uint64_t) st.st_size > (uint64_t) SIZE_MAX)
-        {
-          close (fd);
-          job->err = ENOMEM;
-          return;
-        }
-      cap = (size_t) st.st_size;
     }
 
   uint8_t *buf = NULL;
@@ -322,8 +376,13 @@ exec_write_file (gm_job_t *job)
             }
         }
 
-      char *dir_path = (char *) malloc (dir_len + 1);
-      char *tmp = (char *) malloc (dir_len + 64);
+      if (dir_len > SIZE_MAX - 96U)
+        {
+          job->err = ENAMETOOLONG;
+          return;
+        }
+      char *dir_path = (char *) malloc (dir_len + 1U);
+      char *tmp = (char *) malloc (dir_len + 96U);
       if (!dir_path || !tmp)
         {
           free (dir_path);
@@ -335,18 +394,44 @@ exec_write_file (gm_job_t *job)
       dir_path[dir_len] = '\0';
 
       const char *sep = (dir_len == 1 && dir_path[0] == '/') ? "" : "/";
-      snprintf (tmp, dir_len + 64, "%s%s.gm.tmp.%ld.%llu",
-                dir_path, sep, (long) getpid (), (unsigned long long) job->id);
 
       struct stat dst_st;
       int preserve_mode = (lstat (job->path, &dst_st) == 0 && S_ISREG (dst_st.st_mode));
       mode_t create_mode = preserve_mode ? (mode_t) 0600 : (mode_t) 0666;
 
-      int fd;
-      GM_RETRY_EINTR (fd, open (tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, create_mode));
+      int fd = -1;
+      int open_err = 0;
+      for (unsigned int attempt = 0; attempt < 16U; attempt++)
+        {
+          uint64_t nonce = 0;
+          ssize_t gr = getrandom (&nonce, sizeof (nonce), GRND_NONBLOCK);
+          if (gr != (ssize_t) sizeof (nonce))
+            {
+              struct timespec ts;
+              uint64_t clk = 0;
+              if (clock_gettime (CLOCK_MONOTONIC, &ts) == 0)
+                clk = ((uint64_t) ts.tv_sec << 32U) ^ (uint64_t) ts.tv_nsec;
+              nonce = clk ^ (job->id * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t) attempt * 0xbf58476d1ce4e5b9ULL);
+            }
+          int tn = snprintf (tmp, dir_len + 96U, "%s%s.gm.tmp.%ld.%llu.%016llx",
+                             dir_path, sep, (long) getpid (),
+                             (unsigned long long) job->id,
+                             (unsigned long long) nonce);
+          if (tn < 0 || (size_t) tn >= dir_len + 96U)
+            {
+              open_err = ENAMETOOLONG;
+              break;
+            }
+          GM_RETRY_EINTR (fd, open (tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, create_mode));
+          if (fd >= 0)
+            break;
+          open_err = errno;
+          if (open_err != EEXIST)
+            break;
+        }
       if (fd < 0)
         {
-          job->err = errno;
+          job->err = open_err ? open_err : EIO;
           free (dir_path);
           free (tmp);
           return;
@@ -394,12 +479,33 @@ exec_write_file (gm_job_t *job)
     }
 
   int fd;
-  GM_RETRY_EINTR (fd, open (job->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
+  GM_RETRY_EINTR (fd, open (job->path,
+                            O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOCTTY | O_CLOEXEC,
+                            0666));
   if (fd < 0)
     {
-      job->err = errno;
+      int saved_err = errno;
+      struct stat st;
+      if (saved_err == ENXIO && stat (job->path, &st) == 0 && S_ISFIFO (st.st_mode))
+        saved_err = EINVAL;
+      job->err = saved_err;
       return;
     }
+  struct stat st;
+  if (fstat (fd, &st) != 0)
+    {
+      job->err = errno;
+      close (fd);
+      return;
+    }
+  if (S_ISFIFO (st.st_mode) || S_ISSOCK (st.st_mode))
+    {
+      close (fd);
+      job->err = EINVAL;
+      return;
+    }
+  if (S_ISREG (st.st_mode))
+    clear_nonblock_flag (fd);
   int werr = write_all_fd (fd, job->in_buf, job->in_len);
   if (close (fd) != 0 && werr == 0)
     werr = errno;
@@ -436,6 +542,9 @@ exec_stat (gm_job_t *job)
 static void
 exec_readdir (gm_job_t *job)
 {
+  uint64_t max_bytes = (job->flags & GM_READ_FLAG_HAS_LIMIT)
+                         ? job->limit
+                         : GM_POOL_DEFAULT_MAX_READDIR;
   DIR *dir = opendir (job->path);
   if (!dir)
     {
@@ -461,7 +570,7 @@ exec_readdir (gm_job_t *job)
         }
       if (strcmp (de->d_name, ".") == 0 || strcmp (de->d_name, "..") == 0)
         continue;
-      int rc = append_nul_entry (&buf, &len, &cap, de->d_name);
+      int rc = append_nul_entry (&buf, &len, &cap, de->d_name, max_bytes);
       if (rc != 0)
         {
           job->err = -rc;
@@ -524,7 +633,7 @@ exec_getaddrinfo (gm_job_t *job)
         continue;
       if (inet_ntop (it->ai_family, src, addr_str, sizeof (addr_str)) != NULL)
         {
-          int arc = append_nul_entry (&buf, &len, &cap, addr_str);
+          int arc = append_nul_entry (&buf, &len, &cap, addr_str, GM_POOL_DEFAULT_MAX_READ);
           if (arc != 0)
             {
               job->err = -arc;
@@ -548,10 +657,23 @@ exec_fsync (gm_job_t *job)
   if (job->path)
     {
       int fd;
-      GM_RETRY_EINTR (fd, open (job->path, O_RDONLY | O_CLOEXEC));
+      GM_RETRY_EINTR (fd, open (job->path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC));
       if (fd < 0)
         {
           job->err = errno;
+          return;
+        }
+      struct stat st;
+      if (fstat (fd, &st) != 0)
+        {
+          job->err = errno;
+          close (fd);
+          return;
+        }
+      if (S_ISFIFO (st.st_mode) || S_ISSOCK (st.st_mode))
+        {
+          close (fd);
+          job->err = EINVAL;
           return;
         }
       int fsrc;
@@ -680,12 +802,35 @@ struct pool_destroy_ctx
 };
 
 static gm_pool_t *
-pool_acquire (SCM s_pool)
+pool_acquire_checked (SCM s_pool, int *out_forged)
 {
-  gm_pool_t *pool = (gm_pool_t *) scm_foreign_object_ref (s_pool, 0);
-  if (pool)
-    atomic_fetch_add_explicit (&pool->refcount, 1, memory_order_relaxed);
+  scm_assert_foreign_object_type (pool_type, s_pool);
+  int forged = 0;
+  gm_pool_t *pool = NULL;
+  pthread_mutex_lock (&g_pool_slot_lock);
+  uintptr_t tok = (uintptr_t) scm_foreign_object_ref (s_pool, 0);
+  if (tok != 0)
+    {
+      pool = (gm_pool_t *) gm_handle_lookup_locked (&g_pool_handles, tok);
+      if (pool)
+        atomic_fetch_add_explicit (&pool->refcount, 1, memory_order_relaxed);
+      else
+        forged = 1;
+    }
+  pthread_mutex_unlock (&g_pool_slot_lock);
   scm_remember_upto_here_1 (s_pool);
+  if (out_forged)
+    *out_forged = forged;
+  return pool;
+}
+
+static gm_pool_t *
+pool_acquire (SCM s_pool, const char *func_name)
+{
+  int forged = 0;
+  gm_pool_t *pool = pool_acquire_checked (s_pool, &forged);
+  if (forged)
+    scm_wrong_type_arg_msg (func_name, 1, s_pool, "valid <gm-pool> handle");
   return pool;
 }
 
@@ -705,11 +850,11 @@ pool_unref (gm_pool_t *pool)
 static void
 pool_assert_live (SCM s_pool, const char *func_name)
 {
-  scm_assert_foreign_object_type (pool_type, s_pool);
-  gm_pool_t *pool = (gm_pool_t *) scm_foreign_object_ref (s_pool, 0);
+  gm_pool_t *pool = pool_acquire (s_pool, func_name);
   int st = pool ? atomic_load_explicit (&pool->state, memory_order_acquire) : GM_POOL_STOPPED;
   int live = (st == GM_POOL_LIVE || st == GM_POOL_DRAINING);
-  scm_remember_upto_here_1 (s_pool);
+  if (pool)
+    pool_unref (pool);
   if (!live)
     scm_misc_error (func_name, "pool has been destroyed", SCM_EOL);
 }
@@ -785,14 +930,27 @@ shutdown_pool_noguile (void *arg)
   return NULL;
 }
 
+struct pool_create_owned
+{
+  gm_pool_t *pool;
+  uintptr_t tok;
+};
+
 static void
 pool_create_cleanup_unwind (void *arg)
 {
-  gm_pool_t **pp = (gm_pool_t **) arg;
-  gm_pool_t *pool = *pp;
+  struct pool_create_owned *owned = (struct pool_create_owned *) arg;
+  if (owned->tok != 0)
+    {
+      pthread_mutex_lock (&g_pool_slot_lock);
+      (void) gm_handle_take_locked (&g_pool_handles, owned->tok);
+      pthread_mutex_unlock (&g_pool_slot_lock);
+      owned->tok = 0;
+    }
+  gm_pool_t *pool = owned->pool;
   if (!pool)
     return;
-  *pp = NULL;
+  owned->pool = NULL;
   struct pool_destroy_ctx ctx = { pool, 1, -1 };
   scm_without_guile (shutdown_pool_noguile, &ctx);
   pool_unref (pool);
@@ -801,10 +959,18 @@ pool_create_cleanup_unwind (void *arg)
 static void
 pool_finalizer (SCM obj)
 {
-  gm_pool_t *pool = (gm_pool_t *) scm_foreign_object_ref (obj, 0);
+  gm_pool_t *pool = NULL;
+  pthread_mutex_lock (&g_pool_slot_lock);
+  uintptr_t tok = (uintptr_t) scm_foreign_object_ref (obj, 0);
+  if (tok != 0)
+    {
+      scm_foreign_object_set_x (obj, 0, NULL);
+      pool = (gm_pool_t *) gm_handle_take_locked (&g_pool_handles, tok);
+    }
+  pthread_mutex_unlock (&g_pool_slot_lock);
+  scm_remember_upto_here_1 (obj);
   if (!pool)
     return;
-  scm_foreign_object_set_x (obj, 0, NULL);
   struct pool_destroy_ctx ctx = { pool, 1, -1 };
   scm_without_guile (shutdown_pool_noguile, &ctx);
   pool_unref (pool);
@@ -813,10 +979,13 @@ pool_finalizer (SCM obj)
 static uint64_t
 pool_enqueue_from_scm (SCM s_pool, gm_job_t *job, const char *func_name)
 {
-  gm_pool_t *pool = pool_acquire (s_pool);
+  int forged = 0;
+  gm_pool_t *pool = pool_acquire_checked (s_pool, &forged);
   if (!pool)
     {
       free_job (job);
+      if (forged)
+        scm_wrong_type_arg_msg (func_name, 1, s_pool, "valid <gm-pool> handle");
       scm_misc_error (func_name, "pool has been destroyed", SCM_EOL);
     }
 
@@ -948,11 +1117,23 @@ gm_pool_create (SCM s_nthreads)
       return scm_from_int (-sctx.err);
     }
 
-  gm_pool_t *owned_pool = pool;
+  pthread_mutex_lock (&g_pool_slot_lock);
+  uintptr_t tok = gm_handle_register_locked (&g_pool_handles, pool);
+  pthread_mutex_unlock (&g_pool_slot_lock);
+  if (tok == 0)
+    {
+      struct pool_destroy_ctx dctx = { pool, 1, -1 };
+      scm_without_guile (shutdown_pool_noguile, &dctx);
+      pool_unref (pool);
+      scm_misc_error (fn, "out of memory", SCM_EOL);
+    }
+
+  struct pool_create_owned owned = { pool, tok };
   scm_dynwind_begin (0);
-  scm_dynwind_unwind_handler (pool_create_cleanup_unwind, &owned_pool, SCM_F_WIND_EXPLICITLY);
-  SCM obj = scm_make_foreign_object_1 (pool_type, pool);
-  owned_pool = NULL;
+  scm_dynwind_unwind_handler (pool_create_cleanup_unwind, &owned, SCM_F_WIND_EXPLICITLY);
+  SCM obj = scm_make_foreign_object_1 (pool_type, (void *) tok);
+  owned.pool = NULL;
+  owned.tok = 0;
   scm_dynwind_end ();
   return obj;
 }
@@ -967,8 +1148,7 @@ static SCM
 gm_pool_notify_fd (SCM s_pool)
 {
   static const char fn[] = "gm-pool-notify-fd";
-  scm_assert_foreign_object_type (pool_type, s_pool);
-  gm_pool_t *pool = pool_acquire (s_pool);
+  gm_pool_t *pool = pool_acquire (s_pool, fn);
   int st = pool ? atomic_load_explicit (&pool->state, memory_order_acquire) : GM_POOL_STOPPED;
   int live = (st == GM_POOL_LIVE || st == GM_POOL_DRAINING);
   int fd = pool ? atomic_load_explicit (&pool->notify_fd, memory_order_acquire) : -1;
@@ -977,6 +1157,40 @@ gm_pool_notify_fd (SCM s_pool)
   if (!live || fd < 0)
     scm_misc_error (fn, "pool has been destroyed", SCM_EOL);
   return scm_from_int (fd);
+}
+
+static SCM
+gm_pool_dup_notify_fd (SCM s_pool)
+{
+  static const char fn[] = "gm-pool-dup-notify-fd";
+  gm_pool_t *pool = pool_acquire (s_pool, fn);
+  if (!pool)
+    scm_misc_error (fn, "pool has been destroyed", SCM_EOL);
+
+  int dup_fd = -1;
+  int saved_err = 0;
+  int dead = 0;
+
+  pthread_mutex_lock (&pool->lock);
+  int nfd = atomic_load_explicit (&pool->notify_fd, memory_order_relaxed);
+  if (pool->draining || pool->destroying || pool->stopped || nfd < 0)
+    {
+      dead = 1;
+    }
+  else
+    {
+      GM_RETRY_EINTR (dup_fd, fcntl (nfd, F_DUPFD_CLOEXEC, 0));
+      if (dup_fd < 0)
+        saved_err = errno;
+    }
+  pthread_mutex_unlock (&pool->lock);
+  pool_unref (pool);
+
+  if (dead)
+    scm_misc_error (fn, "pool has been destroyed", SCM_EOL);
+  if (dup_fd < 0)
+    return scm_from_int (-saved_err);
+  return scm_from_int (dup_fd);
 }
 
 static SCM
@@ -1016,7 +1230,7 @@ gm_pool_submit_write_file_x (SCM s_pool, SCM s_path, SCM s_bv,
    * relocate s_bv while src is live, and dynwind frees owned.p1 if slicing throws. */
   owned.p1 = gm_scm_to_c_bytes (s_path, fn, 2);
 
-  uint8_t *src = NULL;
+  const uint8_t *src = NULL;
   size_t count = 0;
   gm_bytevector_slice (s_bv, 3, s_start, s_count, &src, &count, fn);
 
@@ -1067,10 +1281,12 @@ gm_pool_submit_stat_x (SCM s_pool, SCM s_path, SCM s_follow)
 }
 
 static SCM
-gm_pool_submit_readdir_x (SCM s_pool, SCM s_path)
+gm_pool_submit_readdir_x (SCM s_pool, SCM s_path, SCM s_max_bytes)
 {
   static const char fn[] = "gm-pool-submit-readdir!";
   pool_assert_live (s_pool, fn);
+  int has_limit = (!SCM_UNBNDP (s_max_bytes) && !scm_is_false (s_max_bytes));
+  uint64_t limit = has_limit ? scm_to_uint64 (s_max_bytes) : GM_POOL_DEFAULT_MAX_READDIR;
   char *path = gm_scm_to_c_bytes (s_path, fn, 2);
 
   gm_job_t *job = alloc_job (GM_OP_READDIR);
@@ -1080,6 +1296,8 @@ gm_pool_submit_readdir_x (SCM s_pool, SCM s_path)
       scm_misc_error (fn, "out of memory", SCM_EOL);
     }
   job->path = path;
+  job->limit = limit;
+  job->flags = has_limit ? GM_READ_FLAG_HAS_LIMIT : 0;
   return scm_from_uint64 (pool_enqueue_from_scm (s_pool, job, fn));
 }
 
@@ -1218,8 +1436,7 @@ static SCM
 gm_pool_poll_x (SCM s_pool)
 {
   static const char fn[] = "gm-pool-poll!";
-  scm_assert_foreign_object_type (pool_type, s_pool);
-  gm_pool_t *pool = pool_acquire (s_pool);
+  gm_pool_t *pool = pool_acquire (s_pool, fn);
   if (!pool)
     scm_misc_error (fn, "pool has been destroyed", SCM_EOL);
 
@@ -1324,7 +1541,7 @@ gm_pool_begin_shutdown_x (SCM s_pool, SCM s_cancel_queued)
 {
   scm_assert_foreign_object_type (pool_type, s_pool);
   int cancel_queued = SCM_UNBNDP (s_cancel_queued) ? 1 : scm_is_true (s_cancel_queued);
-  gm_pool_t *pool = pool_acquire (s_pool);
+  gm_pool_t *pool = pool_acquire (s_pool, "gm-pool-begin-shutdown!");
   if (!pool)
     return SCM_BOOL_F;
 
@@ -1391,10 +1608,9 @@ gm_pool_begin_shutdown_x (SCM s_pool, SCM s_cancel_queued)
 }
 
 static SCM
-gm_pool_destroy_impl (SCM s_pool, int close_notify_fd)
+gm_pool_destroy_impl (SCM s_pool, int close_notify_fd, const char *func_name)
 {
-  scm_assert_foreign_object_type (pool_type, s_pool);
-  gm_pool_t *pool = pool_acquire (s_pool);
+  gm_pool_t *pool = pool_acquire (s_pool, func_name);
   if (!pool)
     return scm_from_int (close_notify_fd ? 0 : -1);
   struct pool_destroy_ctx ctx = { pool, close_notify_fd, -1 };
@@ -1406,13 +1622,13 @@ gm_pool_destroy_impl (SCM s_pool, int close_notify_fd)
 static SCM
 gm_pool_destroy_x (SCM s_pool)
 {
-  return gm_pool_destroy_impl (s_pool, 1);
+  return gm_pool_destroy_impl (s_pool, 1, "gm-pool-destroy!");
 }
 
 static SCM
 gm_pool_destroy_detach_fd_x (SCM s_pool)
 {
-  return gm_pool_destroy_impl (s_pool, 0);
+  return gm_pool_destroy_impl (s_pool, 0, "gm-pool-destroy-detach-fd!");
 }
 
 void
@@ -1422,20 +1638,20 @@ gm_init_pool (void)
     {
       pool_type = scm_permanent_object (
         scm_make_foreign_object_type (scm_from_utf8_symbol ("<gm-pool>"),
-                                      scm_list_1 (scm_from_utf8_symbol ("ptr")),
+                                      scm_list_1 (scm_from_utf8_symbol ("handle")),
                                       pool_finalizer));
       scm_gc_register_root (&pool_type);
       pool_type_init = 1;
     }
-  scm_c_define ("<gm-pool>", pool_type);
 
   GM_DEF_GSUBR ("gm-pool-create", 0, 1, 0, gm_pool_create);
   GM_DEF_GSUBR ("gm-pool?", 1, 0, 0, gm_pool_p);
   GM_DEF_GSUBR ("gm-pool-notify-fd", 1, 0, 0, gm_pool_notify_fd);
+  GM_DEF_GSUBR ("gm-pool-dup-notify-fd", 1, 0, 0, gm_pool_dup_notify_fd);
   GM_DEF_GSUBR ("gm-pool-submit-read-file!", 2, 1, 0, gm_pool_submit_read_file_x);
   GM_DEF_GSUBR ("gm-pool-submit-write-file!", 3, 3, 0, gm_pool_submit_write_file_x);
   GM_DEF_GSUBR ("gm-pool-submit-stat!", 2, 1, 0, gm_pool_submit_stat_x);
-  GM_DEF_GSUBR ("gm-pool-submit-readdir!", 2, 0, 0, gm_pool_submit_readdir_x);
+  GM_DEF_GSUBR ("gm-pool-submit-readdir!", 2, 1, 0, gm_pool_submit_readdir_x);
   GM_DEF_GSUBR ("gm-pool-submit-getaddrinfo!", 2, 1, 0, gm_pool_submit_getaddrinfo_x);
   GM_DEF_GSUBR ("gm-pool-submit-fsync!", 2, 0, 0, gm_pool_submit_fsync_x);
   GM_DEF_GSUBR ("gm-pool-submit-sleep-us!", 2, 0, 0, gm_pool_submit_sleep_us_x);

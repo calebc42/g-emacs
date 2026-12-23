@@ -363,7 +363,7 @@ if [ "$SKIP_SOURCE_CHECKS" = "0" ]; then
 fi
 
 # --- Binary Checks (6-8) ---
-KERNEL_NEEDED_WHITELIST='^(libguile-[0-9]+\.[0-9]+\.so(\.[0-9]+)*|libgc\.so(\.[0-9]+)*|libc\.so(\.[0-9]+)*|libpthread\.so(\.[0-9]+)*|libdl\.so(\.[0-9]+)*|libm\.so(\.[0-9]+)*|libgcc_s\.so(\.[0-9]+)*|ld-linux[^ ]*\.so(\.[0-9]+)*)$'
+KERNEL_NEEDED_WHITELIST='^(libtree-sitter\.so(\.[0-9]+)*|libguile-[0-9]+\.[0-9]+\.so(\.[0-9]+)*|libgc\.so(\.[0-9]+)*|libc\.so(\.[0-9]+)*|libpthread\.so(\.[0-9]+)*|libdl\.so(\.[0-9]+)*|libm\.so(\.[0-9]+)*|libgcc_s\.so(\.[0-9]+)*|ld-linux[^ ]*\.so(\.[0-9]+)*)$'
 LAUNCHER_NEEDED_WHITELIST='^(libguixmacs-kernel\.so|libtree-sitter\.so(\.[0-9]+)*|libguile-[0-9]+\.[0-9]+\.so(\.[0-9]+)*|libgc\.so(\.[0-9]+)*|libc\.so(\.[0-9]+)*|libpthread\.so(\.[0-9]+)*|libdl\.so(\.[0-9]+)*|libm\.so(\.[0-9]+)*|libgcc_s\.so(\.[0-9]+)*|ld-linux[^ ]*\.so(\.[0-9]+)*)$'
 FORBIDDEN_NEEDED_REGEX='libicu|libstdc\+\+|libpython|libwebkit|libgtk|libX11|libwayland|libnode|libv8|librust'
 
@@ -433,6 +433,20 @@ else
     pass "DT_NEEDED & RUNPATH purity: $KERNEL_LIB ($(printf '%s' "$kernel_needed" | tr '\n' ' ' | sed 's/ $//'))"
   else
     fail "DT_NEEDED & RUNPATH purity failed for $KERNEL_LIB" "$kernel_err"
+  fi
+
+  # Check 8: ELF symbol visibility purity on KERNEL_LIB (-fvisibility=hidden)
+  exported_syms="$(nm -D --defined-only --format=posix "$KERNEL_LIB" \
+    | awk '$1 !~ /^(_init|_fini|_edata|_end|__bss_start)$/ { print $1 }' \
+    | sort)"
+  expected_syms="$(printf '%s\n' \
+    gm_kernel_set_raw_argv \
+    gm_signal_watchdog_start \
+    scm_init_guixmacs_kernel | sort)"
+  if [ "$exported_syms" = "$expected_syms" ]; then
+    pass "ELF visibility purity: $KERNEL_LIB exports only the 3 GM_API symbols"
+  else
+    fail "ELF visibility purity failed for $KERNEL_LIB (expected only 3 GM_API symbols)" "$exported_syms"
   fi
 fi
 

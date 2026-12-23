@@ -25,13 +25,12 @@
 #include <linux/close_range.h>
 #endif
 
-extern char **environ;
-
 enum
 {
   GM_PTY_RUNNING = 0,
   GM_PTY_EXITED = 1,
-  GM_PTY_SIGNALED = 2
+  GM_PTY_SIGNALED = 2,
+  GM_PTY_LOST = 3
 };
 
 typedef struct
@@ -54,6 +53,8 @@ typedef struct gm_abandoned_pid
 
 static pthread_mutex_t g_abandoned_lock = PTHREAD_MUTEX_INITIALIZER;
 static gm_abandoned_pid_t *g_abandoned_head = NULL;
+static pthread_mutex_t g_pty_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+static gm_handle_table_t g_pty_handles = GM_HANDLE_TABLE_INIT;
 
 static SCM pty_type;
 static int pty_type_init = 0;
@@ -98,10 +99,16 @@ track_abandoned_pid (pid_t pid)
 }
 
 static int
-pty_try_reap_locked (gm_pty_t *p, int *out_err)
+pty_try_reap_locked (gm_pty_t *p, int ext_pidfd, int *out_err)
 {
   if (out_err)
     *out_err = 0;
+  if (p->proc_state == GM_PTY_LOST)
+    {
+      if (out_err)
+        *out_err = p->exit_code;
+      return -1;
+    }
   if (p->proc_state != GM_PTY_RUNNING)
     return 0;
   if (p->pid <= 0)
@@ -110,6 +117,27 @@ pty_try_reap_locked (gm_pty_t *p, int *out_err)
         *out_err = ESRCH;
       return -1;
     }
+
+#ifdef SYS_pidfd_send_signal
+  {
+    int pfd = (ext_pidfd >= 0) ? ext_pidfd : atomic_load (&p->pidfd);
+    if (pfd >= 0)
+      {
+        long pr;
+        GM_RETRY_EINTR (pr, syscall (SYS_pidfd_send_signal, pfd, 0, NULL, 0U));
+        if (pr < 0 && errno == ESRCH)
+          {
+            p->proc_state = GM_PTY_LOST;
+            p->exit_code = ECHILD;
+            if (out_err)
+              *out_err = ECHILD;
+            return -1;
+          }
+      }
+  }
+#else
+  (void) ext_pidfd;
+#endif
 
   int st = 0;
   pid_t r;
@@ -130,18 +158,37 @@ pty_try_reap_locked (gm_pty_t *p, int *out_err)
     }
   if (r == 0)
     return 0;
+  int saved_err = errno;
+  if (saved_err == ECHILD)
+    {
+      p->proc_state = GM_PTY_LOST;
+      p->exit_code = ECHILD;
+    }
   if (out_err)
-    *out_err = errno;
+    *out_err = saved_err;
   return -1;
 }
 
 static gm_pty_t *
-pty_acquire (SCM s_pty)
+pty_acquire (SCM s_pty, const char *func_name)
 {
-  gm_pty_t *p = (gm_pty_t *) scm_foreign_object_ref (s_pty, 0);
-  if (p)
-    atomic_fetch_add_explicit (&p->refcount, 1, memory_order_relaxed);
+  scm_assert_foreign_object_type (pty_type, s_pty);
+  int forged = 0;
+  gm_pty_t *p = NULL;
+  pthread_mutex_lock (&g_pty_slot_lock);
+  uintptr_t tok = (uintptr_t) scm_foreign_object_ref (s_pty, 0);
+  if (tok != 0)
+    {
+      p = (gm_pty_t *) gm_handle_lookup_locked (&g_pty_handles, tok);
+      if (p)
+        atomic_fetch_add_explicit (&p->refcount, 1, memory_order_relaxed);
+      else
+        forged = 1;
+    }
+  pthread_mutex_unlock (&g_pty_slot_lock);
   scm_remember_upto_here_1 (s_pty);
+  if (forged)
+    scm_wrong_type_arg_msg (func_name, 1, s_pty, "valid <gm-pty> handle");
   return p;
 }
 
@@ -191,14 +238,27 @@ kill_and_reap_child_noguile (void *arg)
   return NULL;
 }
 
+struct pty_spawn_owned
+{
+  gm_pty_t *p;
+  uintptr_t tok;
+};
+
 static void
 pty_spawn_cleanup_unwind (void *arg)
 {
-  gm_pty_t **pp = (gm_pty_t **) arg;
-  gm_pty_t *p = *pp;
+  struct pty_spawn_owned *owned = (struct pty_spawn_owned *) arg;
+  if (owned->tok != 0)
+    {
+      pthread_mutex_lock (&g_pty_slot_lock);
+      (void) gm_handle_take_locked (&g_pty_handles, owned->tok);
+      pthread_mutex_unlock (&g_pty_slot_lock);
+      owned->tok = 0;
+    }
+  gm_pty_t *p = owned->p;
   if (!p)
     return;
-  *pp = NULL;
+  owned->p = NULL;
   int fd = pty_detach_fd_locked (p);
   if (fd >= 0)
     close (fd);
@@ -218,26 +278,34 @@ pty_spawn_cleanup_unwind (void *arg)
 static void
 pty_finalizer (SCM obj)
 {
-  gm_pty_t *p = (gm_pty_t *) scm_foreign_object_ref (obj, 0);
+  gm_pty_t *p = NULL;
+  pthread_mutex_lock (&g_pty_slot_lock);
+  uintptr_t tok = (uintptr_t) scm_foreign_object_ref (obj, 0);
+  if (tok != 0)
+    {
+      scm_foreign_object_set_x (obj, 0, NULL);
+      p = (gm_pty_t *) gm_handle_take_locked (&g_pty_handles, tok);
+    }
+  pthread_mutex_unlock (&g_pty_slot_lock);
+  scm_remember_upto_here_1 (obj);
   if (!p)
     return;
-  scm_foreign_object_set_x (obj, 0, NULL);
   int fd = pty_detach_fd_locked (p);
   if (fd >= 0)
     close (fd);
-  int pfd = pty_detach_pidfd_internal (p);
-  if (pfd >= 0)
-    close (pfd);
 
   pthread_mutex_lock (&p->proc_lock);
   if (p->proc_state == GM_PTY_RUNNING && p->pid > 0)
     {
       int ignored = 0;
-      (void) pty_try_reap_locked (p, &ignored);
+      (void) pty_try_reap_locked (p, -1, &ignored);
       if (p->proc_state == GM_PTY_RUNNING)
         track_abandoned_pid (p->pid);
     }
+  int pfd = pty_detach_pidfd_internal (p);
   pthread_mutex_unlock (&p->proc_lock);
+  if (pfd >= 0)
+    close (pfd);
 
   reap_abandoned_pids_nb ();
   pty_unref (p);
@@ -253,11 +321,9 @@ find_path_in_envp (char *const *envp)
           if (strncmp (envp[i], "PATH=", 5) == 0)
             return envp[i] + 5;
         }
-      /* Explicit envp without PATH=: use POSIX default, never inherit parent PATH. */
-      return "/bin:/usr/bin";
     }
-  const char *env_path = getenv ("PATH");
-  return env_path ? env_path : "/bin:/usr/bin";
+  /* No PATH= entry in envp snapshot: use POSIX default. */
+  return "/bin:/usr/bin";
 }
 
 static char *
@@ -266,6 +332,12 @@ resolve_executable_at (int base_fd, const char *cmd, char *const *envp)
   if (!cmd || cmd[0] == '\0')
     {
       errno = ENOENT;
+      return NULL;
+    }
+  size_t cmd_len = strlen (cmd);
+  if (cmd_len >= (size_t) PATH_MAX)
+    {
+      errno = ENAMETOOLONG;
       return NULL;
     }
   if (strchr (cmd, '/') != NULL)
@@ -280,7 +352,10 @@ resolve_executable_at (int base_fd, const char *cmd, char *const *envp)
         }
       if (faccessat (base_fd, cmd, X_OK, 0) != 0)
         return NULL;
-      return strdup (cmd);
+      char *dup = strdup (cmd);
+      if (!dup)
+        errno = ENOMEM;
+      return dup;
     }
 
   const char *path_str = find_path_in_envp (envp);
@@ -290,31 +365,34 @@ resolve_executable_at (int base_fd, const char *cmd, char *const *envp)
       return NULL;
     }
 
-  size_t cmd_len = strlen (cmd);
   const char *cur = path_str;
   int saw_eacces = 0;
+  int saw_enametoolong = 0;
+  char cand[PATH_MAX];
   for (;;)
     {
       const char *sep = strchr (cur, ':');
       size_t dir_len = sep ? (size_t) (sep - cur) : strlen (cur);
-      size_t total = (dir_len ? dir_len : 1) + 1 + cmd_len + 1;
-      char *cand = (char *) malloc (total);
-      if (!cand)
+      size_t eff_dir_len = (dir_len == 0) ? 1U : dir_len;
+      if (eff_dir_len >= (size_t) PATH_MAX - 1U - cmd_len)
         {
-          errno = ENOMEM;
-          return NULL;
+          saw_enametoolong = 1;
+          if (!sep)
+            break;
+          cur = sep + 1;
+          continue;
         }
       if (dir_len == 0)
         {
           cand[0] = '.';
           cand[1] = '/';
-          memcpy (cand + 2, cmd, cmd_len + 1);
+          memcpy (cand + 2, cmd, cmd_len + 1U);
         }
       else
         {
           memcpy (cand, cur, dir_len);
           cand[dir_len] = '/';
-          memcpy (cand + dir_len + 1, cmd, cmd_len + 1);
+          memcpy (cand + dir_len + 1U, cmd, cmd_len + 1U);
         }
 
       struct stat st;
@@ -326,7 +404,10 @@ resolve_executable_at (int base_fd, const char *cmd, char *const *envp)
             }
           else if (faccessat (base_fd, cand, X_OK, 0) == 0)
             {
-              return cand;
+              char *dup = strdup (cand);
+              if (!dup)
+                errno = ENOMEM;
+              return dup;
             }
           else if (errno == EACCES || errno == EPERM)
             {
@@ -337,15 +418,29 @@ resolve_executable_at (int base_fd, const char *cmd, char *const *envp)
         {
           saw_eacces = 1;
         }
+      else if (errno == ENAMETOOLONG)
+        {
+          saw_enametoolong = 1;
+        }
 
-      free (cand);
       if (!sep)
         break;
       cur = sep + 1;
     }
 
-  errno = saw_eacces ? EACCES : ENOENT;
+  errno = saw_eacces ? EACCES : (saw_enametoolong ? ENAMETOOLONG : ENOENT);
   return NULL;
+}
+
+static void
+free_c_strv_unwind (void *arg)
+{
+  char **vec = (char **) arg;
+  if (!vec)
+    return;
+  for (size_t i = 0; vec[i] != NULL; i++)
+    free (vec[i]);
+  free (vec);
 }
 
 static char **
@@ -356,18 +451,16 @@ scm_list_to_c_strv (SCM lst, const char *func_name, int arg_pos, int allow_empty
     scm_wrong_type_arg (func_name, arg_pos, lst);
 
   size_t count = (size_t) llen;
-  char **vec = (char **) calloc (count + 1, sizeof (char *));
+  if (count > (SIZE_MAX / sizeof (char *)) - 1U)
+    scm_misc_error (func_name, "out of memory", SCM_EOL);
+  char **vec = (char **) calloc (count + 1U, sizeof (char *));
   if (!vec)
     scm_misc_error (func_name, "out of memory", SCM_EOL);
-  scm_dynwind_free (vec);
+  scm_dynwind_unwind_handler (free_c_strv_unwind, vec, SCM_F_WIND_EXPLICITLY);
 
   SCM cur = lst;
   for (size_t i = 0; i < count; i++, cur = scm_cdr (cur))
-    {
-      char *s = gm_scm_to_c_bytes (scm_car (cur), func_name, arg_pos);
-      scm_dynwind_free (s);
-      vec[i] = s;
-    }
+    vec[i] = gm_scm_to_c_bytes (scm_car (cur), func_name, arg_pos);
   vec[count] = NULL;
   return vec;
 }
@@ -480,7 +573,8 @@ spawn_pty_noguile (void *arg)
         max_fd = (int) rl.rlim_cur;
     }
 
-  char *const *exec_env = ctx->c_envp ? ctx->c_envp : (char *const *) environ;
+  static char *const empty_env[] = { NULL };
+  char *const *exec_env = ctx->c_envp ? ctx->c_envp : empty_env;
   pid_t child = fork ();
   if (child < 0)
     {
@@ -625,7 +719,16 @@ gm_pty_spawn (SCM s_argv, SCM s_envp, SCM s_cwd, SCM s_rows, SCM s_cols)
   char **c_argv = scm_list_to_c_strv (s_argv, fn, 1, 0);
   char **c_envp = NULL;
   if (scm_is_true (s_envp))
-    c_envp = scm_list_to_c_strv (s_envp, fn, 2, 1);
+    {
+      c_envp = scm_list_to_c_strv (s_envp, fn, 2, 1);
+    }
+  else
+    {
+      c_envp = gm_copy_process_environ ();
+      if (!c_envp)
+        scm_misc_error (fn, "out of memory", SCM_EOL);
+      scm_dynwind_unwind_handler (free_c_strv_unwind, c_envp, SCM_F_WIND_EXPLICITLY);
+    }
 
   char *c_cwd = NULL;
   if (scm_is_true (s_cwd))
@@ -669,10 +772,22 @@ gm_pty_spawn (SCM s_argv, SCM s_envp, SCM s_cwd, SCM s_rows, SCM s_cols)
   p->proc_state = GM_PTY_RUNNING;
   p->exit_code = 0;
 
-  gm_pty_t *owned_p = p;
-  scm_dynwind_unwind_handler (pty_spawn_cleanup_unwind, &owned_p, SCM_F_WIND_EXPLICITLY);
-  SCM obj = scm_make_foreign_object_1 (pty_type, p);
-  owned_p = NULL;
+  pthread_mutex_lock (&g_pty_slot_lock);
+  uintptr_t tok = gm_handle_register_locked (&g_pty_handles, p);
+  pthread_mutex_unlock (&g_pty_slot_lock);
+  if (tok == 0)
+    {
+      struct pty_spawn_owned cleanup = { p, 0 };
+      pty_spawn_cleanup_unwind (&cleanup);
+      scm_dynwind_end ();
+      scm_misc_error (fn, "out of memory", SCM_EOL);
+    }
+
+  struct pty_spawn_owned owned = { p, tok };
+  scm_dynwind_unwind_handler (pty_spawn_cleanup_unwind, &owned, SCM_F_WIND_EXPLICITLY);
+  SCM obj = scm_make_foreign_object_1 (pty_type, (void *) tok);
+  owned.p = NULL;
+  owned.tok = 0;
   scm_dynwind_end ();
   return scm_values (scm_list_2 (obj, scm_from_int (0)));
 }
@@ -686,8 +801,7 @@ gm_pty_p (SCM obj)
 static SCM
 gm_pty_fd (SCM s_pty)
 {
-  scm_assert_foreign_object_type (pty_type, s_pty);
-  gm_pty_t *p = pty_acquire (s_pty);
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-fd");
   int fd = p ? atomic_load (&p->master_fd) : -1;
   if (p)
     pty_unref (p);
@@ -697,8 +811,7 @@ gm_pty_fd (SCM s_pty)
 static SCM
 gm_pty_pid (SCM s_pty)
 {
-  scm_assert_foreign_object_type (pty_type, s_pty);
-  gm_pty_t *p = pty_acquire (s_pty);
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-pid");
   pid_t pid = p ? p->pid : -1;
   if (p)
     pty_unref (p);
@@ -706,10 +819,15 @@ gm_pty_pid (SCM s_pty)
 }
 
 static SCM
-gm_pty_resize_x (SCM s_pty, SCM s_rows, SCM s_cols, SCM s_xpix, SCM s_ypix)
+gm_pty_resize_x (SCM s_target, SCM s_rows, SCM s_cols, SCM s_xpix, SCM s_ypix)
 {
   static const char fn[] = "gm-pty-resize!";
-  scm_assert_foreign_object_type (pty_type, s_pty);
+  int direct_fd = -1;
+  int use_direct_fd = scm_is_exact_integer (s_target);
+  if (use_direct_fd)
+    direct_fd = scm_to_int (s_target);
+  else
+    scm_assert_foreign_object_type (pty_type, s_target);
 
   int rows = scm_to_int (s_rows);
   int cols = scm_to_int (s_cols);
@@ -724,15 +842,25 @@ gm_pty_resize_x (SCM s_pty, SCM s_rows, SCM s_cols, SCM s_xpix, SCM s_ypix)
   if (ypix < 0 || ypix > 65535)
     scm_out_of_range (fn, s_ypix);
 
-  gm_pty_t *p = pty_acquire (s_pty);
-  if (!p)
-    return scm_from_int (-EBADF);
-
   struct winsize ws;
+  memset (&ws, 0, sizeof (ws));
   ws.ws_row = (unsigned short) rows;
   ws.ws_col = (unsigned short) cols;
   ws.ws_xpixel = (unsigned short) xpix;
   ws.ws_ypixel = (unsigned short) ypix;
+
+  if (use_direct_fd)
+    {
+      if (direct_fd < 0)
+        return scm_from_int (-EBADF);
+      int rc;
+      GM_RETRY_EINTR (rc, ioctl (direct_fd, TIOCSWINSZ, &ws));
+      return scm_from_int ((rc < 0) ? -errno : 0);
+    }
+
+  gm_pty_t *p = pty_acquire (s_target, fn);
+  if (!p)
+    return scm_from_int (-EBADF);
 
   pthread_rwlock_rdlock (&p->fd_rwlock);
   int fd = atomic_load (&p->master_fd);
@@ -751,39 +879,79 @@ gm_pty_resize_x (SCM s_pty, SCM s_rows, SCM s_cols, SCM s_xpix, SCM s_ypix)
   return scm_from_int (err);
 }
 
+static int
+pty_validate_direct_nonblock_fd (int fd)
+{
+  if (fd < 0)
+    return -EBADF;
+  int fl = fcntl (fd, F_GETFL, 0);
+  if (fl < 0)
+    return -errno;
+  if ((fl & O_NONBLOCK) == 0)
+    return -EINVAL;
+  return 0;
+}
+
 static SCM
-gm_pty_read_x (SCM s_pty, SCM s_bv, SCM s_start, SCM s_count)
+gm_pty_read_x (SCM s_target, SCM s_bv, SCM s_start, SCM s_count)
 {
   static const char fn[] = "gm-pty-read!";
-  scm_assert_foreign_object_type (pty_type, s_pty);
+  int direct_fd = -1;
+  int use_direct_fd = scm_is_exact_integer (s_target);
+  if (use_direct_fd)
+    direct_fd = scm_to_int (s_target);
+  else
+    scm_assert_foreign_object_type (pty_type, s_target);
 
   size_t start = 0;
   size_t count = 0;
-  gm_bytevector_slice_bounds (s_bv, 2, s_start, s_count, &start, &count, fn);
+  gm_mutable_bytevector_slice_bounds (s_bv, 2, s_start, s_count, &start, &count, fn);
 
-  gm_pty_t *p = pty_acquire (s_pty);
+  if (use_direct_fd)
+    {
+      int vrc = pty_validate_direct_nonblock_fd (direct_fd);
+      if (vrc < 0)
+        return scm_from_int (vrc);
+      if (count == 0)
+        return scm_from_int (0);
+      uint8_t *base = (uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_bv);
+      uint8_t *ptr = base + start;
+      ssize_t n;
+      GM_RETRY_EINTR (n, read (direct_fd, ptr, count));
+      int saved_err = (n < 0) ? errno : 0;
+      scm_remember_upto_here_1 (s_bv);
+      if (n < 0)
+        {
+          if (saved_err == EAGAIN || saved_err == EWOULDBLOCK)
+            return SCM_BOOL_F;
+          if (saved_err == EIO)
+            return scm_from_int (0);
+          return scm_from_int (-saved_err);
+        }
+      return scm_from_ssize_t (n);
+    }
+
+  gm_pty_t *p = pty_acquire (s_target, fn);
   if (!p)
     return scm_from_int (-EBADF);
-
-  uint8_t *ptr = ((uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_bv)) + start;
 
   pthread_rwlock_rdlock (&p->fd_rwlock);
   int fd = atomic_load (&p->master_fd);
   if (fd < 0)
     {
       pthread_rwlock_unlock (&p->fd_rwlock);
-      scm_remember_upto_here_1 (s_bv);
       pty_unref (p);
       return scm_from_int (-EBADF);
     }
   if (count == 0)
     {
       pthread_rwlock_unlock (&p->fd_rwlock);
-      scm_remember_upto_here_1 (s_bv);
       pty_unref (p);
       return scm_from_int (0);
     }
 
+  uint8_t *base = (uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_bv);
+  uint8_t *ptr = base + start;
   ssize_t n;
   GM_RETRY_EINTR (n, read (fd, ptr, count));
   int saved_err = (n < 0) ? errno : 0;
@@ -803,38 +971,63 @@ gm_pty_read_x (SCM s_pty, SCM s_bv, SCM s_start, SCM s_count)
 }
 
 static SCM
-gm_pty_write_x (SCM s_pty, SCM s_bv, SCM s_start, SCM s_count)
+gm_pty_write_x (SCM s_target, SCM s_bv, SCM s_start, SCM s_count)
 {
   static const char fn[] = "gm-pty-write!";
-  scm_assert_foreign_object_type (pty_type, s_pty);
+  int direct_fd = -1;
+  int use_direct_fd = scm_is_exact_integer (s_target);
+  if (use_direct_fd)
+    direct_fd = scm_to_int (s_target);
+  else
+    scm_assert_foreign_object_type (pty_type, s_target);
 
   size_t start = 0;
   size_t count = 0;
   gm_bytevector_slice_bounds (s_bv, 2, s_start, s_count, &start, &count, fn);
 
-  gm_pty_t *p = pty_acquire (s_pty);
+  if (use_direct_fd)
+    {
+      int vrc = pty_validate_direct_nonblock_fd (direct_fd);
+      if (vrc < 0)
+        return scm_from_int (vrc);
+      if (count == 0)
+        return scm_from_int (0);
+      const uint8_t *base = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_bv);
+      const uint8_t *ptr = base + start;
+      ssize_t n;
+      GM_RETRY_EINTR (n, write (direct_fd, ptr, count));
+      int saved_err = (n < 0) ? errno : 0;
+      scm_remember_upto_here_1 (s_bv);
+      if (n < 0)
+        {
+          if (saved_err == EAGAIN || saved_err == EWOULDBLOCK)
+            return SCM_BOOL_F;
+          return scm_from_int (-saved_err);
+        }
+      return scm_from_ssize_t (n);
+    }
+
+  gm_pty_t *p = pty_acquire (s_target, fn);
   if (!p)
     return scm_from_int (-EBADF);
-
-  uint8_t *ptr = ((uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_bv)) + start;
 
   pthread_rwlock_rdlock (&p->fd_rwlock);
   int fd = atomic_load (&p->master_fd);
   if (fd < 0)
     {
       pthread_rwlock_unlock (&p->fd_rwlock);
-      scm_remember_upto_here_1 (s_bv);
       pty_unref (p);
       return scm_from_int (-EBADF);
     }
   if (count == 0)
     {
       pthread_rwlock_unlock (&p->fd_rwlock);
-      scm_remember_upto_here_1 (s_bv);
       pty_unref (p);
       return scm_from_int (0);
     }
 
+  const uint8_t *base = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_bv);
+  const uint8_t *ptr = base + start;
   ssize_t n;
   GM_RETRY_EINTR (n, write (fd, ptr, count));
   int saved_err = (n < 0) ? errno : 0;
@@ -852,27 +1045,52 @@ gm_pty_write_x (SCM s_pty, SCM s_bv, SCM s_start, SCM s_count)
 }
 
 static SCM
-gm_pty_kill_x (SCM s_pty, SCM s_sig, SCM s_group)
+gm_pty_kill_x (SCM s_pty, SCM s_sig, SCM s_group, SCM s_pidfd)
 {
   scm_assert_foreign_object_type (pty_type, s_pty);
   int sig = scm_to_int (s_sig);
   int send_group = SCM_UNBNDP (s_group) ? 1 : scm_is_true (s_group);
+  int ext_pidfd = (SCM_UNBNDP (s_pidfd) || scm_is_false (s_pidfd))
+                    ? -1
+                    : scm_to_int (s_pidfd);
 
-  gm_pty_t *p = pty_acquire (s_pty);
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-kill!");
   if (!p)
     return scm_from_int (-ESRCH);
 
   int rc = 0;
   pthread_mutex_lock (&p->proc_lock);
+  (void) pty_try_reap_locked (p, ext_pidfd, NULL);
   if (p->proc_state != GM_PTY_RUNNING || p->pid <= 0)
     {
       rc = -ESRCH;
     }
   else
     {
-      pid_t target = send_group ? -p->pid : p->pid;
-      if (kill (target, sig) != 0)
-        rc = -errno;
+      int sent = 0;
+#ifdef SYS_pidfd_send_signal
+      int pfd = (ext_pidfd >= 0) ? ext_pidfd : atomic_load (&p->pidfd);
+      if (!send_group && pfd >= 0)
+        {
+          long sr;
+          GM_RETRY_EINTR (sr, syscall (SYS_pidfd_send_signal, pfd, sig, NULL, 0U));
+          if (sr == 0)
+            {
+              sent = 1;
+            }
+          else if (errno != ENOSYS)
+            {
+              sent = 1;
+              rc = -errno;
+            }
+        }
+#endif
+      if (!sent)
+        {
+          pid_t target = send_group ? -p->pid : p->pid;
+          if (kill (target, sig) != 0)
+            rc = -errno;
+        }
     }
   pthread_mutex_unlock (&p->proc_lock);
   pty_unref (p);
@@ -880,16 +1098,19 @@ gm_pty_kill_x (SCM s_pty, SCM s_sig, SCM s_group)
 }
 
 static SCM
-gm_pty_waitpid (SCM s_pty)
+gm_pty_waitpid (SCM s_pty, SCM s_pidfd)
 {
   scm_assert_foreign_object_type (pty_type, s_pty);
-  gm_pty_t *p = pty_acquire (s_pty);
+  int ext_pidfd = (SCM_UNBNDP (s_pidfd) || scm_is_false (s_pidfd))
+                    ? -1
+                    : scm_to_int (s_pidfd);
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-waitpid");
   if (!p)
     return scm_values (scm_list_2 (scm_from_utf8_symbol ("error"), scm_from_int (ESRCH)));
 
   int saved_err = 0;
   pthread_mutex_lock (&p->proc_lock);
-  int rc = pty_try_reap_locked (p, &saved_err);
+  int rc = pty_try_reap_locked (p, ext_pidfd, &saved_err);
   int state = p->proc_state;
   int code = p->exit_code;
   pthread_mutex_unlock (&p->proc_lock);
@@ -918,7 +1139,7 @@ wait_reap_bounded (gm_pty_t *p, int timeout_ms)
     {
       int ignored = 0;
       pthread_mutex_lock (&p->proc_lock);
-      (void) pty_try_reap_locked (p, &ignored);
+      (void) pty_try_reap_locked (p, -1, &ignored);
       int done = (p->proc_state != GM_PTY_RUNNING);
       pthread_mutex_unlock (&p->proc_lock);
       if (done)
@@ -956,6 +1177,11 @@ reap_terminate_noguile (void *arg)
   pthread_mutex_lock (&p->proc_lock);
   if (p->proc_state == GM_PTY_RUNNING && p->pid > 0)
     {
+      int ignored = 0;
+      (void) pty_try_reap_locked (p, -1, &ignored);
+    }
+  if (p->proc_state == GM_PTY_RUNNING && p->pid > 0)
+    {
       (void) kill (-p->pid, SIGKILL);
       int st = 0;
       pid_t r;
@@ -973,6 +1199,11 @@ reap_terminate_noguile (void *arg)
               p->exit_code = WTERMSIG (st);
             }
         }
+      else if (errno == ECHILD)
+        {
+          p->proc_state = GM_PTY_LOST;
+          p->exit_code = ECHILD;
+        }
       else
         {
           p->proc_state = GM_PTY_SIGNALED;
@@ -988,7 +1219,7 @@ gm_pty_reap_terminate_x (SCM s_pty, SCM s_timeout_ms)
 {
   scm_assert_foreign_object_type (pty_type, s_pty);
   int timeout_ms = SCM_UNBNDP (s_timeout_ms) ? 250 : scm_to_int (s_timeout_ms);
-  gm_pty_t *p = pty_acquire (s_pty);
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-reap-terminate!");
   if (!p)
     return SCM_BOOL_F;
 
@@ -1001,8 +1232,7 @@ gm_pty_reap_terminate_x (SCM s_pty, SCM s_timeout_ms)
 static SCM
 gm_pty_pidfd (SCM s_pty)
 {
-  scm_assert_foreign_object_type (pty_type, s_pty);
-  gm_pty_t *p = pty_acquire (s_pty);
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-pidfd");
   int pfd = p ? atomic_load (&p->pidfd) : -1;
   if (p)
     pty_unref (p);
@@ -1012,19 +1242,22 @@ gm_pty_pidfd (SCM s_pty)
 static SCM
 gm_pty_detach_pidfd_x (SCM s_pty)
 {
-  scm_assert_foreign_object_type (pty_type, s_pty);
-  gm_pty_t *p = pty_acquire (s_pty);
-  int pfd = p ? pty_detach_pidfd_internal (p) : -1;
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-detach-pidfd!");
+  int pfd = -1;
   if (p)
-    pty_unref (p);
+    {
+      pthread_mutex_lock (&p->proc_lock);
+      pfd = pty_detach_pidfd_internal (p);
+      pthread_mutex_unlock (&p->proc_lock);
+      pty_unref (p);
+    }
   return scm_from_int (pfd);
 }
 
 static SCM
 gm_pty_detach_fd_x (SCM s_pty)
 {
-  scm_assert_foreign_object_type (pty_type, s_pty);
-  gm_pty_t *p = pty_acquire (s_pty);
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-detach-fd!");
   int fd = p ? pty_detach_fd_locked (p) : -1;
   if (p)
     pty_unref (p);
@@ -1034,8 +1267,7 @@ gm_pty_detach_fd_x (SCM s_pty)
 static SCM
 gm_pty_close_x (SCM s_pty)
 {
-  scm_assert_foreign_object_type (pty_type, s_pty);
-  gm_pty_t *p = pty_acquire (s_pty);
+  gm_pty_t *p = pty_acquire (s_pty, "gm-pty-close!");
   if (!p)
     return scm_from_int (0);
 
@@ -1046,8 +1278,11 @@ gm_pty_close_x (SCM s_pty)
 
   pthread_mutex_lock (&p->proc_lock);
   int ignored = 0;
-  (void) pty_try_reap_locked (p, &ignored);
+  (void) pty_try_reap_locked (p, -1, &ignored);
+  int pfd = pty_detach_pidfd_internal (p);
   pthread_mutex_unlock (&p->proc_lock);
+  if (pfd >= 0 && close (pfd) != 0 && rc == 0)
+    rc = -errno;
 
   reap_abandoned_pids_nb ();
   pty_unref (p);
@@ -1061,12 +1296,11 @@ gm_init_pty (void)
     {
       pty_type = scm_permanent_object (
         scm_make_foreign_object_type (scm_from_utf8_symbol ("<gm-pty>"),
-                                      scm_list_1 (scm_from_utf8_symbol ("ptr")),
+                                      scm_list_1 (scm_from_utf8_symbol ("handle")),
                                       pty_finalizer));
       scm_gc_register_root (&pty_type);
       pty_type_init = 1;
     }
-  scm_c_define ("<gm-pty>", pty_type);
 
   GM_DEF_GSUBR ("gm-pty-spawn", 5, 0, 0, gm_pty_spawn);
   GM_DEF_GSUBR ("gm-pty?", 1, 0, 0, gm_pty_p);
@@ -1075,8 +1309,8 @@ gm_init_pty (void)
   GM_DEF_GSUBR ("gm-pty-resize!", 3, 2, 0, gm_pty_resize_x);
   GM_DEF_GSUBR ("gm-pty-read!", 2, 2, 0, gm_pty_read_x);
   GM_DEF_GSUBR ("gm-pty-write!", 2, 2, 0, gm_pty_write_x);
-  GM_DEF_GSUBR ("gm-pty-kill!", 2, 1, 0, gm_pty_kill_x);
-  GM_DEF_GSUBR ("gm-pty-waitpid", 1, 0, 0, gm_pty_waitpid);
+  GM_DEF_GSUBR ("gm-pty-kill!", 2, 2, 0, gm_pty_kill_x);
+  GM_DEF_GSUBR ("gm-pty-waitpid", 1, 1, 0, gm_pty_waitpid);
   GM_DEF_GSUBR ("gm-pty-reap-terminate!", 1, 1, 0, gm_pty_reap_terminate_x);
   GM_DEF_GSUBR ("gm-pty-pidfd", 1, 0, 0, gm_pty_pidfd);
   GM_DEF_GSUBR ("gm-pty-detach-pidfd!", 1, 0, 0, gm_pty_detach_pidfd_x);

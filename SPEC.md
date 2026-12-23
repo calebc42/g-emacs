@@ -1,11 +1,11 @@
-# guixmacs Milestone 0 Specification (Normative Invariants)
+# guixmacs Milestones 0–1 Specification (Normative Invariants)
 
 ## 1. Scope & Evolution Policy
 
-This document records the **normative Milestone 0 invariants** empirically established across Components 1–4 and pre-Component-5 hardening. Every invariant carries a stable `INV-*` identifier referenced by static checks, unit/stress tests, and future milestones.
+This document records the **normative Milestones 0–1 invariants** empirically established across the M0 microkernel/bootstrap, M0.5 live image/inspector/REPL daemon, and M1 SumTree Rope, Tree-sitter, Buffer, and 5-stage DisplayMap engine. Every invariant carries a stable `INV-*` identifier referenced by static checks, unit/stress tests, and future milestones.
 
-- **Normative (`INV-*`)**: Hard runtime physics—Guix bootstrap purity, non-reentrant C11 leaf boundaries, Fibers/Whippet concurrency safety, UTF-8/raw-byte lossless boundaries, and error taxonomy. Violations are defects.
-- **Provisional**: High-level Scheme API ergonomics (`<io-pool>`, `<pty>`, `<managed-fd>`, `(guixmacs contracts)`) remain open to refinement as Milestone 1 (SumTree + Tree-sitter) and Milestone 2 (Compose + `-nw` TTY) exercise them. Full API and wire-protocol crystallization happens after the Milestone 2 `-nw` MVP, prior to Milestone 3's Wayland C11 renderer.
+- **Normative (`INV-*`)**: Hard runtime physics—Guix bootstrap purity, non-reentrant C11 leaf boundaries, Fibers/Whippet concurrency safety, UTF-8/raw-byte lossless boundaries, error taxonomy, SumTree/Rope memory and monoid laws, and Tree-sitter grammar/slicing safety. Violations are defects.
+- **Provisional**: High-level Scheme API ergonomics (`<io-pool>`, `<pty>`, `<managed-fd>`, `(guixmacs contracts)`, `<buffer>`, `<display-map>`) remain open to refinement as Milestone 2 (Compose + `-nw` TTY) exercises them. Full API and wire-protocol crystallization happens after the Milestone 2 `-nw` MVP, prior to Milestone 3's Wayland C11 renderer.
 
 ---
 
@@ -59,7 +59,23 @@ This document records the **normative Milestone 0 invariants** empirically estab
 
 ---
 
-## 7. Local Dev Workflow & Open Pre-Component-5 Passes
+## 7. Persistent SumTree & Multi-Coordinate Rope (`INV-R*`)
+
+- **`INV-R1` — Bounded Multi-Block UTF-8-Aligned Leaf Chunks**: Multi-chunk `<rope>` leaves MUST stay within `[508, 1024]` bytes (composed of `1..8 × 128B` sub-blocks with lazily computed `u128[5]` SWAR/popcount bitmasks in `c/kernel/chunk.c`). Valid UTF-8 multi-byte codepoints MUST NEVER be split across leaf chunk boundaries, while arbitrary lossless raw bytes (`0x00–0xFF`, invalid UTF-8 sequences, embedded `NUL`) remain valid and byte-exact without throwing decoding errors.
+- **`INV-R2` — Stack-Scoped Non-Allocating C Leaf Slices**: C leaves reading Rope chunks or Scheme bytevectors (`c/kernel/chunk.c`, `c/kernel/treesitter.c`) MUST NOT retain raw interior `const char*` / `uint8_t*` pointers on the C heap across Guile allocations or VM returns. All Scheme handles accessed from C MUST stay pinned on the C stack with `scm_remember_upto_here_*` so Guile 4.0 Whippet's parallel moving MMC can relocate leaf bytevectors freely between calls.
+- **`INV-R3` — Associative 11-Field `<text-summary>` Monoid & $O(\log N)$ Projection**: `<text-summary>` forms an exact associative monoid with identity `%empty-text-summary` tracking `bytes`, `chars`, `utf16`, `lines-row`, `lines-col-bytes`, `first-line-chars`, `last-line-chars`, `last-line-utf16`, `longest-row`, `longest-row-chars`, and bitflags (`ascii` / `tabs` / `raw-bytes`). This monoid drives $O(\log N)$ `byte <-> point <-> char <-> utf16` coordinate conversions, zero-rescan `<rope-edit-delta>` emission, $O(\log F)$ biased CRDT `<anchor>` resolution with exact un-collapse on undo (`scm/guixmacs/buffer.scm`), and the 5-stage `<display-map>` B+ SumTree (`scm/guixmacs/display-map.scm`).
+
+---
+
+## 8. Incremental Tree-Sitter Engine (`INV-TS*`)
+
+- **`INV-TS1` — Process-Lifetime Pinned Pure-C11 Grammar DSOs**: `gm-ts-load-language` opens compiled pure-C11 grammar shared objects via `dlopen(..., RTLD_NOW | RTLD_LOCAL)`, validates `ts_language_abi_version` against `[TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION, TREE_SITTER_LANGUAGE_VERSION]`, caches `(so-path, symbol) -> const TSLanguage*` in a mutex-protected registry, and NEVER calls `dlclose` for the lifetime of the process so live `<ts-tree>` and `<ts-query>` handles never dangle.
+- **`INV-TS2` — Parent `<ts-tree>` Liveness Pinning & Handle-Table Finalization**: Every `<ts-node>` record retains a strong Scheme reference to its owning `<ts-tree>` so GC cannot collect the underlying `TSTree*` while any derived node remains reachable. Native `TSParser*`, `TSTree*`, and `TSQuery*` resources live in C `gm_handle_table_t` slots with idempotent explicit `*-free!` procedures and guardian-pump finalization.
+- **`INV-TS3` — Bounded Cooperative Parse Slicing & Packed Viewport Queries**: `gm-ts-parser-parse-slice!` executes `ts_parser_parse_with_options` with a `CLOCK_MONOTONIC` progress callback enforcing bounded `<= 1.5 ms` C slices (`500 µs` default Fiber slice in `ts-parse-rope` with `(yield-current-task)` and stale buffer-version cancellation). `gm-ts-query-captures-in-range` / `ts-query-captures-packed` iterates a cached `TSQueryCursor` in C11 and returns a single packed `u32vector` (`8 × uint32_t` words per capture) with zero per-node Scheme heap allocation on the render hot path.
+
+---
+
+## 9. Local Dev Workflow & Completed Pre-Component-5 Passes
 
 - **Interactive dev REPL (loose `scm/` hot-reload, skips `core.go`)**:
   - `guix shell -L guix -D guixmacs -- make repl CC=gcc` (Cell 1, Guile 3.0.11)

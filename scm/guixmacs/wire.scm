@@ -9,12 +9,14 @@
   #:use-module (ice-9 ports)
   #:use-module (guixmacs result)
   #:use-module (guixmacs utf8)
+  #:use-module (guixmacs util)
   #:use-module (guixmacs contracts)
   #:export (;; Protocol version & hard wire limits (EBP SPEC §6.1 / §6.2)
             %wire-protocol-version
             %wire-max-header-bytes
             %wire-max-body-bytes
             %wire-max-sexp-depth
+            %wire-max-rpc-id-length
             ;; EBP §8 + guixmacs REPL domain error codes
             RPC_ERR_PARSE
             RPC_ERR_INVALID_REQUEST
@@ -42,6 +44,7 @@
             make-frame-decoder
             frame-decoder?
             frame-decoder-pending-bytes
+            frame-decoder-failed?
             frame-decoder-feed!
             frame-decoder-next!
             frame-decoder-finish!
@@ -68,6 +71,7 @@
 (define %wire-max-header-bytes 8192)
 (define %wire-max-body-bytes 4194304)
 (define %wire-max-sexp-depth 128)
+(define %wire-max-rpc-id-length 256)
 
 ;; JSON-RPC / EBP §8 standard codes
 (define RPC_ERR_PARSE            -32700)
@@ -123,39 +127,10 @@
           (wire-error-code e)
           (wire-error-message e)))
 
-;;; --- Small validation helpers ---
-
-(define (wire-exact-nonneg? x)
-  (and (integer? x) (exact? x) (>= x 0)))
-
-(define (wire-exact-pos? x)
-  (and (integer? x) (exact? x) (> x 0)))
-
-(define (wire-validate-bv-slice who bv start count)
-  (unless (bytevector? bv)
-    (raise-assertion-error who (format #f "expected bytevector, got ~s" bv)))
-  (let ((blen (bytevector-length bv)))
-    (unless (and (wire-exact-nonneg? start) (<= start blen))
-      (raise-assertion-error
-       who
-       (format #f "start out of range [0, ~a]: ~s" blen start)))
-    (let ((avail (- blen start)))
-      (cond
-       ((not count) avail)
-       ((and (wire-exact-nonneg? count) (<= count avail)) count)
-       (else
-        (raise-assertion-error
-         who
-         (format #f "count out of range [0, ~a]: ~s" avail count)))))))
-
-(define (wire-alist? xs)
-  (and (list? xs)
-       (every (lambda (entry) (and (pair? entry) (symbol? (car entry)))) xs)))
-
 ;;; --- EBP §6.1 / §6.2 Content-Length framing ---
 
 (define-record-type <frame-decoder>
-  (%make-frame-decoder max-header-bytes max-body-bytes buf start len parsed-header)
+  (%make-frame-decoder max-header-bytes max-body-bytes buf start len parsed-header failed-err)
   frame-decoder?
   (max-header-bytes wire-dec-max-header)
   (max-body-bytes wire-dec-max-body)
@@ -163,23 +138,25 @@
   (start wire-dec-start wire-dec-set-start!)
   (len wire-dec-len wire-dec-set-len!)
   ;; #f or (header-total-bytes . body-length)
-  (parsed-header wire-dec-parsed-header wire-dec-set-parsed-header!))
+  (parsed-header wire-dec-parsed-header wire-dec-set-parsed-header!)
+  ;; #f or terminal <wire-error>
+  (failed-err wire-dec-failed-err wire-dec-set-failed-err!))
 
 (define* (make-frame-decoder #:key
                              (max-header-bytes %wire-max-header-bytes)
                              (max-body-bytes %wire-max-body-bytes))
-  (unless (wire-exact-pos? max-header-bytes)
+  (unless (exact-pos-int? max-header-bytes)
     (raise-assertion-error
      'make-frame-decoder
      (format #f "max-header-bytes must be a positive exact integer, got ~s"
              max-header-bytes)))
-  (unless (wire-exact-pos? max-body-bytes)
+  (unless (exact-pos-int? max-body-bytes)
     (raise-assertion-error
      'make-frame-decoder
      (format #f "max-body-bytes must be a positive exact integer, got ~s"
              max-body-bytes)))
   (%make-frame-decoder max-header-bytes max-body-bytes
-                       (make-bytevector 1024 0) 0 0 #f))
+                       (make-bytevector 1024 0) 0 0 #f #f))
 
 (define (wire-assert-decoder who dec)
   (unless (frame-decoder? dec)
@@ -188,6 +165,18 @@
 (define (frame-decoder-pending-bytes dec)
   (wire-assert-decoder 'frame-decoder-pending-bytes dec)
   (wire-dec-len dec))
+
+(define (frame-decoder-failed? dec)
+  (wire-assert-decoder 'frame-decoder-failed? dec)
+  (and (wire-dec-failed-err dec) #t))
+
+(define (wire-dec-fail! dec we)
+  (wire-dec-set-failed-err! dec we)
+  (wire-dec-set-parsed-header! dec #f)
+  (wire-dec-set-start! dec 0)
+  (wire-dec-set-len! dec 0)
+  (wire-dec-set-buf! dec (make-bytevector 0))
+  (err we))
 
 (define (wire-dec-compact! dec)
   (let ((st (wire-dec-start dec))
@@ -219,14 +208,17 @@
 
 (define* (frame-decoder-feed! dec bv #:optional (start 0) (count #f))
   (wire-assert-decoder 'frame-decoder-feed! dec)
-  (let ((n (wire-validate-bv-slice 'frame-decoder-feed! bv start count)))
-    (when (> n 0)
-      (wire-dec-ensure-space! dec n)
-      (let ((buf (wire-dec-buf dec))
-            (dest (+ (wire-dec-start dec) (wire-dec-len dec))))
-        (bytevector-copy! bv start buf dest n)
-        (wire-dec-set-len! dec (+ (wire-dec-len dec) n))))
-    (wire-dec-len dec)))
+  (let ((n (validate-bv-slice 'frame-decoder-feed! bv start count)))
+    (if (wire-dec-failed-err dec)
+        0
+        (begin
+          (when (> n 0)
+            (wire-dec-ensure-space! dec n)
+            (let ((buf (wire-dec-buf dec))
+                  (dest (+ (wire-dec-start dec) (wire-dec-len dec))))
+              (bytevector-copy! bv start buf dest n)
+              (wire-dec-set-len! dec (+ (wire-dec-len dec) n))))
+          (wire-dec-len dec)))))
 
 (define (wire-find-header-end buf base len)
   ;; Return offset relative to base of the first \r\n\r\n, or #f.
@@ -322,23 +314,29 @@
       (err (make-wire-error 'frame-close RPC_ERR_PARSE
                             "leading zero in Content-Length header value")))
      (else
-      (let loop ((i s) (acc 0))
-        (if (>= i e)
-            (ok acc)
+      ;; Validate all bytes are ASCII digits before checking > max-body so
+      ;; trailing garbage like "99999999abc" returns frame-close (-32700),
+      ;; never frame-too-large (1400).
+      (let check ((i s))
+        (if (< i e)
             (let ((b (bytevector-u8-ref buf i)))
               (if (and (>= b 48) (<= b 57))
-                  (let ((next (+ (* acc 10) (- b 48))))
+                  (check (+ i 1))
+                  (err (make-wire-error
+                        'frame-close
+                        RPC_ERR_PARSE
+                        "non-decimal byte in Content-Length header value"))))
+            (let accum ((i s) (acc 0))
+              (if (>= i e)
+                  (ok acc)
+                  (let ((next (+ (* acc 10) (- (bytevector-u8-ref buf i) 48))))
                     (if (> next max-body)
                         (err (make-wire-error
                               'frame-too-large
                               RPC_ERR_FRAME_TOO_LARGE
                               (format #f "Content-Length exceeds maximum body size (~a bytes)"
                                       max-body)))
-                        (loop (+ i 1) next)))
-                  (err (make-wire-error
-                        'frame-close
-                        RPC_ERR_PARSE
-                        "non-decimal byte in Content-Length header value"))))))))))
+                        (accum (+ i 1) next)))))))))))
 
 (define (wire-parse-header-block buf base header-end max-body)
   ;; Parse lines inside [base, base + header-end), separated strictly by \r\n.
@@ -402,59 +400,70 @@
 
 (define (frame-decoder-next! dec)
   (wire-assert-decoder 'frame-decoder-next! dec)
-  (let ((parsed (wire-dec-parsed-header dec))
-        (ln (wire-dec-len dec)))
-    (if parsed
-        (let ((header-total (car parsed))
-              (body-len (cdr parsed)))
-          (if (< ln (+ header-total body-len))
-              (ok #f)
-              (wire-dec-consume-body! dec header-total body-len)))
-        (if (= ln 0)
-            (ok #f)
-            (let* ((buf (wire-dec-buf dec))
-                   (st (wire-dec-start dec))
-                   (max-hdr (wire-dec-max-header dec))
-                   (max-body (wire-dec-max-body dec))
-                   (hend (wire-find-header-end buf st ln)))
-              (cond
-               ((not hend)
-                (if (> ln max-hdr)
-                    (err (make-wire-error
-                          'frame-too-large
-                          RPC_ERR_FRAME_TOO_LARGE
-                          (format #f "frame header exceeds ~a bytes" max-hdr)))
-                    (ok #f)))
-               ((> (+ hend 4) max-hdr)
-                (err (make-wire-error
-                      'frame-too-large
-                      RPC_ERR_FRAME_TOO_LARGE
-                      (format #f "frame header exceeds ~a bytes" max-hdr))))
-               (else
-                (let ((hdr-res (wire-parse-header-block buf st hend max-body)))
-                  (if (err? hdr-res)
-                      hdr-res
-                      (let ((header-total (+ hend 4))
-                            (body-len (ok-value hdr-res)))
-                        (wire-dec-set-parsed-header! dec (cons header-total body-len))
-                        (if (< ln (+ header-total body-len))
-                            (ok #f)
-                            (wire-dec-consume-body! dec header-total body-len))))))))))))
+  (let ((failed (wire-dec-failed-err dec)))
+    (if failed
+        (err failed)
+        (let ((parsed (wire-dec-parsed-header dec))
+              (ln (wire-dec-len dec)))
+          (if parsed
+              (let ((header-total (car parsed))
+                    (body-len (cdr parsed)))
+                (if (< ln (+ header-total body-len))
+                    (ok #f)
+                    (wire-dec-consume-body! dec header-total body-len)))
+              (if (= ln 0)
+                  (ok #f)
+                  (let* ((buf (wire-dec-buf dec))
+                         (st (wire-dec-start dec))
+                         (max-hdr (wire-dec-max-header dec))
+                         (max-body (wire-dec-max-body dec))
+                         (hend (wire-find-header-end buf st ln)))
+                    (cond
+                     ((not hend)
+                      (if (> ln max-hdr)
+                          (wire-dec-fail!
+                           dec
+                           (make-wire-error
+                            'frame-too-large
+                            RPC_ERR_FRAME_TOO_LARGE
+                            (format #f "frame header exceeds ~a bytes" max-hdr)))
+                          (ok #f)))
+                     ((> (+ hend 4) max-hdr)
+                      (wire-dec-fail!
+                       dec
+                       (make-wire-error
+                        'frame-too-large
+                        RPC_ERR_FRAME_TOO_LARGE
+                        (format #f "frame header exceeds ~a bytes" max-hdr))))
+                     (else
+                      (let ((hdr-res (wire-parse-header-block buf st hend max-body)))
+                        (if (err? hdr-res)
+                            (wire-dec-fail! dec (err-error hdr-res))
+                            (let ((header-total (+ hend 4))
+                                  (body-len (ok-value hdr-res)))
+                              (wire-dec-set-parsed-header! dec (cons header-total body-len))
+                              (if (< ln (+ header-total body-len))
+                                  (ok #f)
+                                  (wire-dec-consume-body! dec header-total body-len))))))))))))))
 
 (define (frame-decoder-finish! dec)
   (wire-assert-decoder 'frame-decoder-finish! dec)
-  (if (= (wire-dec-len dec) 0)
-      (ok #t)
-      (err (make-wire-error 'frame-incomplete
-                            RPC_ERR_PARSE
-                            (format #f "unexpected EOF with ~a unread frame bytes"
-                                    (wire-dec-len dec))))))
+  (cond
+   ((wire-dec-failed-err dec) => err)
+   ((= (wire-dec-len dec) 0) (ok #t))
+   (else
+    (wire-dec-fail!
+     dec
+     (make-wire-error 'frame-incomplete
+                      RPC_ERR_PARSE
+                      (format #f "unexpected EOF with ~a unread frame bytes"
+                              (wire-dec-len dec)))))))
 
 (define* (encode-frame body-bv #:key (max-body-bytes %wire-max-body-bytes))
   (unless (bytevector? body-bv)
     (raise-assertion-error 'encode-frame
                            (format #f "expected bytevector, got ~s" body-bv)))
-  (unless (wire-exact-pos? max-body-bytes)
+  (unless (exact-pos-int? max-body-bytes)
     (raise-assertion-error 'encode-frame
                            (format #f "max-body-bytes must be positive integer, got ~s"
                                    max-body-bytes)))
@@ -472,84 +481,288 @@
             (bytevector-copy! body-bv 0 out hlen blen))
           (ok out)))))
 
-;;; --- Linear pre-parse S-expression nesting depth guard ---
+;;; --- Linear pre-parse S-expression nesting depth & directive guard ---
 
-(define (wire-char-delimiter? ch)
+(define %wire-reader-directives
+  '("r6rs" "r7rs" "fold-case" "no-fold-case" "curly-infix" "curly-infix-and-bracket-lists"))
+
+(define (wire-safe-sharp-atom? tok)
+  (let ((tlen (string-length tok)))
+    (and (> tlen 0)
+         (let ((low (string-downcase tok)))
+           (or (and (member low '("t" "f" "true" "false" "nil")) #t)
+               (and (>= tlen 2)
+                    (memv (string-ref low 0) '(#\b #\o #\d #\x #\i))
+                    (not (string-index tok #\#))))))))
+
+(define (wire-directive-char? ch)
+  (or (char=? ch #\-)
+      (char-alphabetic? ch)
+      (char-numeric? ch)))
+
+(define (wire-reader-directive? name)
+  (and (member name %wire-reader-directives) #t))
+
+(define (wire-token-delimiter? ch curly-infix? r7rs-symbols?)
   (or (char-whitespace? ch)
-      (memv ch '(#\( #\) #\[ #\] #\" #\;))))
+      (memv ch '(#\( #\) #\[ #\] #\" #\;))
+      (and curly-infix? (or (char=? ch #\{) (char=? ch #\})))
+      (and r7rs-symbols? (char=? ch #\|))))
+
+(define (wire-array-prefix-char? ch)
+  (or (char-alphabetic? ch)
+      (char-numeric? ch)
+      (char=? ch #\@)
+      (char=? ch #\:)
+      (char=? ch #\-)))
+
+(define (wire-finish-datum stack depth)
+  ;; Complete datum ended: unwind consecutive prefix quotes attached to it;
+  ;; if those end at a #; datum-comment, pop that single #; and STOP so any
+  ;; enclosing quote or outer #; stays pending for the next real datum.
+  (let lp ((st stack) (d depth))
+    (cond
+     ((null? st) (values st d))
+     ((eq? (car st) 'quote)
+      (lp (cdr st) (- d 1)))
+     ((eq? (car st) 'datum-comment)
+      (values (cdr st) (- d 1)))
+     (else
+      (values st d)))))
+
+(define (wire-pop-list stack depth)
+  (let lp ((st stack) (d depth))
+    (cond
+     ((null? st) (values '() 0))
+     ((eq? (car st) 'list)
+      (wire-finish-datum (cdr st) (- d 1)))
+     (else
+      (lp (cdr st) (- d 1))))))
+
+(define (wire-scan-sexp str max-depth curly-infix0? r7rs-symbols? prefix-keywords? strict-wire?)
+  ;; Single-pass pushdown scanner returning 'ok, 'exceeds-depth, 'directive, or 'unsafe-sharp.
+  (let ((len (string-length str)))
+    (let loop ((i 0) (stack '()) (depth 0) (curly? curly-infix0?))
+      (cond
+       ((> depth max-depth) 'exceeds-depth)
+       ((>= i len) 'ok)
+       (else
+        (let ((ch (string-ref str i)))
+          (cond
+           ((char-whitespace? ch)
+            (loop (+ i 1) stack depth curly?))
+           ((char=? ch #\;)
+            (let skip-line ((j (+ i 1)))
+              (cond
+               ((>= j len) 'ok)
+               ((char=? (string-ref str j) #\newline)
+                (loop (+ j 1) stack depth curly?))
+               (else (skip-line (+ j 1))))))
+           ((char=? ch #\")
+            (let skip-str ((j (+ i 1)))
+              (cond
+               ((>= j len) 'ok)
+               ((char=? (string-ref str j) #\\)
+                (skip-str (+ j 2)))
+               ((char=? (string-ref str j) #\")
+                (call-with-values (lambda () (wire-finish-datum stack depth))
+                  (lambda (st2 d2)
+                    (loop (+ j 1) st2 d2 curly?))))
+               (else (skip-str (+ j 1))))))
+           ((and r7rs-symbols? (char=? ch #\|))
+            (let skip-vbar ((j (+ i 1)))
+              (cond
+               ((>= j len) 'ok)
+               ((char=? (string-ref str j) #\\)
+                (skip-vbar (+ j 2)))
+               ((char=? (string-ref str j) #\|)
+                (call-with-values (lambda () (wire-finish-datum stack depth))
+                  (lambda (st2 d2)
+                    (loop (+ j 1) st2 d2 curly?))))
+               (else (skip-vbar (+ j 1))))))
+           ((or (char=? ch #\()
+                (char=? ch #\[)
+                (and curly? (char=? ch #\{)))
+            (loop (+ i 1) (cons 'list stack) (+ depth 1) curly?))
+           ((or (char=? ch #\))
+                (char=? ch #\])
+                (and curly? (char=? ch #\})))
+            (call-with-values (lambda () (wire-pop-list stack depth))
+              (lambda (st2 d2)
+                (loop (+ i 1) st2 d2 curly?))))
+           ((or (char=? ch #\') (char=? ch #\`) (char=? ch #\,))
+            (let ((next-i (if (and (char=? ch #\,)
+                                   (< (+ i 1) len)
+                                   (char=? (string-ref str (+ i 1)) #\@))
+                              (+ i 2)
+                              (+ i 1))))
+              (loop next-i (cons 'quote stack) (+ depth 1) curly?)))
+           ((and prefix-keywords? (char=? ch #\:))
+            (loop (+ i 1) (cons 'quote stack) (+ depth 1) curly?))
+           ((char=? ch #\#)
+            (if (>= (+ i 1) len)
+                (if strict-wire?
+                    'unsafe-sharp
+                    (call-with-values (lambda () (wire-finish-datum stack depth))
+                      (lambda (st2 d2) (loop len st2 d2 curly?))))
+                (let ((nch (string-ref str (+ i 1))))
+                  (cond
+                   ((char=? nch #\|)
+                    ;; Nested R6RS/SRFI-30 #| ... |# comment (non-tail-recursive in Guile read)
+                    (let skip-blk ((j (+ i 2)) (bdepth 1))
+                      (cond
+                       ((> (+ depth bdepth) max-depth) 'exceeds-depth)
+                       ((>= j len) 'ok)
+                       ((and (char=? (string-ref str j) #\#)
+                             (< (+ j 1) len)
+                             (char=? (string-ref str (+ j 1)) #\|))
+                        (skip-blk (+ j 2) (+ bdepth 1)))
+                       ((and (char=? (string-ref str j) #\|)
+                             (< (+ j 1) len)
+                             (char=? (string-ref str (+ j 1)) #\#))
+                        (if (<= bdepth 1)
+                            (loop (+ j 2) stack depth curly?)
+                            (skip-blk (+ j 2) (- bdepth 1))))
+                       (else (skip-blk (+ j 1) bdepth)))))
+                   ((char=? nch #\!)
+                    ;; Guile reader directive (#!r6rs, #!r7rs, #!fold-case, #!no-fold-case,
+                    ;; #!curly-infix, #!curly-infix-and-bracket-lists) or SCSH #! ... !# comment
+                    (let ((end-dir
+                           (let scan-dir ((j (+ i 2)))
+                             (if (and (< j len) (wire-directive-char? (string-ref str j)))
+                                 (scan-dir (+ j 1))
+                                 j))))
+                      (let ((name (substring str (+ i 2) end-dir)))
+                        (if (wire-reader-directive? name)
+                            (if strict-wire?
+                                'directive
+                                (let ((next-curly?
+                                       (or curly?
+                                           (string=? name "curly-infix")
+                                           (string=? name "curly-infix-and-bracket-lists"))))
+                                  (loop end-dir stack depth next-curly?)))
+                            (let skip-scsh ((k (+ i 2)))
+                              (cond
+                               ((>= k len) 'ok)
+                               ((and (char=? (string-ref str k) #\!)
+                                     (< (+ k 1) len)
+                                     (char=? (string-ref str (+ k 1)) #\#))
+                                (loop (+ k 2) stack depth curly?))
+                               (else (skip-scsh (+ k 1)))))))))
+                   ((char=? nch #\;)
+                    ;; Datum comment #;
+                    (loop (+ i 2) (cons 'datum-comment stack) (+ depth 1) curly?))
+                   ((and (char=? nch #\,)
+                         (< (+ i 2) len)
+                         (char=? (string-ref str (+ i 2)) #\@))
+                    ;; Unsyntax-splicing #,@
+                    (loop (+ i 3) (cons 'quote stack) (+ depth 1) curly?))
+                   ((memv nch '(#\' #\` #\, #\:))
+                    ;; Syntax quotes #' #` #, and keyword prefix #:
+                    (loop (+ i 2) (cons 'quote stack) (+ depth 1) curly?))
+                   ((char=? nch #\\)
+                    ;; Character literal: #\x or #\newline
+                    (let ((after (+ i 2)))
+                      (let ((end-ch
+                             (if (>= after len)
+                                 len
+                                 (let skip-ch ((j (+ after 1)))
+                                   (if (and (< j len)
+                                            (not (wire-token-delimiter? (string-ref str j)
+                                                                        curly?
+                                                                        r7rs-symbols?)))
+                                       (skip-ch (+ j 1))
+                                       j)))))
+                        (call-with-values (lambda () (wire-finish-datum stack depth))
+                          (lambda (st2 d2) (loop end-ch st2 d2 curly?))))))
+                   ((char=? nch #\{)
+                    ;; Guile extended symbol #{...}#
+                    (let skip-ext ((j (+ i 2)))
+                      (cond
+                       ((>= j len) 'ok)
+                       ((char=? (string-ref str j) #\\)
+                        (skip-ext (+ j 2)))
+                       ((and (char=? (string-ref str j) #\})
+                             (< (+ j 1) len)
+                             (char=? (string-ref str (+ j 1)) #\#))
+                        (call-with-values (lambda () (wire-finish-datum stack depth))
+                          (lambda (st2 d2) (loop (+ j 2) st2 d2 curly?))))
+                       (else (skip-ext (+ j 1))))))
+                   ((char=? nch #\()
+                    ;; Vector #(...) — preserve pending quotes/datum-comments into (
+                    (loop (+ i 1) stack depth curly?))
+                   (strict-wire?
+                    ;; Strict wire mode: allow only #u8(, #vu8(, and safe sharp atoms.
+                    ;; Rejects shaped/uniform arrays (#1:999(), #f64()), exact-exponent
+                    ;; bombs (#e1e999999), #., #*, #0=, and custom read-hash-extend macros.
+                    (cond
+                     ((and (char=? nch #\u)
+                           (< (+ i 3) len)
+                           (char=? (string-ref str (+ i 2)) #\8)
+                           (char=? (string-ref str (+ i 3)) #\())
+                      (loop (+ i 3) stack depth curly?))
+                     ((and (char=? nch #\v)
+                           (< (+ i 4) len)
+                           (char=? (string-ref str (+ i 2)) #\u)
+                           (char=? (string-ref str (+ i 3)) #\8)
+                           (char=? (string-ref str (+ i 4)) #\())
+                      (loop (+ i 4) stack depth curly?))
+                     (else
+                      (let* ((atom-end
+                              (let scan-rest ((k (+ i 1)))
+                                (if (and (< k len)
+                                         (not (wire-token-delimiter? (string-ref str k)
+                                                                     curly?
+                                                                     r7rs-symbols?)))
+                                    (scan-rest (+ k 1))
+                                    k)))
+                             (tok (substring str (+ i 1) atom-end)))
+                        (if (wire-safe-sharp-atom? tok)
+                            (call-with-values (lambda () (wire-finish-datum stack depth))
+                              (lambda (st2 d2) (loop atom-end st2 d2 curly?)))
+                            'unsafe-sharp)))))
+                   (else
+                    ;; Non-strict depth scan: accept array prefixes & sharp atoms
+                    (let ((pref-end
+                           (let scan-pref ((j (+ i 1)))
+                             (if (and (< j len) (wire-array-prefix-char? (string-ref str j)))
+                                 (scan-pref (+ j 1))
+                                 j))))
+                      (if (and (< pref-end len)
+                               (char=? (string-ref str pref-end) #\())
+                          (loop pref-end stack depth curly?)
+                          (let ((atom-end
+                                 (let scan-rest ((k pref-end))
+                                   (if (and (< k len)
+                                            (not (wire-token-delimiter? (string-ref str k)
+                                                                        curly?
+                                                                        r7rs-symbols?)))
+                                       (scan-rest (+ k 1))
+                                       k))))
+                            (call-with-values (lambda () (wire-finish-datum stack depth))
+                              (lambda (st2 d2) (loop atom-end st2 d2 curly?)))))))))))
+           (else
+            ;; Ordinary atom token (symbol, number, dot)
+            (let ((atom-end
+                   (let scan-atom ((j (+ i 1)))
+                     (if (and (< j len)
+                              (not (wire-token-delimiter? (string-ref str j)
+                                                          curly?
+                                                          r7rs-symbols?)))
+                         (scan-atom (+ j 1))
+                         j))))
+              (call-with-values (lambda () (wire-finish-datum stack depth))
+                (lambda (st2 d2) (loop atom-end st2 d2 curly?))))))))))))
 
 (define* (sexp-exceeds-depth? str #:optional (max-depth %wire-max-sexp-depth))
   (unless (string? str)
     (raise-assertion-error 'sexp-exceeds-depth?
                            (format #f "expected string, got ~s" str)))
-  (unless (wire-exact-nonneg? max-depth)
+  (unless (exact-nonneg-int? max-depth)
     (raise-assertion-error 'sexp-exceeds-depth?
                            (format #f "max-depth must be non-negative integer, got ~s"
                                    max-depth)))
-  (let ((len (string-length str)))
-    (let loop ((i 0) (depth 0) (qrun 0) (mode 'normal) (block-depth 0))
-      (cond
-       ((or (> depth max-depth) (> (+ depth qrun) max-depth)) #t)
-       ((>= i len) #f)
-       ((eq? mode 'string)
-        (let ((ch (string-ref str i)))
-          (cond
-           ((char=? ch #\\) (loop (+ i 2) depth 0 'string 0))
-           ((char=? ch #\") (loop (+ i 1) depth 0 'normal 0))
-           (else (loop (+ i 1) depth 0 'string 0)))))
-       ((eq? mode 'line-comment)
-        (let ((ch (string-ref str i)))
-          (if (char=? ch #\newline)
-              (loop (+ i 1) depth qrun 'normal 0)
-              (loop (+ i 1) depth qrun 'line-comment 0))))
-       ((eq? mode 'block-comment)
-        (let ((ch (string-ref str i))
-              (next (and (< (+ i 1) len) (string-ref str (+ i 1)))))
-          (cond
-           ((and (char=? ch #\#) next (char=? next #\|))
-            (loop (+ i 2) depth qrun 'block-comment (+ block-depth 1)))
-           ((and (char=? ch #\|) next (char=? next #\#))
-            (if (<= block-depth 1)
-                (loop (+ i 2) depth qrun 'normal 0)
-                (loop (+ i 2) depth qrun 'block-comment (- block-depth 1))))
-           (else
-            (loop (+ i 1) depth qrun 'block-comment block-depth)))))
-       (else
-        (let ((ch (string-ref str i)))
-          (cond
-           ((char=? ch #\")
-            (loop (+ i 1) depth 0 'string 0))
-           ((char=? ch #\;)
-            (loop (+ i 1) depth qrun 'line-comment 0))
-           ((and (char=? ch #\#) (< (+ i 1) len))
-            (let ((nch (string-ref str (+ i 1))))
-              (cond
-               ((char=? nch #\|)
-                (loop (+ i 2) depth qrun 'block-comment 1))
-               ((char=? nch #\\)
-                ;; Character literal: #\x or #\newline
-                (let ((after (+ i 2)))
-                  (if (>= after len)
-                      (loop len depth 0 'normal 0)
-                      (let skip ((j (+ after 1)))
-                        (if (and (< j len)
-                                 (not (wire-char-delimiter? (string-ref str j))))
-                            (skip (+ j 1))
-                            (loop j depth 0 'normal 0))))))
-               ((memv nch '(#\' #\` #\,))
-                (loop (+ i 2) depth (+ qrun 1) 'normal 0))
-               (else
-                (loop (+ i 1) depth 0 'normal 0)))))
-           ((or (char=? ch #\() (char=? ch #\[))
-            (loop (+ i 1) (+ depth 1) 0 'normal 0))
-           ((or (char=? ch #\)) (char=? ch #\]))
-            (loop (+ i 1) (max 0 (- depth 1)) 0 'normal 0))
-           ((or (char=? ch #\') (char=? ch #\`) (char=? ch #\,))
-            (loop (+ i 1) depth (+ qrun 1) 'normal 0))
-           ((char-whitespace? ch)
-            (loop (+ i 1) depth qrun 'normal 0))
-           (else
-            (loop (+ i 1) depth 0 'normal 0)))))))))
+  (eq? (wire-scan-sexp str max-depth #f #t #f #f) 'exceeds-depth))
 
 ;;; --- S-expression body encode / decode ---
 
@@ -557,60 +770,215 @@
   (unless (bytevector? bv)
     (raise-assertion-error 'decode-sexp-body
                            (format #f "expected bytevector, got ~s" bv)))
+  (unless (exact-nonneg-int? max-depth)
+    (raise-assertion-error 'decode-sexp-body
+                           (format #f "max-depth must be non-negative integer, got ~s"
+                                   max-depth)))
   (let ((utf-res (utf8->string-strict bv)))
     (if (err? utf-res)
         (err (make-wire-error 'parse-error
                               RPC_ERR_PARSE
                               (format-utf8-error (err-error utf-res))))
-        (let ((text (ok-value utf-res)))
-          (if (sexp-exceeds-depth? text max-depth)
-              (err (make-wire-error
-                    'parse-error
-                    RPC_ERR_PARSE
-                    (format #f "S-expression depth exceeds limit (~a)" max-depth)))
-              (with-exception-handler
-                (lambda (ex)
-                  (err (make-wire-error
-                        'parse-error
-                        RPC_ERR_PARSE
-                        (if (exception-with-message? ex)
-                            (format #f "S-expression read error: ~a"
-                                    (exception-message ex))
-                            (format #f "S-expression read error: ~s" ex)))))
-                (lambda ()
-                  (let ((p (open-input-string text)))
-                    (let* ((first (read p))
-                           (second (if (eof-object? first) first (read p))))
-                      (close-port p)
-                      (cond
-                       ((eof-object? first)
-                        (err (make-wire-error 'parse-error
-                                              RPC_ERR_PARSE
-                                              "empty S-expression body")))
-                       ((not (eof-object? second))
-                        (err (make-wire-error 'parse-error
-                                              RPC_ERR_PARSE
-                                              "trailing tokens after S-expression body")))
-                       (else
-                        (ok first))))))
-                #:unwind? #t))))))
+        (let* ((text (ok-value utf-res))
+               (ropts (read-options))
+               (curly? (and (memq 'curly-infix ropts) #t))
+               (r7rs-syms? (and (memq 'r7rs-symbols ropts) #t))
+               (kw-tail (memq 'keywords ropts))
+               (prefix-kw? (and kw-tail (pair? (cdr kw-tail)) (eq? (cadr kw-tail) 'prefix)))
+               (scan-res (wire-scan-sexp text max-depth curly? r7rs-syms? prefix-kw? #t)))
+          (cond
+           ((eq? scan-res 'directive)
+            (err (make-wire-error
+                  'parse-error
+                  RPC_ERR_PARSE
+                  "reader directives (#!...) are not permitted in S-expression body")))
+           ((eq? scan-res 'unsafe-sharp)
+            (err (make-wire-error
+                  'parse-error
+                  RPC_ERR_PARSE
+                  "unsupported or unsafe sharp syntax (#...) in S-expression body")))
+           ((eq? scan-res 'exceeds-depth)
+            (err (make-wire-error
+                  'parse-error
+                  RPC_ERR_PARSE
+                  (format #f "S-expression depth exceeds limit (~a)" max-depth))))
+           (else
+            (with-exception-handler
+              (lambda (ex)
+                (err (make-wire-error
+                      'parse-error
+                      RPC_ERR_PARSE
+                      (if (exception-with-message? ex)
+                          (format #f "S-expression read error: ~a"
+                                  (exception-message ex))
+                          (format #f "S-expression read error: ~s" ex)))))
+              (lambda ()
+                (let ((p (open-input-string text)))
+                  (with-exception-handler
+                    (lambda (ex)
+                      (false-if-exception (close-port p))
+                      (raise-exception ex))
+                    (lambda ()
+                      (with-fluid* read-eval? #f
+                        (lambda ()
+                          (let* ((first (read p))
+                                 (second (if (eof-object? first) first (read p))))
+                            (close-port p)
+                            (cond
+                             ((eof-object? first)
+                              (err (make-wire-error 'parse-error
+                                                    RPC_ERR_PARSE
+                                                    "empty S-expression body")))
+                             ((not (eof-object? second))
+                              (err (make-wire-error 'parse-error
+                                                    RPC_ERR_PARSE
+                                                    "trailing tokens after S-expression body")))
+                             (else
+                              (ok first)))))))
+                    #:unwind? #t)))
+              #:unwind? #t)))))))
 
-(define (encode-sexp-body datum)
-  (with-exception-handler
-    (lambda (ex)
-      (err (make-wire-error
-            'parse-error
-            RPC_ERR_INTERNAL
-            (if (exception-with-message? ex)
-                (format #f "S-expression write error: ~a" (exception-message ex))
-                (format #f "S-expression write error: ~s" ex)))))
-    (lambda ()
-      (let ((p (open-output-string)))
-        (write datum p)
-        (let ((s (get-output-string p)))
-          (close-port p)
-          (ok (string->utf8 s)))))
-    #:unwind? #t))
+(define (wire-validate-writable-datum datum max-depth max-bytes)
+  ;; Pre-flight cycle, depth, bignum, and shared-DAG amplification guard
+  ;; returning 'ok, 'cycle, 'exceeds-depth, or 'too-large.
+  (let ((visiting (make-hash-table 64))
+        (budget max-bytes)
+        (failure #f))
+    (define (charge! cost)
+      (set! budget (- budget cost))
+      (when (< budget 0)
+        (set! failure 'too-large)))
+    (define (visit x depth)
+      (unless failure
+        (cond
+         ((pair? x)
+          (let ((next-depth (+ depth 1)))
+            (if (> next-depth max-depth)
+                (set! failure 'exceeds-depth)
+                (let ((spine '()))
+                  (let spine-loop ((cur x))
+                    (unless failure
+                      (cond
+                       ((pair? cur)
+                        (if (hashq-ref visiting cur)
+                            (set! failure 'cycle)
+                            (begin
+                              (hashq-set! visiting cur #t)
+                              (set! spine (cons cur spine))
+                              (charge! 1)
+                              (unless failure
+                                (visit (car cur) next-depth)
+                                (unless failure
+                                  (spine-loop (cdr cur)))))))
+                       ((null? cur) #f)
+                       (else
+                        (charge! 1)
+                        (visit cur next-depth)))))
+                  (for-each (lambda (cell) (hashq-remove! visiting cell))
+                            spine)))))
+         ((vector? x)
+          (let ((next-depth (+ depth 1)))
+            (cond
+             ((> next-depth max-depth)
+              (set! failure 'exceeds-depth))
+             ((hashq-ref visiting x)
+              (set! failure 'cycle))
+             (else
+              (let ((vlen (vector-length x)))
+                (charge! (+ 3 (if (> vlen 1) (- vlen 1) 0)))
+                (unless failure
+                  (hashq-set! visiting x #t)
+                  (let vloop ((i 0))
+                    (when (and (not failure) (< i vlen))
+                      (visit (vector-ref x i) next-depth)
+                      (vloop (+ i 1))))
+                  (hashq-remove! visiting x)))))))
+         ((string? x)
+          (charge! (+ (string-length x) 2)))
+         ((bytevector? x)
+          (charge! (+ 5 (* (bytevector-length x) 2))))
+         ((bitvector? x)
+          (charge! (+ 2 (bitvector-length x))))
+         ((symbol? x)
+          (charge! (max 1 (string-length (symbol->string x)))))
+         ((keyword? x)
+          (charge! (+ 2 (string-length (symbol->string (keyword->symbol x))))))
+         ((exact-integer? x)
+          (charge! (max 1 (quotient (* (integer-length x) 3) 10))))
+         ((and (rational? x) (exact? x))
+          (charge! (+ 1
+                      (max 1 (quotient (* (integer-length (numerator x)) 3) 10))
+                      (max 1 (quotient (* (integer-length (denominator x)) 3) 10)))))
+         ((null? x)
+          (charge! 2))
+         ((boolean? x)
+          (charge! 2))
+         ((char? x)
+          (charge! 3))
+         ((number? x)
+          (charge! 2))
+         (else
+          (charge! 1)))))
+    (visit datum 0)
+    (or failure 'ok)))
+
+(define* (encode-sexp-body datum
+                           #:key
+                           (max-depth %wire-max-sexp-depth)
+                           (max-bytes %wire-max-body-bytes))
+  (unless (exact-nonneg-int? max-depth)
+    (raise-assertion-error 'encode-sexp-body
+                           (format #f "max-depth must be non-negative integer, got ~s"
+                                   max-depth)))
+  (unless (exact-pos-int? max-bytes)
+    (raise-assertion-error 'encode-sexp-body
+                           (format #f "max-bytes must be positive integer, got ~s"
+                                   max-bytes)))
+  (let ((check (wire-validate-writable-datum datum max-depth max-bytes)))
+    (cond
+     ((eq? check 'cycle)
+      (err (make-wire-error 'parse-error
+                            RPC_ERR_INTERNAL
+                            "cannot encode cyclic S-expression datum")))
+     ((eq? check 'exceeds-depth)
+      (err (make-wire-error 'parse-error
+                            RPC_ERR_INTERNAL
+                            (format #f "S-expression datum depth exceeds limit (~a)"
+                                    max-depth))))
+     ((eq? check 'too-large)
+      (err (make-wire-error 'frame-too-large
+                            RPC_ERR_FRAME_TOO_LARGE
+                            (format #f "S-expression datum exceeds maximum size (~a bytes)"
+                                    max-bytes))))
+     (else
+      (with-exception-handler
+        (lambda (ex)
+          (err (make-wire-error
+                'parse-error
+                RPC_ERR_INTERNAL
+                (if (exception-with-message? ex)
+                    (format #f "S-expression write error: ~a" (exception-message ex))
+                    (format #f "S-expression write error: ~s" ex)))))
+        (lambda ()
+          (let ((p (open-output-string)))
+            (with-exception-handler
+              (lambda (ex)
+                (false-if-exception (close-port p))
+                (raise-exception ex))
+              (lambda ()
+                (write datum p)
+                (let* ((s (get-output-string p))
+                       (bv (string->utf8 s)))
+                  (close-port p)
+                  (if (> (bytevector-length bv) max-bytes)
+                      (err (make-wire-error
+                            'frame-too-large
+                            RPC_ERR_FRAME_TOO_LARGE
+                            (format #f "encoded S-expression body (~a bytes) exceeds limit (~a)"
+                                    (bytevector-length bv) max-bytes)))
+                      (ok bv))))
+              #:unwind? #t)))
+        #:unwind? #t)))))
 
 ;;; --- Tolerant Versioned RPC Envelope Schema ---
 
@@ -632,9 +1000,10 @@
    (data #f #f)))
 
 (define (valid-rpc-id? x)
-  (or (wire-exact-nonneg? x)
+  (or (exact-nonneg-int? x)
       (and (string? x)
            (> (string-length x) 0)
+           (<= (string-length x) %wire-max-rpc-id-length)
            (not (string-index x #\nul)))))
 
 (define (wire-method-segment-char? ch)
@@ -673,7 +1042,7 @@
   (unless (valid-rpc-method? method)
     (raise-assertion-error 'make-rpc-request
                            (format #f "invalid slash-namespaced RPC method: ~s" method)))
-  (unless (wire-alist? params)
+  (unless (symbol-alist? params)
     (raise-assertion-error 'make-rpc-request
                            (format #f "params must be a symbol alist, got ~s" params)))
   (wire-encode-envelope-or-raise 'make-rpc-request
@@ -686,7 +1055,7 @@
   (unless (valid-rpc-method? method)
     (raise-assertion-error 'make-rpc-notification
                            (format #f "invalid slash-namespaced RPC method: ~s" method)))
-  (unless (wire-alist? params)
+  (unless (symbol-alist? params)
     (raise-assertion-error 'make-rpc-notification
                            (format #f "params must be a symbol alist, got ~s" params)))
   (wire-encode-envelope-or-raise 'make-rpc-notification
@@ -733,8 +1102,12 @@
                            (data . ,data))))
 
 (define* (encode-rpc-frame envelope #:key (max-body-bytes %wire-max-body-bytes))
+  (unless (exact-pos-int? max-body-bytes)
+    (raise-assertion-error 'encode-rpc-frame
+                           (format #f "max-body-bytes must be positive integer, got ~s"
+                                   max-body-bytes)))
   (result-and-then
-   (encode-sexp-body envelope)
+   (encode-sexp-body envelope #:max-bytes max-body-bytes)
    (lambda (body-bv)
      (encode-frame body-bv #:max-body-bytes max-body-bytes))))
 
@@ -755,7 +1128,7 @@
               ((not (valid-rpc-method? method))
                (err (make-wire-error 'invalid-request RPC_ERR_INVALID_REQUEST
                                      "request method must be slash-namespaced symbol")))
-              ((not (wire-alist? params))
+              ((not (symbol-alist? params))
                (err (make-wire-error 'invalid-request RPC_ERR_INVALID_REQUEST
                                      "request params must be a symbol alist")))
               (else (ok msg)))))
@@ -766,7 +1139,7 @@
               ((not (valid-rpc-method? method))
                (err (make-wire-error 'invalid-request RPC_ERR_INVALID_REQUEST
                                      "notification method must be slash-namespaced symbol")))
-              ((not (wire-alist? params))
+              ((not (symbol-alist? params))
                (err (make-wire-error 'invalid-request RPC_ERR_INVALID_REQUEST
                                      "notification params must be a symbol alist")))
               (else (ok msg)))))

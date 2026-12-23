@@ -4,6 +4,7 @@
 
 #include "kernel.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <langinfo.h>
 #include <libguile.h>
@@ -27,6 +28,10 @@
 
 #ifndef GUIXMACS_BAKED_COMPILED_PATH
 #define GUIXMACS_BAKED_COMPILED_PATH ""
+#endif
+
+#ifndef GUIXMACS_BAKED_TS_GRAMMAR_PATHS
+#define GUIXMACS_BAKED_TS_GRAMMAR_PATHS ""
 #endif
 
 static int
@@ -97,6 +102,17 @@ gm_ext_init (void *unused)
 }
 
 static void
+close_fd_unwind (void *data)
+{
+  int *fdp = (int *) data;
+  if (*fdp >= 0)
+    {
+      close (*fdp);
+      *fdp = -1;
+    }
+}
+
+static void
 inner_main (void *closure, int argc, char **argv)
 {
   (void) closure;
@@ -118,8 +134,10 @@ inner_main (void *closure, int argc, char **argv)
             {
               char fd_path[64];
               snprintf (fd_path, sizeof (fd_path), "/proc/self/fd/%d", core_fd);
+              scm_dynwind_begin (0);
+              scm_dynwind_unwind_handler (close_fd_unwind, &core_fd, SCM_F_WIND_EXPLICITLY);
               SCM thunk = scm_load_thunk_from_file (scm_from_latin1_string (fd_path));
-              close (core_fd);
+              scm_dynwind_end ();
               scm_call_0 (thunk);
               loaded_boot = 1;
             }
@@ -133,7 +151,7 @@ inner_main (void *closure, int argc, char **argv)
       if (scm_is_true (var) && scm_is_true (scm_variable_bound_p (var)))
         {
           SCM res = scm_call_1 (scm_variable_ref (var), scm_program_arguments ());
-          int status = scm_is_integer (res) ? scm_to_int (res) : 0;
+          int status = scm_is_signed_integer (res, INT_MIN, INT_MAX) ? scm_to_int (res) : 0;
           exit (status);
         }
     }
@@ -214,9 +232,31 @@ init_process_locale (void)
   (void) setlocale (LC_NUMERIC, "C");
 }
 
+static void
+sanitize_stdio_fds (void)
+{
+  for (int fd = 0; fd <= 2; fd++)
+    {
+      if (fcntl (fd, F_GETFD) < 0 && errno == EBADF)
+        {
+          int flags = (fd == STDIN_FILENO) ? O_RDONLY : O_WRONLY;
+          int nfd = open ("/dev/null", flags);
+          if (nfd < 0)
+            _exit (127);
+          if (nfd != fd)
+            {
+              if (dup2 (nfd, fd) < 0)
+                _exit (127);
+              close (nfd);
+            }
+        }
+    }
+}
+
 int
 main (int argc, char **argv)
 {
+  sanitize_stdio_fds ();
   init_process_locale ();
   block_process_signals (argc, argv);
   if (!is_oneshot_cli_mode (argc, argv))
@@ -231,6 +271,7 @@ main (int argc, char **argv)
   int prepend_baked = !is_dev_mode ();
   merge_env_path ("GUILE_LOAD_PATH", GUIXMACS_BAKED_LOAD_PATH, prepend_baked);
   merge_env_path ("GUILE_LOAD_COMPILED_PATH", GUIXMACS_BAKED_COMPILED_PATH, prepend_baked);
+  merge_env_path ("TS_GRAMMAR_PATHS", GUIXMACS_BAKED_TS_GRAMMAR_PATHS, prepend_baked);
 
   scm_boot_guile (argc, argv, inner_main, NULL);
   return 0;

@@ -4,11 +4,17 @@
 (use-modules (srfi srfi-64)
              (srfi srfi-1)
              (rnrs bytevectors)
+             (ice-9 atomic)
              (ice-9 exceptions)
+             (ice-9 fdes-finalizers)
+             (ice-9 ftw)
+             (ice-9 threads)
+             (system base compile)
              (system vm program)
              (guixmacs kernel raw)
              (guixmacs result)
              (guixmacs utf8)
+             (guixmacs util)
              (guixmacs env)
              (guixmacs contracts)
              (guixmacs kernel reactor)
@@ -19,56 +25,18 @@
              (fibers operations)
              (fibers timers))
 
-;;; --- Clean SRFI-64 runner (no *.log files in CWD, explicit exit status) ---
-
-(define (make-clean-runner)
-  (let ((r (test-runner-null)))
-    (test-runner-on-group-begin!
-     r
-     (lambda (_runner suite-name _count)
-       (format #t "[GROUP] ~a~%" suite-name)))
-    (test-runner-on-test-end!
-     r
-     (lambda (runner)
-       (let ((kind (test-result-kind runner)))
-         (when (memq kind '(fail xpass))
-           (format (current-error-port)
-                   "[~a] ~a: ~s~%"
-                   (string-upcase (symbol->string kind))
-                   (test-runner-test-name runner)
-                   (test-result-alist runner))))))
-    (test-runner-on-final!
-     r
-     (lambda (runner)
-       (format #t "SRFI-64 summary: ~a passed, ~a failed, ~a xpass, ~a skipped~%"
-               (test-runner-pass-count runner)
-               (test-runner-fail-count runner)
-               (test-runner-xpass-count runner)
-               (test-runner-skip-count runner))))
-    r))
-
-(test-runner-factory make-clean-runner)
+(primitive-load
+ (string-append (dirname (or (current-filename) "tests/test-kernel.scm"))
+                "/test-support.scm"))
 
 ;;; --- Test helpers ---
 
-(define (raises-assertion? thunk)
-  (with-exception-handler
-    (lambda (ex)
-      (and (error? ex)
-           (assertion-failure? ex)
-           (exception-with-message? ex)))
+(define (raises-wrong-type-arg? thunk)
+  (catch 'wrong-type-arg
     (lambda ()
       (thunk)
       #f)
-    #:unwind? #t))
-
-(define (raises-any? thunk)
-  (with-exception-handler
-    (lambda (_ex) #t)
-    (lambda ()
-      (thunk)
-      #f)
-    #:unwind? #t))
+    (lambda _args #t)))
 
 (define (err-errno res)
   (and (err? res)
@@ -95,6 +63,37 @@
         (module-ref m sym)
         fallback)))
 
+(define (scrub-vm-stack n)
+  (if (<= n 0)
+      0
+      (+ 1 (scrub-vm-stack (- n 1)))))
+
+(define (open-pidfds)
+  (let ((ents (or (scandir "/proc/self/fd") '())))
+    (filter-map
+     (lambda (name)
+       (let ((fd (string->number name))
+             (target (false-if-exception
+                      (readlink (string-append "/proc/self/fd/" name)))))
+         (and fd
+              (string? target)
+              (string=? target "anon_inode:[pidfd]")
+              fd)))
+     ents)))
+
+(define (open-eventfds)
+  (let ((ents (or (scandir "/proc/self/fd") '())))
+    (filter-map
+     (lambda (name)
+       (let ((fd (string->number name))
+             (target (false-if-exception
+                      (readlink (string-append "/proc/self/fd/" name)))))
+         (and fd
+              (string? target)
+              (string-contains target "[eventfd]")
+              fd)))
+     ents)))
+
 (define (fibers-test-group name thunk)
   (test-begin name)
   (with-exception-handler
@@ -102,9 +101,10 @@
       (test-end name)
       (raise-exception ex))
     (lambda ()
-      (let ((res (thunk)))
-        (test-end name)
-        res))
+      (call-with-values thunk
+        (lambda vals
+          (test-end name)
+          (apply values vals))))
     #:unwind? #t))
 
 (define (pty-read-first-line pty)
@@ -214,7 +214,9 @@
   (test-equal "GM_ENOENT" 2 GM_ENOENT)
   (test-equal "GM_EACCES" 13 GM_EACCES)
   (test-equal "GM_ESRCH" 3 GM_ESRCH)
+  (test-equal "GM_ECHILD" 10 GM_ECHILD)
   (test-equal "GM_EMFILE" 24 GM_EMFILE)
+  (test-equal "GM_ENAMETOOLONG" 36 GM_ENAMETOOLONG)
 
   (test-assert "start-io-pool outside scheduler raises &assertion"
     (raises-assertion? (lambda () (start-io-pool))))
@@ -248,6 +250,22 @@
   (test-equal "utf8->string-lossy preserves embedded NUL"
               3
               (string-length (utf8->string-lossy #vu8(97 0 98))))
+
+  ;; F-04: gm_utf8_to_scm_lossy expansion + trailing ASCII/multibyte across stack & heap caps
+  (let* ((tail (string->utf8 "Aλ€🚀Z"))
+         (tlen (bytevector-length tail))
+         (mk-mixed (lambda (nbad)
+                     (let ((bv (make-bytevector (+ nbad tlen) #xFF)))
+                       (bytevector-copy! tail 0 bv nbad tlen)
+                       bv)))
+         (s-stack (utf8->string-lossy (mk-mixed 100)))
+         (s-heap  (utf8->string-lossy (mk-mixed 400))))
+    (test-equal "utf8->string-lossy stack-cap expansion + trailing valid UTF-8 (F-04)"
+                (string-append (make-string 100 #\xFFFD) "Aλ€🚀Z")
+                s-stack)
+    (test-equal "utf8->string-lossy heap-cap expansion + trailing valid UTF-8 (F-04)"
+                (string-append (make-string 400 #\xFFFD) "Aλ€🚀Z")
+                s-heap))
 
   (let ((r-ok (utf8->string-strict (string->utf8 "aλ")))
         (r-bad (utf8->string-strict #vu8(65 #xFF 66)))
@@ -329,7 +347,32 @@
         (and (pair? argv) (every os-path? argv))))
     (test-assert "getenv-os-path returns <os-path> for PATH and #f for missing"
       (and (os-path? (getenv-os-path "PATH"))
-           (not (getenv-os-path "GUIXMACS_DEFINITELY_UNSET_ENV_9999"))))))
+           (not (getenv-os-path "GUIXMACS_DEFINITELY_UNSET_ENV_9999"))))
+
+    ;; F-06: gm-getenv-bytes snapshot-before-allocate & edge cases
+    (let ((large-val (make-string 2500 #\Z)))
+      (dynamic-wind
+        (lambda ()
+          (setenv "GM_F06_EMPTY" "")
+          (setenv "GM_F06_SMALL" "hello-f06")
+          (setenv "GM_F06_LARGE" large-val))
+        (lambda ()
+          (test-equal "gm-getenv-bytes empty value -> #vu8() (F-06)"
+                      #vu8() (gm-getenv-bytes "GM_F06_EMPTY"))
+          (test-equal "gm-getenv-bytes stack-path value matches (F-06)"
+                      (string->utf8 "hello-f06") (gm-getenv-bytes "GM_F06_SMALL"))
+          (test-equal "gm-getenv-bytes heap-dynwind value matches (F-06)"
+                      (string->utf8 large-val) (gm-getenv-bytes "GM_F06_LARGE"))
+          (test-equal "gm-getenv-bytes empty name -> #f (F-06)"
+                      #f (gm-getenv-bytes ""))
+          (test-equal "gm-getenv-bytes name with '=' -> #f (F-06)"
+                      #f (gm-getenv-bytes "GM_F06_SMALL=hello-f06"))
+          (test-assert "gm-getenv-bytes rejects NUL in bytevector name (F-06)"
+            (raises-any? (lambda () (gm-getenv-bytes #vu8(71 77 0 65))))))
+        (lambda ()
+          (setenv "GM_F06_EMPTY" #f)
+          (setenv "GM_F06_SMALL" #f)
+          (setenv "GM_F06_LARGE" #f))))))
 
 ;;; --- Group 3: env & core.go Source Locations (INV-B4, INV-B5) ---
 (test-group "env-and-core-go"
@@ -370,6 +413,73 @@
       (not (member '(srfi srfi-13) uses)))
     (test-assert "(guixmacs env) does not eagerly use (ice-9 textual-ports)"
       (not (member '(ice-9 textual-ports) uses))))
+
+  ;; RLIMIT_RTTIME detection, formatting & INV-E2 checks
+  (let* ((lim (current-rttime-limit))
+         (env (detect-runtime-env))
+         (summary (format-runtime-summary env)))
+    (test-assert "current-rttime-limit is #f or exact non-neg int"
+      (or (not lim) (and (integer? lim) (exact? lim) (>= lim 0))))
+    (test-assert "rttime-limit-zero? is boolean" (boolean? (rttime-limit-zero?)))
+    (test-equal "runtime-env-rttime-limit matches current-rttime-limit"
+      lim (runtime-env-rttime-limit env))
+    (test-assert "format-runtime-summary includes rttime:"
+      (and (string-contains summary "rttime:") #t))
+    (let* ((p0 (open-output-string))
+           (w0 (warn-if-zero-rttime-limit! p0 0))
+           (s0 (get-output-string p0))
+           (pf (open-output-string))
+           (wf (warn-if-zero-rttime-limit! pf #f))
+           (sf (get-output-string pf))
+           (ppos (open-output-string))
+           (wpos (warn-if-zero-rttime-limit! ppos 200000))
+           (spos (get-output-string ppos)))
+      (close-port p0)
+      (close-port pf)
+      (close-port ppos)
+      (test-equal "warn-if-zero-rttime-limit! returns #t for 0" #t w0)
+      (test-assert "zero rttime warning mentions RLIMIT_RTTIME"
+        (and (string-contains s0 "RLIMIT_RTTIME") #t))
+      (test-assert "zero rttime warning mentions prlimit"
+        (and (string-contains s0 "prlimit") #t))
+      (test-equal "warn-if-zero-rttime-limit! returns #f for #f" #f wf)
+      (test-equal "unlimited rttime emits no text" "" sf)
+      (test-equal "warn-if-zero-rttime-limit! returns #f for 200000" #f wpos)
+      (test-equal "positive rttime emits no text" "" spos))
+    (test-assert "warn-if-zero-rttime-limit! rejects non-port"
+      (raises-assertion? (lambda () (warn-if-zero-rttime-limit! "not-a-port" 0))))
+    (test-assert "warn-if-zero-rttime-limit! rejects negative limit"
+      (raises-assertion? (lambda () (warn-if-zero-rttime-limit! (current-error-port) -1))))
+    (test-assert "warn-if-zero-rttime-limit! rejects string limit"
+      (raises-assertion? (lambda () (warn-if-zero-rttime-limit! (current-error-port) "0"))))
+
+    ;; Subprocess --info with real RLIMIT_RTTIME=0 (non-Fibers, exits 0 cleanly)
+    (let* ((bin (or (false-if-exception (readlink "/proc/self/exe"))
+                    (string-append (getcwd) "/build/guixmacs")))
+           (pp (pipe))
+           (rport (car pp))
+           (wport (cdr pp))
+           (pid (primitive-fork)))
+      (if (= pid 0)
+          (begin
+            (close-port rport)
+            (dup2 (port->fdes wport) 1)
+            (close-port wport)
+            (setrlimit 15 0 0)
+            (execl bin bin "--info")
+            (primitive-exit 127))
+          (begin
+            (close-port wport)
+            (let ((out (let lp ((acc '()))
+                         (let ((ch (read-char rport)))
+                           (if (eof-object? ch)
+                               (list->string (reverse acc))
+                               (lp (cons ch acc)))))))
+              (close-port rport)
+              (let ((wp (waitpid pid)))
+                (test-equal "--info with RLIMIT_RTTIME=0 exits 0" 0 (status:exit-val (cdr wp)))
+                (test-assert "--info reports 0 us (WARNING"
+                  (and (string-contains out "0 us (WARNING") #t))))))))
 
   (let ((src (program-source result-unwrap-or 0)))
     (test-assert "core.go preserves authentic guixmacs/result.scm source location (INV-B4)"
@@ -536,11 +646,29 @@
 (system* "rm" "-rf" tmp-dir)
 (mkdir tmp-dir)
 
+(setenv "GMF06" "TRUNCATED_POISON")
+(setenv "GM_F06_INHERIT" "f06-ok-value")
+
 (with-exception-handler
   (lambda (ex)
+    (setenv "GMF06" #f)
+    (setenv "GM_F06_INHERIT" #f)
     (system* "rm" "-rf" tmp-dir)
     (raise-exception ex))
   (lambda ()
+    (let* ((f02-src (string-append tmp-dir "/f02-imm.scm"))
+           (f02-go  (string-append tmp-dir "/f02-imm.go"))
+           (_ (begin
+                (call-with-output-file f02-src
+                  (lambda (port)
+                    (display "(list #vu8(11 22 33 44 55 66 77 88) #vu8() #vu8(65 66 67 10))\n"
+                             port)))
+                (compile-file f02-src #:output-file f02-go)))
+           (f02-lits (load-compiled f02-go))
+           (f02-go-bv8 (car f02-lits))
+           (f02-go-bv0 (cadr f02-lits))
+           (f02-go-ascii (caddr f02-lits))
+           (f02-heap-lit-fn (compile '(lambda () #vu8(10 20 30 40 50 60 70 80)))))
     (run-fibers
      (lambda ()
        (parameterize ((test-runner-current main-runner))
@@ -628,7 +756,22 @@
            (let ((tm (ok-value (make-monotonic-timer))))
              (close-timer! tm)
              (test-equal "post-close timer-arm-ms! returns GM_EBADF"
-                         GM_EBADF (err-errno (timer-arm-ms! tm 5))))))
+                         GM_EBADF (err-errno (timer-arm-ms! tm 5))))
+
+           ;; F-11: Large uint64 timer clamping & empty bytevector zero-length slice safety
+           (call-with-monotonic-timer
+            (lambda (tm)
+              (test-assert "timer-arm-ns! clamps uint64 max without overflow (F-11)"
+                (ok? (timer-arm-ns! tm #xffffffffffffffff #x7fffffffffffffff)))
+              (test-assert "timer-disarm! after clamped uint64 arm succeeds (F-11)"
+                (ok? (timer-disarm! tm)))))
+           (let ((empty-bv (make-bytevector 0)))
+             (test-equal "gm-utf8-valid? on empty bv (F-11)" #t (gm-utf8-valid? empty-bv 0 0))
+             (test-equal "gm-utf8-decode-lossy on empty bv (F-11)" "" (gm-utf8-decode-lossy empty-bv 0 0))
+             (test-equal "gm-utf8-decode-strict on empty bv (F-11)" "" (gm-utf8-decode-strict empty-bv 0 0))
+             (test-equal "gm-utf8-scan-prefix on empty bv (F-11)" 0 (gm-utf8-scan-prefix empty-bv 0 0))
+             (test-equal "gm-utf8-trailing-incomplete on empty bv (F-11)"
+                         0 (gm-utf8-trailing-incomplete empty-bv 0 0)))))
 
          ;;; --- Group 7: epoll (<fd-multiplexer>) ---
          (fibers-test-group "epoll"
@@ -668,7 +811,151 @@
            (let ((mux (ok-value (make-fd-multiplexer))))
              (close-fd-multiplexer! mux)
              (test-equal "post-close mux-poll-ready! returns GM_EBADF"
-                         GM_EBADF (err-errno (mux-poll-ready! mux))))))
+                         GM_EBADF (err-errno (mux-poll-ready! mux))))
+
+           ;; F-02: gm-epoll-poll! rejects immutable .go and bytecode bytevectors
+           ;; without SIGSEGV, constant-pool corruption, or consuming EPOLLET edges
+           (call-with-event-signal
+            (lambda (ev)
+              (let ((epfd (gm-epoll-create)))
+                (with-exception-handler
+                  (lambda (ex)
+                    (false-if-exception (close-fd! epfd))
+                    (raise-exception ex))
+                  (lambda ()
+                    (test-equal "gm-epoll-ctl! add EPOLLET eventfd (F-02)"
+                                0 (gm-epoll-ctl! epfd GM_EPOLL_CTL_ADD
+                                                 (event-signal-fd ev)
+                                                 (logior GM_EPOLLIN GM_EPOLLET)))
+                    (test-assert "signal eventfd before immutable poll (F-02)"
+                      (ok? (event-signal! ev 1)))
+                    (test-assert "gm-epoll-poll! rejects .go immutable fds-bv (F-02)"
+                      (raises-wrong-type-arg?
+                       (lambda () (gm-epoll-poll! epfd f02-go-bv8 (make-bytevector 8 0)))))
+                    (test-assert "gm-epoll-poll! rejects .go immutable events-bv (F-02)"
+                      (raises-wrong-type-arg?
+                       (lambda () (gm-epoll-poll! epfd (make-bytevector 8 0) f02-go-bv8))))
+                    (test-assert "gm-epoll-poll! rejects 0-length .go immutable fds-bv (F-02)"
+                      (raises-wrong-type-arg?
+                       (lambda () (gm-epoll-poll! epfd f02-go-bv0 (make-bytevector 8 0)))))
+                    (test-assert "gm-epoll-poll! rejects heap bytecode constant-pool bv (F-02)"
+                      (raises-wrong-type-arg?
+                       (lambda () (gm-epoll-poll! epfd (f02-heap-lit-fn) (make-bytevector 8 0)))))
+                    (test-equal "heap bytecode constant-pool bv uncorrupted after gm-epoll-poll! (F-02)"
+                                #vu8(10 20 30 40 50 60 70 80) (f02-heap-lit-fn))
+                    (let ((mut-fds (make-bytevector 8 0))
+                          (mut-evs (make-bytevector 8 0)))
+                      (test-equal "EPOLLET edge preserved after rejected gm-epoll-poll! calls (F-02)"
+                                  1 (gm-epoll-poll! epfd mut-fds mut-evs)))
+                    (close-fd! epfd))
+                  #:unwind? #t))))
+
+            ;; F-08: Bounded <fd-multiplexer> capacity & checked ready-batch indexing
+            (test-equal "GM_EPOLL_MAX_BATCH equals 256 (F-08)" 256 GM_EPOLL_MAX_BATCH)
+            (test-assert "make-fd-multiplexer rejects capacity 0 (F-08)"
+              (raises-assertion? (lambda () (make-fd-multiplexer 0))))
+            (test-assert "make-fd-multiplexer rejects capacity -1 (F-08)"
+              (raises-assertion? (lambda () (make-fd-multiplexer -1))))
+            (test-assert "make-fd-multiplexer rejects capacity > GM_EPOLL_MAX_BATCH (F-08)"
+              (raises-assertion? (lambda () (make-fd-multiplexer (+ GM_EPOLL_MAX_BATCH 1)))))
+            (test-assert "make-fd-multiplexer rejects huge capacity 10^9 without OOM (F-08)"
+              (raises-assertion? (lambda () (make-fd-multiplexer (expt 10 9)))))
+            (test-assert "make-fd-multiplexer rejects inexact capacity 1.5 (F-08)"
+              (raises-assertion? (lambda () (make-fd-multiplexer 1.5))))
+            (test-assert "make-fd-multiplexer rejects non-integer capacity (F-08)"
+              (raises-assertion? (lambda () (make-fd-multiplexer 'bad))))
+            (call-with-fd-multiplexer
+             (lambda (m1)
+               (test-equal "make-fd-multiplexer accepts min capacity 1 (F-08)" 1 (mux-capacity m1)))
+             #:capacity 1)
+            (call-with-fd-multiplexer
+             (lambda (mmax)
+               (test-equal "make-fd-multiplexer accepts max capacity 256 (F-08)"
+                           GM_EPOLL_MAX_BATCH (mux-capacity mmax)))
+             #:capacity GM_EPOLL_MAX_BATCH)
+
+            (call-with-event-signal
+             (lambda (ev1)
+               (call-with-event-signal
+                (lambda (ev2)
+                  (let ((mux (ok-value (make-fd-multiplexer 4))))
+                    ;; Before any poll: ready-count = 0, index 0 must NOT return 0 (STDIN_FILENO)
+                    (test-equal "fresh mux-ready-count is 0 (F-08)" 0 (mux-ready-count mux))
+                    (test-assert "unpolled mux-ready-fd 0 raises assertion (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-fd mux 0))))
+                    (test-assert "unpolled mux-ready-events 0 raises assertion (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-events mux 0))))
+
+                    (mux-add! mux (event-signal-fd ev1) GM_EPOLLIN)
+                    (mux-add! mux (event-signal-fd ev2) GM_EPOLLIN)
+
+                    ;; Poll with 2 ready FDs
+                    (event-signal! ev1 1)
+                    (event-signal! ev2 1)
+                    (test-equal "poll 2 ready FDs returns 2 (F-08)" 2 (ok-value (mux-poll-ready! mux)))
+                    (test-equal "mux-ready-count is 2 after 2-ready poll (F-08)" 2 (mux-ready-count mux))
+                    (let ((f0 (mux-ready-fd mux 0))
+                          (f1 (mux-ready-fd mux 1)))
+                      (test-assert "ready indices 0..1 return ev1 and ev2 (F-08)"
+                        (or (and (= f0 (event-signal-fd ev1)) (= f1 (event-signal-fd ev2)))
+                            (and (= f0 (event-signal-fd ev2)) (= f1 (event-signal-fd ev1))))))
+                    (test-assert "ready-events index 0..1 valid (F-08)"
+                      (and (not (= 0 (logand (mux-ready-events mux 0) GM_EPOLLIN)))
+                           (not (= 0 (logand (mux-ready-events mux 1) GM_EPOLLIN)))))
+                    (test-assert "mux-ready-fd rejects negative idx -1 (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-fd mux -1))))
+                    (test-assert "mux-ready-fd rejects idx == ready-count (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-fd mux 2))))
+                    (test-assert "mux-ready-fd rejects idx > ready-count (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-fd mux 3))))
+                    (test-assert "mux-ready-events rejects inexact idx 1.0 (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-events mux 1.0))))
+
+                    ;; Shrink batch from 2 -> 1: stale slot 1 must become inaccessible
+                    (event-signal-drain! ev1)
+                    (event-signal-drain! ev2)
+                    (event-signal! ev1 1)
+                    (test-equal "poll 1 ready FD returns 1 (F-08)" 1 (ok-value (mux-poll-ready! mux)))
+                    (test-equal "mux-ready-count shrinks to 1 (F-08)" 1 (mux-ready-count mux))
+                    (test-equal "shrunk batch index 0 returns ev1 (F-08)"
+                                (event-signal-fd ev1) (mux-ready-fd mux 0))
+                    (test-assert "shrunk batch stale slot 1 raises assertion (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-fd mux 1))))
+                    (test-assert "shrunk batch stale events slot 1 raises assertion (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-events mux 1))))
+
+                    ;; Shrink batch from 1 -> 0: slot 0 must become inaccessible
+                    (event-signal-drain! ev1)
+                    (test-equal "poll 0 ready FDs returns 0 (F-08)" 0 (ok-value (mux-poll-ready! mux)))
+                    (test-equal "mux-ready-count resets to 0 (F-08)" 0 (mux-ready-count mux))
+                    (test-assert "zero-ready batch slot 0 raises assertion (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-fd mux 0))))
+
+                    ;; Populated batch followed by close-fd-multiplexer! resets ready-count to 0
+                    (event-signal! ev2 1)
+                    (test-equal "poll 1 ready FD before close (F-08)" 1 (ok-value (mux-poll-ready! mux)))
+                    (test-equal "mux-ready-count is 1 before close (F-08)" 1 (mux-ready-count mux))
+                    (close-fd-multiplexer! mux)
+                    (test-equal "close-fd-multiplexer! resets mux-ready-count to 0 (F-08)"
+                                0 (mux-ready-count mux))
+                    (test-assert "post-close mux-ready-fd 0 raises assertion (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-fd mux 0))))
+                    (test-assert "post-close mux-ready-events 0 raises assertion (F-08)"
+                      (raises-assertion? (lambda () (mux-ready-events mux 0)))))))))
+
+            ;; F-08 / INV-E2: Contract validation on non-<fd-multiplexer> arguments
+            (test-assert "mux-fd rejects non-multiplexer (F-08)"
+              (raises-assertion? (lambda () (mux-fd 'not-a-mux))))
+            (test-assert "mux-capacity rejects non-multiplexer (F-08)"
+              (raises-assertion? (lambda () (mux-capacity 'not-a-mux))))
+            (test-assert "mux-ready-count rejects non-multiplexer (F-08)"
+              (raises-assertion? (lambda () (mux-ready-count 'not-a-mux))))
+            (test-assert "mux-ready-fd rejects non-multiplexer (F-08)"
+              (raises-assertion? (lambda () (mux-ready-fd 'not-a-mux 0))))
+            (test-assert "mux-ready-events rejects non-multiplexer (F-08)"
+              (raises-assertion? (lambda () (mux-ready-events 'not-a-mux 0))))
+            (test-assert "close-fd-multiplexer! rejects non-multiplexer (F-08)"
+              (raises-assertion? (lambda () (close-fd-multiplexer! 'not-a-mux))))))
 
          ;;; --- Group 8: signalfd (SIGUSR1, SIGINT, forbidden signals — INV-F5) ---
          (fibers-test-group "signalfd"
@@ -709,12 +996,99 @@
                          (= (signal-info-signo (ok-value r)) GM_SIGINT)))))))
 
            (let ((sigpwr (guile-signal 'SIGPWR 30))
-                 (sigxcpu (guile-signal 'SIGXCPU 24)))
+                 (sigxcpu (guile-signal 'SIGXCPU 24))
+                 (sigalrm (guile-signal 'SIGALRM 14))
+                 (sigpipe (guile-signal 'SIGPIPE 13))
+                 (sigabrt (guile-signal 'SIGABRT 6))
+                 (sigquit (guile-signal 'SIGQUIT 3)))
              (test-equal "reject SIGKILL" GM_EINVAL (err-errno (make-signal-watcher (list SIGKILL))))
              (test-equal "reject SIGSTOP" GM_EINVAL (err-errno (make-signal-watcher (list SIGSTOP))))
              (test-equal "reject SIGSEGV" GM_EINVAL (err-errno (make-signal-watcher (list SIGSEGV))))
              (test-equal "reject SIGPWR" GM_EINVAL (err-errno (make-signal-watcher (list sigpwr))))
-             (test-equal "reject SIGXCPU" GM_EINVAL (err-errno (make-signal-watcher (list sigxcpu)))))))
+             (test-equal "reject SIGXCPU" GM_EINVAL (err-errno (make-signal-watcher (list sigxcpu))))
+             ;; F-07: Allowlist enforcement & gm-signalfd-unblock! removal (INV-F5)
+             (test-assert "gm-signalfd-unblock! not exported from (guixmacs kernel raw) (F-07)"
+               (not (module-bound? (resolve-interface '(guixmacs kernel raw))
+                                   'gm-signalfd-unblock!)))
+             (test-assert "gm-signalfd-unblock! not defined in (guixmacs kernel raw) (F-07)"
+               (not (module-bound? (resolve-module '(guixmacs kernel raw))
+                                   'gm-signalfd-unblock!)))
+             (test-assert "accept all 7 boot-blocked managed signals (F-07)"
+               (ok? (call-with-signal-watcher
+                     (list GM_SIGINT GM_SIGTERM GM_SIGHUP GM_SIGCHLD
+                           GM_SIGWINCH GM_SIGUSR1 GM_SIGUSR2)
+                     (lambda (w) (ok (signal-watcher? w))))))
+             (test-equal "reject non-boot-blocked SIGALRM (F-07)"
+                         GM_EINVAL (err-errno (make-signal-watcher (list sigalrm))))
+             (test-equal "reject non-boot-blocked SIGPIPE (F-07)"
+                         GM_EINVAL (err-errno (make-signal-watcher (list sigpipe))))
+             (test-equal "reject non-boot-blocked SIGABRT (F-07)"
+                         GM_EINVAL (err-errno (make-signal-watcher (list sigabrt))))
+             (test-equal "reject non-boot-blocked SIGQUIT (F-07)"
+                         GM_EINVAL (err-errno (make-signal-watcher (list sigquit))))
+             (test-equal "reject signal 0 (F-07)"
+                         GM_EINVAL (err-errno (make-signal-watcher (list 0))))
+             (test-equal "reject negative signal -1 (F-07)"
+                         GM_EINVAL (err-errno (make-signal-watcher (list -1)))))
+
+           ;; F-07: Stale g_sfd_entries purge when recycled FD has default_bits == 0
+           (let ((child-expr
+                  "(begin
+                     (use-modules (guixmacs kernel raw))
+                     (sigaction GM_SIGINT SIG_DFL)
+                     (let ((fd1 (gm-signalfd-create (list GM_SIGINT))))
+                       (when (< fd1 0) (exit 97))
+                       (gm-fd-close! fd1)
+                       (let ((fd2 (gm-signalfd-create (list GM_SIGUSR1))))
+                         (when (not (= fd1 fd2)) (exit 98))
+                         (kill (getpid) GM_SIGINT)
+                         (usleep 500000)
+                         (gm-fd-close! fd2)
+                         (exit 88))))"))
+             (call-with-pty
+              (list "/proc/self/exe" "--eval" child-expr)
+              (lambda (p)
+                (let ((st (pty-wait p #:timeout-ms 5000)))
+                  (test-assert "stale g_sfd_entries purge re-arms watchdog SIGINT delivery (F-07)"
+                    (and (ok? st)
+                         (eq? (pty-status-state (ok-value st)) 'signaled)
+                         (= (pty-status-code (ok-value st)) GM_SIGINT)))))))
+
+           ;; F-07: Watcher registration/teardown churn vs SIGINT delivery under parallel Fibers
+           (let ((stop-churn (make-atomic-box #f))
+                 (churn-err (make-atomic-box #f))
+                 (churn-done (make-channel))
+                 (caught-count 0))
+             (spawn-fiber
+              (lambda ()
+                (let lp ((k 0))
+                  (unless (atomic-box-ref stop-churn)
+                    (let ((r (make-signal-watcher
+                              (if (even? k) (list GM_SIGUSR1) (list GM_SIGINT)))))
+                      (if (ok? r)
+                          (close-signal-watcher! (ok-value r))
+                          (atomic-box-set! churn-err r)))
+                    (when (= (modulo k 8) 0)
+                      (perform-operation (sleep-operation 0.0005)))
+                    (lp (+ k 1))))
+                (put-message churn-done 'done)))
+             (let lp ((i 0))
+               (when (< i 20)
+                 (call-with-signal-watcher
+                  (list GM_SIGINT)
+                  (lambda (w)
+                    (kill (getpid) GM_SIGINT)
+                    (let ((r (await-signal w)))
+                      (when (and (ok? r)
+                                 (= (signal-info-signo (ok-value r)) GM_SIGINT))
+                        (set! caught-count (+ caught-count 1))))))
+                 (lp (+ i 1))))
+             (atomic-box-set! stop-churn #t)
+             (get-message churn-done)
+             (test-equal "watcher churn sibling encountered zero errors (F-07)"
+                         #f (atomic-box-ref churn-err))
+             (test-equal "watcher churn delivered all 20 SIGINT signals without loss (F-07)"
+                         20 caught-count))))
 
          ;;; --- Group 9: pty (stty size + resize + echo/UTF-8 + exit/signal + max-bytes) ---
          (fibers-test-group "pty"
@@ -828,14 +1202,815 @@
              (test-assert "pty-read-all rejects negative max-bytes"
                (raises-assertion? (lambda () (pty-read-all p #:max-bytes -1))))
              (test-assert "gm-pty-resize! C rejects xpix=-1"
-               (raises-any? (lambda () (gm-pty-resize! (pty-raw p) 24 80 -1 0))))
+               (raises-any? (lambda () (gm-pty-resize! (pty-fd p) 24 80 -1 0))))
              (test-assert "gm-pty-resize! C rejects ypix=65536"
-               (raises-any? (lambda () (gm-pty-resize! (pty-raw p) 24 80 0 65536))))
+               (raises-any? (lambda () (gm-pty-resize! (pty-fd p) 24 80 0 65536))))
              (pty-kill! p SIGKILL)
              (pty-wait p)
              (pty-close! p)
              (test-equal "closed pty-resize! returns GM_EBADF"
-                         GM_EBADF (err-errno (pty-resize! p 24 80))))))
+                         GM_EBADF (err-errno (pty-resize! p 24 80))))
+
+           ;; F-04: resolve_executable_at PATH_MAX & overflow bounds
+           (let ((huge-seg (make-string 4100 #\x))
+                 (sys-path (or (getenv "PATH") "/bin:/usr/bin")))
+             (test-equal "pty-spawn overlong bare argv[0] -> GM_ENAMETOOLONG (F-04)"
+                         GM_ENAMETOOLONG
+                         (err-errno (pty-spawn (list huge-seg))))
+             (test-equal "pty-spawn overlong slash argv[0] -> GM_ENAMETOOLONG (F-04)"
+                         GM_ENAMETOOLONG
+                         (err-errno (pty-spawn (list (string-append "/" huge-seg)))))
+             (test-equal "pty-spawn overlong-only PATH -> GM_ENAMETOOLONG (F-04)"
+                         GM_ENAMETOOLONG
+                         (err-errno (pty-spawn '("sh" "-c" "true")
+                                               #:env (list (string-append "PATH=" huge-seg)))))
+             (test-assert "pty-spawn skips overlong PATH segment and resolves later entry (F-04)"
+               (ok? (call-with-pty
+                     '("sh" "-c" "exit 0")
+                     (lambda (p) (pty-wait p))
+                     #:env (list (string-append "PATH=" huge-seg ":" sys-path))))))
+
+           ;; F-05: External waitpid (ECHILD) sticky GM_PTY_LOST state, pidfd_send_signal,
+           ;; and zombie reap-before-kill (never signaling recycled PIDs/PGIDs)
+           (let* ((before-pfds (open-pidfds))
+                  (p (ok-value (pty-spawn '("sh" "-c" "exit 0")))))
+             (pty-read-all p)
+             (let ((wp (waitpid (pty-pid p))))
+               (test-equal "external waitpid reaped PTY child (F-05)"
+                           (pty-pid p) (car wp)))
+             (test-equal "pty-kill! group?=#t on externally-reaped child -> GM_ESRCH (F-05)"
+                         GM_ESRCH (err-errno (pty-kill! p SIGTERM #:group? #t)))
+             (test-equal "pty-kill! group?=#f on externally-reaped child -> GM_ESRCH (F-05)"
+                         GM_ESRCH (err-errno (pty-kill! p SIGTERM #:group? #f)))
+             (test-equal "pty-wait on externally-reaped child -> GM_ECHILD (F-05)"
+                         GM_ECHILD (err-errno (pty-wait p)))
+             (test-equal "second pty-waitpid-now returns sticky GM_ECHILD (F-05)"
+                         GM_ECHILD (err-errno (pty-waitpid-now p)))
+             (pty-close! p)
+             (test-equal "pidfd closed immediately on ECHILD (F-05 / INV-F2)"
+                         '() (lset-difference = (open-pidfds) before-pfds)))
+
+           (call-with-values
+               (lambda () (gm-pty-spawn '("sh" "-c" "exit 0") #f #f 24 80))
+             (lambda (raw _err)
+               (let ((fd (gm-pty-detach-fd! raw))
+                     (pfd (gm-pty-detach-pidfd! raw)))
+                 (when (>= fd 0) (close-fd! fd))
+                 (when (>= pfd 0) (close-fd! pfd)))
+               (waitpid (gm-pty-pid raw))
+               (let* ((t0 (monotonic-ns))
+                      (rc (gm-pty-reap-terminate! raw 250))
+                      (dt-ms (/ (- (monotonic-ns) t0) 1000000.0)))
+                 (test-equal "gm-pty-reap-terminate! returns #t on ECHILD (F-05)" #t rc)
+                 (test-assert "gm-pty-reap-terminate! did not spin/sleep 250ms on ECHILD (F-05)"
+                   (< dt-ms 100.0)))
+               (gm-pty-close! raw)))
+
+           (call-with-pty
+            '("sh" "-c" "sleep 30")
+            (lambda (p)
+              (test-assert "pty-kill! #:group? #f SIGTERM via pidfd_send_signal (F-05)"
+                (ok? (pty-kill! p SIGTERM #:group? #f)))
+              (let ((st (pty-wait p)))
+                (test-assert "pty-wait reports signaled SIGTERM after #:group? #f kill (F-05)"
+                  (and (ok? st)
+                       (eq? (pty-status-state (ok-value st)) 'signaled)
+                       (= (pty-status-code (ok-value st)) SIGTERM))))))
+
+           (call-with-pty
+            '("sh" "-c" "exit 7")
+            (lambda (p)
+              (define (pid-zombie? pid)
+                (let ((fd (false-if-exception
+                           (open-fdes (string-append "/proc/" (number->string pid) "/stat")
+                                      (logior O_RDONLY O_NONBLOCK)))))
+                  (if (not fd)
+                      #f
+                      (let* ((bv (make-bytevector 256 0))
+                             (n (gm-pty-read! fd bv 0 256)))
+                        (close-fdes fd)
+                        (and (integer? n) (> n 0)
+                             (string-contains (gm-utf8-decode-lossy bv 0 n) ") Z ")
+                             #t)))))
+              (pty-read-all p)
+              (let wait-z ((k 0))
+                (when (and (< k 40) (not (pid-zombie? (pty-pid p))))
+                  (perform-operation (sleep-operation 0.005))
+                  (wait-z (+ k 1))))
+              (test-equal "pty-kill! on unreaped zombie reaps first and returns GM_ESRCH (F-05)"
+                          GM_ESRCH (err-errno (pty-kill! p SIGKILL)))
+              (let ((st (pty-wait p)))
+                (test-assert "subsequent pty-wait preserves zombie exit code 7 (F-05)"
+                  (and (ok? st)
+                       (eq? (pty-status-state (ok-value st)) 'exited)
+                       (= (pty-status-code (ok-value st)) 7))))))
+
+           ;; F-02: gm-pty-read! rejects immutable .go and bytecode bytevectors
+           ;; without SIGSEGV, constant-pool corruption, or draining PTY bytes;
+           ;; read-only gm-pty-write! and gm-utf8-* accept .go immutable literals
+           (test-assert "gm-utf8-valid? accepts .go immutable bytevector (F-02)"
+             (gm-utf8-valid? f02-go-ascii 0 4))
+           (test-equal "gm-utf8-decode-lossy accepts .go immutable bytevector (F-02)"
+                       "ABC\n" (gm-utf8-decode-lossy f02-go-ascii 0 4))
+           (test-assert "gm-utf8-decode-strict accepts .go immutable bytevector (F-02)"
+             (call-with-values
+                 (lambda () (gm-utf8-decode-strict f02-go-ascii 0 4))
+               (lambda (s bad) (and (not bad) (string=? s "ABC\n")))))
+           (call-with-pty
+            '("sh" "-c" "stty -echo; printf 'R\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\"")
+            (lambda (p)
+              (await-fd-readable (pty-fd p))
+              (test-assert "gm-pty-read! rejects .go immutable bv without SIGSEGV (F-02)"
+                (raises-wrong-type-arg?
+                 (lambda () (gm-pty-read! (pty-fd p) f02-go-bv8 0 8))))
+              (test-assert "gm-pty-read! rejects 0-length .go immutable bv (F-02)"
+                (raises-wrong-type-arg?
+                 (lambda () (gm-pty-read! (pty-fd p) f02-go-bv0 0 0))))
+              (test-assert "gm-pty-read! rejects heap bytecode constant-pool bv (F-02)"
+                (raises-wrong-type-arg?
+                 (lambda () (gm-pty-read! (pty-fd p) (f02-heap-lit-fn) 0 4))))
+              (test-equal "heap bytecode constant-pool bv uncorrupted after gm-pty-read! (F-02)"
+                          #vu8(10 20 30 40 50 60 70 80) (f02-heap-lit-fn))
+              (call-with-values (lambda () (pty-read-first-line p))
+                (lambda (ready leftover)
+                  (test-equal "PTY unread bytes preserved after rejected gm-pty-read! (F-02)"
+                              "R" ready)
+                  (test-equal "gm-pty-write! accepts .go immutable bytevector (F-02)"
+                              4 (gm-pty-write! (pty-fd p) f02-go-ascii 0 4))
+                  (let* ((out (pty-read-all p))
+                         (txt (and (ok? out)
+                                   (trim-crlf
+                                    (string-append leftover
+                                                   (utf8->string-lossy (ok-value out)))))))
+                    (test-equal "PTY received .go immutable bytevector payload (F-02)"
+                                "GOT:ABC" txt)
+                    (pty-wait p))))))
+
+           ;; F-01 / INV-F2: unclosed <pty> collected by GC runs close-fdes
+           ;; (triggering Guile fdes-finalizers) on both master_fd and pidfd
+           ;; rather than raw C close(2) in pty_finalizer.
+           (let ((master-fin-box (make-atomic-box #f))
+                 (pidfd-fin-box (make-atomic-box #f)))
+             (define (spawn-unclosed-pty!)
+               (let* ((before-pfds (open-pidfds))
+                      (p (ok-value (pty-spawn '("sh" "-c" "true"))))
+                      (mfd-num (pty-fd p))
+                      (after-pfds (open-pidfds))
+                      (new-pfds (lset-difference = after-pfds before-pfds)))
+                 (add-fdes-finalizer!
+                  mfd-num
+                  (lambda (_fd) (atomic-box-set! master-fin-box #t)))
+                 (if (pair? new-pfds)
+                     (add-fdes-finalizer!
+                      (car new-pfds)
+                      (lambda (_fd) (atomic-box-set! pidfd-fin-box #t)))
+                     (atomic-box-set! pidfd-fin-box 'unsupported))
+                 #f))
+             (spawn-unclosed-pty!)
+             (scrub-vm-stack 256)
+             (let wait-gc ((attempt 0))
+               (when (and (< attempt 50)
+                          (not (and (atomic-box-ref master-fin-box)
+                                    (atomic-box-ref pidfd-fin-box))))
+                 (make-bytevector 1024 0)
+                 (gc)
+                 (perform-operation (sleep-operation 0.010))
+                 (wait-gc (+ attempt 1))))
+             (test-assert "GC of unclosed <pty> runs fdes-finalizer on master_fd (F-01 / INV-F2)"
+               (eq? (atomic-box-ref master-fin-box) #t))
+             (test-assert "GC of unclosed <pty> runs fdes-finalizer on pidfd (F-01 / INV-F2)"
+               (and (atomic-box-ref pidfd-fin-box) #t)))
+
+           ;; F-01-R1: adopt-managed-fd! single-owner handoff & negative/abort safety
+           (test-assert "adopt-managed-fd! rejects non-procedure (F-01-R1)"
+             (raises-assertion? (lambda () (adopt-managed-fd! 42))))
+           (test-assert "adopt-managed-fd! rejects non-integer detach return (F-01-R1)"
+             (raises-assertion? (lambda () (adopt-managed-fd! (lambda () 'bad)))))
+           (let ((neg-mfd (adopt-managed-fd! (lambda () -1))))
+             (test-equal "adopt-managed-fd! -1 leaves fd at -1 (F-01-R1)"
+                         -1 (managed-fd-fd neg-mfd))
+             (test-assert "managed-fd-close! on -1 adopted mfd is ok no-op (F-01-R1)"
+               (ok? (managed-fd-close! neg-mfd))))
+           (test-assert "adopt-managed-fd! propagates detach-thunk exception cleanly (F-01-R1)"
+             (raises-assertion?
+              (lambda ()
+                (adopt-managed-fd!
+                 (lambda () (raise-assertion-error 'test "detach boom"))))))
+           (let ((adopted-fin-box (make-atomic-box #f)))
+             (define (alloc-unclosed-adopted-evfd!)
+               (let ((evfd (gm-eventfd-create 0)))
+                 (add-fdes-finalizer!
+                  evfd
+                  (lambda (_fd) (atomic-box-set! adopted-fin-box #t)))
+                 (adopt-managed-fd! (lambda () evfd))
+                 #f))
+             (alloc-unclosed-adopted-evfd!)
+             (scrub-vm-stack 256)
+             (let wait-adopt-gc ((k 0))
+               (when (and (< k 50) (not (atomic-box-ref adopted-fin-box)))
+                 (make-bytevector 1024 0)
+                 (gc)
+                 (perform-operation (sleep-operation 0.005))
+                 (wait-adopt-gc (+ k 1))))
+             (test-assert "GC of unclosed adopt-managed-fd! runs fdes-finalizer (F-01-R1)"
+               (eq? (atomic-box-ref adopted-fin-box) #t)))
+
+           ;; F-01-R1: system-async-mark cancellation bombardment across pty-spawn
+           ;; verifies zero two-owner / recycled-FD double-close on canary descriptors
+           (let ((before-pfds (open-pidfds))
+                 (canaries (list->vector
+                            (map (lambda (_) (ok-value (make-event-signal)))
+                                 '(0 1 2 3 4 5 6 7))))
+                 (cancel-tag (make-prompt-tag 'f01-r1-cancel))
+                 (armed-box (make-atomic-box #f))
+                 (target-thr-box (make-atomic-box #f))
+                 (stop-bomber-box (make-atomic-box #f))
+                 (bomber-done (make-channel))
+                 (canary-err #f))
+             (spawn-fiber
+              (lambda ()
+                (let lp ()
+                  (unless (atomic-box-ref stop-bomber-box)
+                    (let ((thr (atomic-box-ref target-thr-box)))
+                      (when (and thr (atomic-box-ref armed-box))
+                        (system-async-mark
+                         (lambda ()
+                           (when (and (eq? (current-thread) thr)
+                                      (eq? (atomic-box-compare-and-swap! armed-box #t #f) #t))
+                             (abort-to-prompt cancel-tag 'interrupted)))
+                         thr)))
+                    (perform-operation (sleep-operation 0.0005))
+                    (lp)))
+                (put-message bomber-done 'done)))
+             (let lp ((i 0))
+               (when (< i 24)
+                 (let ((outcome
+                        (call-with-prompt
+                         cancel-tag
+                         (lambda ()
+                           (dynamic-wind
+                             (lambda () #f)
+                             (lambda ()
+                               (atomic-box-set! target-thr-box (current-thread))
+                               (atomic-box-set! armed-box #t)
+                               (let ((r (pty-spawn '("sh" "-c" "true"))))
+                                 (atomic-box-set! armed-box #f)
+                                 r))
+                             (lambda ()
+                               (atomic-box-set! armed-box #f))))
+                         (lambda (_k tag) tag))))
+                   (when (and (result? outcome) (ok? outcome))
+                     (let ((p (ok-value outcome)))
+                       (pty-close! p)
+                       (pty-wait p)))
+                   (let* ((slot (modulo i 8))
+                          (old-ev (vector-ref canaries slot)))
+                     (unless (and (ok? (event-signal! old-ev 1))
+                                  (ok? (event-signal-drain! old-ev))
+                                  (ok? (close-event-signal! old-ev)))
+                       (set! canary-err (list 'clobbered-canary i)))
+                     (let ((fresh (make-event-signal)))
+                       (if (ok? fresh)
+                           (vector-set! canaries slot (ok-value fresh))
+                           (set! canary-err (list 'fresh-failed fresh)))))
+                   (when (= (modulo i 6) 5)
+                     (scrub-vm-stack 128)
+                     (gc))
+                   (lp (+ i 1)))))
+             (atomic-box-set! stop-bomber-box #t)
+             (get-message bomber-done)
+             (scrub-vm-stack 256)
+             (let drain-gc ((k 0))
+               (when (and (< k 50)
+                          (or (< k 3)
+                              (not (null? (lset-difference = (open-pidfds) before-pfds)))))
+                 (make-bytevector 1024 0)
+                 (gc)
+                 (perform-operation (sleep-operation 0.005))
+                 (drain-gc (+ k 1))))
+             (let lp ((slot 0))
+               (when (< slot 8)
+                 (let ((ev (vector-ref canaries slot)))
+                   (unless (and (ok? (event-signal! ev 1))
+                                (ok? (event-signal-drain! ev))
+                                (ok? (close-event-signal! ev)))
+                     (set! canary-err (list 'final-clobbered slot))))
+                 (lp (+ slot 1))))
+             (test-equal "zero canary FD double-closes under async pty-spawn interrupts (F-01-R1)"
+                         #f canary-err)
+             (test-equal "zero leaked pidfds after async-interrupted pty-spawn + GC (F-01-R1)"
+                         '() (lset-difference = (open-pidfds) before-pfds)))
+
+           ;; F-01-R2: Direct integer-FD O_NONBLOCK enforcement on gm-pty-read! / gm-pty-write!
+           (let* ((pp (pipe))
+                  (rport (car pp))
+                  (wport (cdr pp))
+                  (rfd (fileno rport))
+                  (wfd (fileno wport))
+                  (bv (make-bytevector 8 65)))
+             (with-exception-handler
+               (lambda (ex)
+                 (false-if-exception (close-port rport))
+                 (false-if-exception (close-port wport))
+                 (raise-exception ex))
+               (lambda ()
+                 (test-equal "gm-pty-read! rejects negative direct fd -> -GM_EBADF (F-01-R2)"
+                             (- GM_EBADF) (gm-pty-read! -1 bv 0 4))
+                 (test-equal "gm-pty-write! rejects negative direct fd -> -GM_EBADF (F-01-R2)"
+                             (- GM_EBADF) (gm-pty-write! -1 bv 0 4))
+                 (test-equal "gm-pty-read! rejects closed direct fd even count=0 -> -GM_EBADF (F-01-R2)"
+                             (- GM_EBADF) (gm-pty-read! 999999 bv 0 0))
+                 (test-equal "gm-pty-write! rejects closed direct fd even count=0 -> -GM_EBADF (F-01-R2)"
+                             (- GM_EBADF) (gm-pty-write! 999999 bv 0 0))
+                 (test-equal "gm-pty-read! rejects blocking pipe fd -> -GM_EINVAL (F-01-R2 / INV-C2)"
+                             (- GM_EINVAL) (gm-pty-read! rfd bv 0 4))
+                 (test-equal "gm-pty-read! count=0 rejects blocking pipe fd -> -GM_EINVAL (F-01-R2)"
+                             (- GM_EINVAL) (gm-pty-read! rfd bv 0 0))
+                 (test-equal "gm-pty-write! rejects blocking pipe fd -> -GM_EINVAL (F-01-R2 / INV-C2)"
+                             (- GM_EINVAL) (gm-pty-write! wfd bv 0 4))
+                 (test-equal "gm-pty-write! count=0 rejects blocking pipe fd -> -GM_EINVAL (F-01-R2)"
+                             (- GM_EINVAL) (gm-pty-write! wfd bv 0 0))
+                 (test-equal "gm-fd-set-nonblock! rfd succeeds (F-01-R2)"
+                             0 (gm-fd-set-nonblock! rfd))
+                 (test-equal "gm-fd-set-nonblock! wfd succeeds (F-01-R2)"
+                             0 (gm-fd-set-nonblock! wfd))
+                 (test-equal "gm-pty-read! on empty O_NONBLOCK fd returns #f (EAGAIN) (F-01-R2)"
+                             #f (gm-pty-read! rfd bv 0 4))
+                 (test-equal "gm-pty-write! on O_NONBLOCK fd writes 4 bytes (F-01-R2)"
+                             4 (gm-pty-write! wfd (string->utf8 "PING") 0 4))
+                 (let ((rbv (make-bytevector 4 0)))
+                   (test-equal "gm-pty-read! on O_NONBLOCK fd reads 4 bytes (F-01-R2)"
+                               4 (gm-pty-read! rfd rbv 0 4))
+                   (test-equal "gm-pty-read! O_NONBLOCK payload matches (F-01-R2)"
+                               (string->utf8 "PING") rbv))
+                 (close-port rport)
+                 (close-port wport))
+               #:unwind? #t))
+
+           ;; F-01-R3: 3-state lock-free pump-managed-fd-guardian! ('idle / 'pumping / 'again)
+           (let ((pump-guardian! (@@ (guixmacs kernel reactor) pump-managed-fd-guardian!))
+                 (pump-state-box (@@ (guixmacs kernel reactor) %managed-fd-pump-state)))
+             (pump-guardian!)
+             (test-equal "pump-managed-fd-guardian! rests in 'idle (F-01-R3)"
+                         'idle (atomic-box-ref pump-state-box))
+             ;; Simulate Thread A preempted right after draining guardian to #f
+             ;; and right before CAS('pumping -> 'idle).
+             (dynamic-wind
+               (lambda () #f)
+               (lambda ()
+                 (test-equal "claim 'idle -> 'pumping succeeds (F-01-R3)"
+                             'idle (atomic-box-compare-and-swap! pump-state-box 'idle 'pumping))
+                 (pump-guardian!)
+                 (test-equal "concurrent pump-managed-fd-guardian! upgrades 'pumping -> 'again (F-01-R3)"
+                             'again (atomic-box-ref pump-state-box))
+                 (pump-guardian!)
+                 (test-equal "second concurrent arrival preserves 'again without blocking (F-01-R3)"
+                             'again (atomic-box-ref pump-state-box)))
+               (lambda ()
+                 (atomic-box-set! pump-state-box 'idle)))
+             (pump-guardian!)
+
+             ;; Re-entrant / nested pump-managed-fd-guardian! inside #:before-close hook
+             (let ((saw-before-box (make-atomic-box #f))
+                   (saw-after-box (make-atomic-box #f))
+                   (hook-fin-box (make-atomic-box #f)))
+               (define (alloc-hooked-mfd!)
+                 (let ((evfd (gm-eventfd-create 0)))
+                   (add-fdes-finalizer!
+                    evfd
+                    (lambda (_fd) (atomic-box-set! hook-fin-box #t)))
+                   (adopt-managed-fd!
+                    (lambda () evfd)
+                    #:before-close
+                    (lambda (fd)
+                      (atomic-box-set! saw-before-box (atomic-box-ref pump-state-box))
+                      (pump-guardian!)
+                      (atomic-box-set! saw-after-box (atomic-box-ref pump-state-box))
+                      fd))
+                   #f))
+               (alloc-hooked-mfd!)
+               (scrub-vm-stack 256)
+               (let wait-hook-gc ((k 0))
+                 (when (and (< k 50) (not (atomic-box-ref hook-fin-box)))
+                   (make-bytevector 1024 0)
+                   (gc)
+                   (perform-operation (sleep-operation 0.005))
+                   (wait-hook-gc (+ k 1))))
+               (test-assert "re-entrant #:before-close mfd ran fdes-finalizer (F-01-R3)"
+                 (eq? (atomic-box-ref hook-fin-box) #t))
+               (test-equal "re-entrant #:before-close observed 'pumping state (F-01-R3)"
+                           'pumping (atomic-box-ref saw-before-box))
+               (test-equal "re-entrant pump-managed-fd-guardian! transitioned to 'again (F-01-R3)"
+                           'again (atomic-box-ref saw-after-box))
+               (test-equal "outer pump loop re-drained and settled back to 'idle (F-01-R3)"
+                           'idle (atomic-box-ref pump-state-box)))
+
+             ;; Parallel multi-fiber GC + pump-managed-fd-guardian! wave stress
+             (let ((closed-count-box (make-atomic-box 0))
+                   (w1 (make-channel))
+                   (w2 (make-channel)))
+               (define (atomic-inc-closed!)
+                 (let lp ()
+                   (let ((old (atomic-box-ref closed-count-box)))
+                     (unless (eqv? (atomic-box-compare-and-swap!
+                                    closed-count-box old (+ old 1))
+                                   old)
+                       (lp)))))
+               (define (alloc-unclosed-wave! n)
+                 (let lp ((i 0))
+                   (when (< i n)
+                     (let ((evfd (gm-eventfd-create 0)))
+                       (add-fdes-finalizer!
+                        evfd
+                        (lambda (_fd) (atomic-inc-closed!)))
+                       (adopt-managed-fd! (lambda () evfd)))
+                     (lp (+ i 1))))
+                 #f)
+               (spawn-fiber
+                (lambda ()
+                  (let lp ((w 0))
+                    (when (< w 8)
+                      (alloc-unclosed-wave! 2)
+                      (scrub-vm-stack 64)
+                      (gc)
+                      (pump-guardian!)
+                      (perform-operation (sleep-operation 0.002))
+                      (lp (+ w 1))))
+                  (put-message w1 'done)))
+               (spawn-fiber
+                (lambda ()
+                  (let lp ((w 0))
+                    (when (< w 8)
+                      (alloc-unclosed-wave! 2)
+                      (scrub-vm-stack 64)
+                      (pump-guardian!)
+                      (gc)
+                      (pump-guardian!)
+                      (perform-operation (sleep-operation 0.002))
+                      (lp (+ w 1))))
+                  (put-message w2 'done)))
+               (get-message w1)
+               (get-message w2)
+               (scrub-vm-stack 256)
+               (let drain-waves ((k 0))
+                 (when (and (< k 50) (< (atomic-box-ref closed-count-box) 32))
+                   (make-bytevector 1024 0)
+                   (gc)
+                   (pump-guardian!)
+                   (perform-operation (sleep-operation 0.005))
+                   (drain-waves (+ k 1))))
+               (test-equal "parallel multi-fiber guardian pump closed all 32 adopted eventfds (F-01-R3)"
+                           32 (atomic-box-ref closed-count-box))
+               (test-equal "pump-managed-fd-guardian! settled at 'idle after parallel waves (F-01-R3)"
+                           'idle (atomic-box-ref pump-state-box))))
+
+           ;; F-01-R5: Raw gm-pty-close! detaches and closes pidfd immediately (before GC)
+           ;; while preserving post-close gm-pty-waitpid reaping
+           (let ((before-pfds (open-pidfds)))
+             (call-with-values
+                 (lambda ()
+                   (gm-pty-spawn '("sh" "-c" "trap '' HUP; printf R; IFS= read -r _x || true; exit 19")
+                                 #f #f 24 80))
+               (lambda (raw _err)
+                 ;; Wait for 1-byte readiness signal so `trap '' HUP` is installed
+                 ;; and child is guaranteed live in `read` when gm-pty-close! runs.
+                 (let ((rbv (make-bytevector 8 0)))
+                   (let wait-ready ((k 0))
+                     (let ((n (gm-pty-read! raw rbv 0 8)))
+                       (when (and (not n) (< k 60))
+                         (await-fd-readable (gm-pty-fd raw))
+                         (wait-ready (+ k 1))))))
+                 (let ((spawn-pfd (gm-pty-pidfd raw)))
+                   (when (>= spawn-pfd 0)
+                     (test-assert "gm-pty-spawn opened tracked pidfd (F-01-R5)"
+                       (pair? (lset-difference = (open-pidfds) before-pfds))))
+                   (test-equal "gm-pty-close! returns 0 (F-01-R5)"
+                               0 (gm-pty-close! raw))
+                   (test-equal "gm-pty-close! immediately detaches master_fd to -1 (F-01-R5)"
+                               -1 (gm-pty-fd raw))
+                   (test-equal "gm-pty-close! immediately detaches pidfd to -1 (F-01-R5)"
+                               -1 (gm-pty-pidfd raw))
+                   (test-equal "gm-pty-close! closes pidfd immediately before GC (F-01-R5)"
+                               '() (lset-difference = (open-pidfds) before-pfds))
+                   (let wait-sh ((k 0))
+                     (call-with-values (lambda () (gm-pty-waitpid raw))
+                       (lambda (st code)
+                         (if (and (eq? st 'running) (< k 60))
+                             (begin
+                               (perform-operation (sleep-operation 0.005))
+                               (wait-sh (+ k 1)))
+                             (begin
+                               (test-equal "post-close gm-pty-waitpid reaps exited state (F-01-R5)"
+                                           'exited st)
+                               (test-equal "post-close gm-pty-waitpid preserves exit code 19 (F-01-R5)"
+                                           19 code))))))))))
+
+           ;; F-01: Guardian resurrection vs concurrent async pty_finalizer race
+           (let ((g (make-guardian))
+                 (seen-raw-box (make-atomic-box 0))
+                 (seen-pty-box (make-atomic-box 0))
+                 (race-err-box (make-atomic-box #f)))
+             (define (atomic-inc! box)
+               (let lp ()
+                 (let ((old (atomic-box-ref box)))
+                   (unless (eqv? (atomic-box-compare-and-swap! box old (+ old 1)) old)
+                     (lp)))))
+             (define (alloc-guarded-ptys! count)
+               (let lp ((i 0))
+                 (when (< i count)
+                   (call-with-values
+                       (lambda () (gm-pty-spawn '("sh" "-c" "true") #f #f 24 80))
+                     (lambda (raw _err)
+                       (when raw (g (cons 'raw raw)))))
+                   (let ((p (ok-value (pty-spawn '("sh" "-c" "true")))))
+                     (g (cons 'pty p)))
+                   (lp (+ i 1))))
+               #f)
+             (define (drain-pty-guardian!)
+               (let lp ()
+                 (let ((item (g)))
+                   (when item
+                     (with-exception-handler
+                       (lambda (ex) (atomic-box-set! race-err-box ex))
+                       (lambda ()
+                         (if (eq? (car item) 'raw)
+                             (let ((raw (cdr item)))
+                               (gm-pty-fd raw)
+                               (gm-pty-pid raw)
+                               (let ((fd (gm-pty-detach-fd! raw))
+                                     (pfd (gm-pty-detach-pidfd! raw)))
+                                 (when (>= fd 0) (close-fd! fd))
+                                 (when (>= pfd 0) (close-fd! pfd))
+                                 (gm-pty-waitpid raw)
+                                 (gm-pty-close! raw)
+                                 (atomic-inc! seen-raw-box)))
+                             (let ((p (cdr item)))
+                               (pty-fd p)
+                               (pty-pid p)
+                               (pty-waitpid-now p)
+                               (pty-close! p)
+                               (atomic-inc! seen-pty-box))))
+                       #:unwind? #t)
+                     (lp)))))
+             (alloc-guarded-ptys! 8)
+             (scrub-vm-stack 256)
+             (let ((w1 (make-channel))
+                   (w2 (make-channel)))
+               (spawn-fiber
+                (lambda ()
+                  (let lp ((k 0))
+                    (when (and (< k 50)
+                               (< (+ (atomic-box-ref seen-raw-box)
+                                     (atomic-box-ref seen-pty-box))
+                                  16))
+                      (make-bytevector 1024 0)
+                      (gc)
+                      (drain-pty-guardian!)
+                      (perform-operation (sleep-operation 0.005))
+                      (lp (+ k 1))))
+                  (put-message w1 'done)))
+               (spawn-fiber
+                (lambda ()
+                  (let lp ((k 0))
+                    (when (and (< k 50)
+                               (< (+ (atomic-box-ref seen-raw-box)
+                                     (atomic-box-ref seen-pty-box))
+                                  16))
+                      (drain-pty-guardian!)
+                      (perform-operation (sleep-operation 0.003))
+                      (lp (+ k 1))))
+                  (put-message w2 'done)))
+               (get-message w1)
+               (get-message w2))
+             (scrub-vm-stack 256)
+             (gc)
+             (perform-operation (sleep-operation 0.010))
+             (test-equal "guardian vs pty_finalizer concurrency zero errors (F-01)"
+                         #f (atomic-box-ref race-err-box))
+             (test-equal "guardian resurrected all raw <gm-pty> instances (F-01)"
+                         8 (atomic-box-ref seen-raw-box))
+             (test-equal "guardian resurrected all <pty> instances (F-01)"
+                         8 (atomic-box-ref seen-pty-box)))
+
+           ;; F-03: Vtable encapsulation & opaque handle table forgery / tampering defense
+           (let ((raw-pub (resolve-interface '(guixmacs kernel raw)))
+                 (pty-pub (resolve-interface '(guixmacs kernel pty))))
+             (test-assert "<gm-pty> is not exported by (guixmacs kernel raw) (F-03)"
+               (not (module-bound? raw-pub '<gm-pty>)))
+             (test-assert "<gm-pool> is not exported by (guixmacs kernel raw) (F-03)"
+               (not (module-bound? raw-pub '<gm-pool>)))
+             (test-assert "pty-raw is not exported by (guixmacs kernel pty) (F-03)"
+               (not (module-bound? pty-pub 'pty-raw))))
+
+           (call-with-values
+               (lambda () (gm-pty-spawn '("sh" "-c" "true") #f #f 24 80))
+             (lambda (raw _err)
+               (let* ((vt (struct-vtable raw))
+                      (real-tok (struct-ref/unboxed raw 0))
+                      (forged-dead (make-struct/no-tail vt #xdeadbeef))
+                      (forged-zero (make-struct/no-tail vt 0)))
+                 (test-assert "live <gm-pty> slot 0 holds non-zero opaque handle (F-03)"
+                   (> real-tok 0))
+                 (test-assert "gm-pty-fd rejects forged #xdeadbeef handle (F-03)"
+                   (raises-wrong-type-arg? (lambda () (gm-pty-fd forged-dead))))
+                 (test-assert "gm-pty-pid rejects forged #xdeadbeef handle (F-03)"
+                   (raises-wrong-type-arg? (lambda () (gm-pty-pid forged-dead))))
+                 (test-assert "gm-pty-read! rejects forged #xdeadbeef handle (F-03)"
+                   (raises-wrong-type-arg?
+                    (lambda () (gm-pty-read! forged-dead (make-bytevector 8 0) 0 8))))
+                 (test-assert "gm-pty-write! rejects forged #xdeadbeef handle (F-03)"
+                   (raises-wrong-type-arg?
+                    (lambda () (gm-pty-write! forged-dead (make-bytevector 8 0) 0 8))))
+                 (test-assert "gm-pty-close! rejects forged #xdeadbeef handle (F-03)"
+                   (raises-wrong-type-arg? (lambda () (gm-pty-close! forged-dead))))
+                 (test-equal "gm-pty-fd treats zeroed handle as finalized -1 (F-03)"
+                             -1 (gm-pty-fd forged-zero))
+                 (struct-set!/unboxed raw 0 #x12345678)
+                 (test-assert "gm-pty-fd rejects in-place tampered slot 0 (F-03)"
+                   (raises-wrong-type-arg? (lambda () (gm-pty-fd raw))))
+                 (struct-set!/unboxed raw 0 real-tok)
+                 (let ((fd (gm-pty-detach-fd! raw))
+                       (pfd (gm-pty-detach-pidfd! raw)))
+                   (test-assert "restored <gm-pty> handle operates normally (F-03)"
+                     (>= fd 0))
+                   (when (>= fd 0) (close-fd! fd))
+                   (when (>= pfd 0) (close-fd! pfd))
+                   (gm-pty-waitpid raw)
+                   (gm-pty-close! raw)))))
+
+           (let ((orig-holder (make-vector 1 #f)))
+             (define (spawn-and-clone-pty!)
+               (call-with-values
+                   (lambda () (gm-pty-spawn '("sh" "-c" "true") #f #f 24 80))
+                 (lambda (r2 _e2)
+                   (let ((fd (gm-pty-detach-fd! r2))
+                         (pfd (gm-pty-detach-pidfd! r2)))
+                     (when (>= fd 0) (close-fd! fd))
+                     (when (>= pfd 0) (close-fd! pfd)))
+                   (gm-pty-waitpid r2)
+                   (vector-set! orig-holder 0 r2)
+                   (make-struct/no-tail (struct-vtable r2)
+                                        (struct-ref/unboxed r2 0))
+                   #f)))
+             (spawn-and-clone-pty!)
+             (scrub-vm-stack 256)
+             (let wait-clone-gc ((k 0))
+               (when (and (< k 40)
+                          (not (raises-wrong-type-arg?
+                                (lambda () (gm-pty-fd (vector-ref orig-holder 0))))))
+                 (make-bytevector 1024 0)
+                 (gc)
+                 (perform-operation (sleep-operation 0.005))
+                 (wait-clone-gc (+ k 1))))
+             (test-assert "cloned <gm-pty> token invalidated without UAF after clone GC (F-03)"
+               (raises-wrong-type-arg?
+                (lambda () (gm-pty-fd (vector-ref orig-holder 0)))))
+             (vector-set! orig-holder 0 #f)
+             (scrub-vm-stack 256)
+             (gc)
+             (perform-operation (sleep-operation 0.010))
+             (test-assert "forged and cloned <gm-pty> handles finalized without crash (F-03)"
+               #t))
+
+           ;; F-06: Multi-thread bytevector NUL TOCTOU & lossless environ snapshot
+           (let ((shared-bv (bytevector-copy (string->utf8 "GMF06_VAL_ABCDEF")))
+                 (stop-mut-box (make-atomic-box #f))
+                 (mut-done (make-channel))
+                 (bad-ospath-box (make-atomic-box #f))
+                 (bad-getenv-box (make-atomic-box #f))
+                 (bad-pty-box (make-atomic-box #f)))
+             (define (bv-has-zero? bv)
+               (let ((n (bytevector-length bv)))
+                 (let lp ((i 0))
+                   (cond
+                    ((>= i n) #f)
+                    ((= (bytevector-u8-ref bv i) 0) #t)
+                    (else (lp (+ i 1)))))))
+             (define (cleanup-f06!)
+               (atomic-box-set! stop-mut-box #t))
+             (with-exception-handler
+               (lambda (ex)
+                 (cleanup-f06!)
+                 (raise-exception ex))
+               (lambda ()
+                 (spawn-fiber
+                  (lambda ()
+                    (let lp ((k 0))
+                      (unless (atomic-box-ref stop-mut-box)
+                        (bytevector-u8-set! shared-bv 5 (if (even? k) 0 95))
+                        (when (= (modulo k 256) 0)
+                          (perform-operation (sleep-operation 0.0002)))
+                        (lp (+ k 1))))
+                    (put-message mut-done 'done)))
+                 ;; 1. bytevector->os-path TOCTOU stress
+                 (let lp ((i 0))
+                   (when (< i 400)
+                     (with-exception-handler
+                       (lambda (ex)
+                         (unless (and (error? ex) (assertion-failure? ex))
+                           (atomic-box-set! bad-ospath-box (list 'unexpected-ex ex))))
+                       (lambda ()
+                         (let* ((p (bytevector->os-path shared-bv))
+                                (bs (os-path-bytes p)))
+                           (when (or (not (= (bytevector-length bs) 16))
+                                     (bv-has-zero? bs))
+                             (atomic-box-set! bad-ospath-box (list 'smuggled-nul bs)))))
+                       #:unwind? #t)
+                     (lp (+ i 1))))
+                 ;; 2. gm-getenv-bytes (gm_scm_to_c_bytes) TOCTOU stress against GMF06 poison canary
+                 (let lp ((i 0))
+                   (when (< i 400)
+                     (with-exception-handler
+                       (lambda (_ex) #f)
+                       (lambda ()
+                         (let ((v (gm-getenv-bytes shared-bv)))
+                           (when v
+                             (atomic-box-set! bad-getenv-box (list 'truncated-lookup v)))))
+                       #:unwind? #t)
+                     (lp (+ i 1))))
+                 ;; 3. pty-spawn coerce-pty-c-arg + gm_scm_to_c_bytes TOCTOU stress
+                 (let lp ((i 0))
+                   (when (< i 12)
+                     (with-exception-handler
+                       (lambda (ex)
+                         (unless (and (error? ex) (assertion-failure? ex))
+                           (atomic-box-set! bad-pty-box (list 'unexpected-ex ex))))
+                       (lambda ()
+                         (call-with-pty
+                          (list "sh" "-c" "printf '%s' \"$1\"" "sh" shared-bv)
+                          (lambda (p)
+                            (let* ((out (pty-read-all p))
+                                   (txt (and (ok? out) (trim-crlf (utf8->string-lossy (ok-value out))))))
+                              (pty-wait p)
+                              (unless (equal? txt "GMF06_VAL_ABCDEF")
+                                (atomic-box-set! bad-pty-box (list 'corrupt-arg txt)))))))
+                       #:unwind? #t)
+                     (lp (+ i 1))))
+                 (atomic-box-set! stop-mut-box #t)
+                 (get-message mut-done)
+                 (test-equal "bytevector->os-path zero NUL smuggling under concurrent mutation (F-06)"
+                             #f (atomic-box-ref bad-ospath-box))
+                 (test-equal "gm-getenv-bytes zero NUL truncation under concurrent mutation (F-06)"
+                             #f (atomic-box-ref bad-getenv-box))
+                 (test-equal "pty-spawn zero NUL truncation or unexpected error under mutation (F-06)"
+                             #f (atomic-box-ref bad-pty-box))
+
+                 ;; 4. pty-spawn #:env #f inherits via C environ snapshot; #:env '() clears env
+                 (call-with-pty
+                  '("sh" "-c" "printf '%s' \"$GM_F06_INHERIT\"")
+                  (lambda (p)
+                    (let* ((out (pty-read-all p))
+                           (txt (and (ok? out) (trim-crlf (utf8->string-lossy (ok-value out))))))
+                      (pty-wait p)
+                      (test-equal "pty-spawn #:env #f inherits env via C snapshot (F-06)"
+                                  "f06-ok-value" txt))))
+                 (call-with-pty
+                  '("sh" "-c" "printf '[%s]' \"$GM_F06_INHERIT\"")
+                  (lambda (p)
+                    (let* ((out (pty-read-all p))
+                           (txt (and (ok? out) (trim-crlf (utf8->string-lossy (ok-value out))))))
+                      (pty-wait p)
+                      (test-equal "pty-spawn #:env '() clears inherited env (F-06)"
+                                  "[]" txt)))
+                  #:env '())
+
+                 ;; 5. Concurrent pty-spawn #:env #f alongside gm-getenv-bytes + GC pressure
+                 (let ((env-err-box (make-atomic-box #f))
+                       (c1 (make-channel))
+                       (c2 (make-channel)))
+                   (spawn-fiber
+                    (lambda ()
+                      (let lp ((i 0))
+                        (when (< i 6)
+                          (call-with-pty
+                           '("sh" "-c" "printf '%s' \"$GM_F06_INHERIT\"")
+                           (lambda (p)
+                             (let* ((out (pty-read-all p))
+                                    (txt (and (ok? out) (trim-crlf (utf8->string-lossy (ok-value out))))))
+                               (pty-wait p)
+                               (unless (equal? txt "f06-ok-value")
+                                 (atomic-box-set! env-err-box (list 'pty-mismatch i txt))))))
+                          (lp (+ i 1))))
+                      (put-message c1 'done)))
+                   (spawn-fiber
+                    (lambda ()
+                      (let lp ((i 0))
+                        (when (< i 40)
+                          (let ((v (gm-getenv-bytes "GM_F06_INHERIT")))
+                            (unless (equal? v (string->utf8 "f06-ok-value"))
+                              (atomic-box-set! env-err-box (list 'getenv-mismatch i v))))
+                          (when (= (modulo i 10) 0)
+                            (make-bytevector 1024 0)
+                            (gc))
+                          (perform-operation (sleep-operation 0.001))
+                          (lp (+ i 1))))
+                      (put-message c2 'done)))
+                   (get-message c1)
+                   (get-message c2)
+                   (test-equal "concurrent pty-spawn #:env #f + gm-getenv-bytes + GC zero errors (F-06)"
+                               #f (atomic-box-ref env-err-box)))
+                 (cleanup-f06!))
+               #:unwind? #t))))
 
          ;;; --- Group 10: pool (all 6 core ops + io-sleep-us + lifecycle) ---
          (fibers-test-group "pool"
@@ -874,6 +2049,12 @@
                   (ok? (io-write-file pool f-slice "0123456789" #:start 2 #:count 4)))
                 (test-equal "io-read-file slice contents"
                             (string->utf8 "2345") (ok-value (io-read-file pool f-slice)))
+
+                (let ((f-imm (string-append tmp-dir "/f02-imm-out.txt")))
+                  (test-assert "io-write-file accepts .go immutable bytevector (F-02)"
+                    (ok? (io-write-file pool f-imm f02-go-ascii)))
+                  (test-equal "io-read-file matches .go immutable bytevector (F-02)"
+                              f02-go-ascii (ok-value (io-read-file pool f-imm))))
 
                 ;; Atomic write mode preservation (0755 and 0600) + 240-byte long basename
                 (io-write-file pool f-exec "v1")
@@ -915,6 +2096,22 @@
                            found
                            (not (os-path-utf8? found))))))
 
+                ;; F-04: io-readdir #:max-bytes bounds & append_nul_entry GM_EFBIG clamping
+                (let ((rdir (string-append tmp-dir "/f04-rdir")))
+                  (mkdir rdir)
+                  (test-assert "io-readdir rejects negative #:max-bytes (F-04)"
+                    (raises-assertion? (lambda () (io-readdir pool rdir #:max-bytes -1))))
+                  (test-equal "io-readdir #:max-bytes 0 on empty dir -> () (F-04)"
+                              '() (ok-value (io-readdir pool rdir #:max-bytes 0)))
+                  (io-write-file pool (string-append rdir "/alpha") "1")
+                  (io-write-file pool (string-append rdir "/beta") "2")
+                  (test-equal "io-readdir #:max-bytes 0 on non-empty dir -> GM_EFBIG (F-04)"
+                              GM_EFBIG (err-errno (io-readdir pool rdir #:max-bytes 0)))
+                  (test-equal "io-readdir exact #:max-bytes 11 succeeds (F-04)"
+                              2 (length (ok-value (io-readdir pool rdir #:max-bytes 11))))
+                  (test-equal "io-readdir #:max-bytes 10 -> GM_EFBIG (F-04)"
+                              GM_EFBIG (err-errno (io-readdir pool rdir #:max-bytes 10))))
+
                 ;; 5. io-fsync (path, open integer FD, bad FD -> GM_EBADF)
                 (test-assert "io-fsync path target" (ok? (io-fsync pool f-basic)))
                 (let ((fd (open-fdes f-basic O_RDONLY)))
@@ -942,8 +2139,99 @@
                          (> (string-length (kernel-error-message (err-error gai-err))) 0))))
 
                 ;; 7. io-sleep-us
-                (test-assert "io-sleep-us 1000us" (ok? (io-sleep-us pool 1000)))))
+                (test-assert "io-sleep-us 1000us" (ok? (io-sleep-us pool 1000)))
+
+                ;; 8. F-10: Non-blocking FIFO refusal & fast pool teardown
+                (let ((fifo-path (string-append tmp-dir "/f10.fifo")))
+                  (mknod fifo-path 'fifo #o600 0)
+                  (test-equal "io-read-file on FIFO returns GM_EINVAL without blocking (F-10)"
+                              GM_EINVAL (err-errno (io-read-file pool fifo-path)))
+                  (test-equal "io-write-file on unread FIFO returns GM_EINVAL without blocking (F-10)"
+                              GM_EINVAL (err-errno (io-write-file pool fifo-path "x")))
+                  (let ((rfd (open-fdes fifo-path (logior O_RDONLY O_NONBLOCK))))
+                    (with-exception-handler
+                      (lambda (ex)
+                        (false-if-exception (close-fdes rfd))
+                        (raise-exception ex))
+                      (lambda ()
+                        (let ((r (io-write-file pool fifo-path "x")))
+                          (close-fdes rfd)
+                          (test-equal "io-write-file on reader-attached FIFO returns GM_EINVAL (F-10)"
+                                      GM_EINVAL (err-errno r))))
+                      #:unwind? #t))
+                  (test-equal "io-fsync on FIFO returns GM_EINVAL without blocking (F-10)"
+                              GM_EINVAL (err-errno (io-fsync pool fifo-path)))
+                  (test-equal "io-read-file on directory returns EISDIR (F-10)"
+                              EISDIR (err-errno (io-read-file pool tmp-dir)))
+                  (test-equal "io-read-file on /dev/null returns #vu8() (F-10)"
+                              #vu8() (ok-value (io-read-file pool "/dev/null"))))))
             #:threads 4)
+
+           ;; F-10: Dedicated FIFO pool stops promptly without pthread_join hang
+           (let* ((fifo-path2 (string-append tmp-dir "/f10-stop.fifo"))
+                  (fpool (ok-value (start-io-pool #:threads 2))))
+             (mknod fifo-path2 'fifo #o600 0)
+             (test-equal "dedicated pool io-read-file FIFO -> GM_EINVAL (F-10)"
+                         GM_EINVAL (err-errno (io-read-file fpool fifo-path2)))
+             (let* ((t0 (monotonic-ns))
+                    (sr (stop-io-pool! fpool #:drain? #t))
+                    (dt-ms (/ (- (monotonic-ns) t0) 1000000.0)))
+               (test-assert "stop-io-pool! after FIFO op succeeds promptly (F-10)"
+                 (and (ok? sr) (< dt-ms 250.0)))))
+
+           ;; F-11 / F-12 / F-13: Empty bv write, portable strerror_r, randomized atomic tempfiles, & closed stdio
+           (test-assert "gm-errno->string positive EINVAL non-empty (F-12)"
+             (> (string-length (gm-errno->string GM_EINVAL)) 0))
+           (test-assert "gm-errno->string negative -EINVAL non-empty (F-12)"
+             (> (string-length (gm-errno->string (- GM_EINVAL))) 0))
+           (test-assert "gm-errno->string 0 non-empty (F-12)"
+             (> (string-length (gm-errno->string 0)) 0))
+           (test-assert "gm-errno->string INT_MIN non-empty without UB (F-12)"
+             (> (string-length (gm-errno->string (- (expt 2 31)))) 0))
+           (with-io-pool
+            (lambda (apool)
+              (let ((adir (string-append tmp-dir "/f12-atomic"))
+                    (af (string-append tmp-dir "/f12-atomic/target.txt"))
+                    (empty-f (string-append tmp-dir "/f12-atomic/empty.txt")))
+                (mkdir adir)
+                ;; Plant legacy predictable tempfiles to verify randomized naming avoids collision
+                (call-with-output-file
+                    (format #f "~a/.gm.tmp.~a.1" adir (getpid))
+                  (lambda (p) (display "stale" p)))
+                (call-with-output-file
+                    (format #f "~a/.gm.tmp.~a.2" adir (getpid))
+                  (lambda (p) (display "stale" p)))
+                (test-assert "io-write-file empty bv slice succeeds under UBSan (F-11)"
+                  (ok? (io-write-file apool empty-f (make-bytevector 0) #:start 0 #:count 0)))
+                (test-assert "io-write-file #:atomic? #t succeeds alongside stale predictable tempfiles (F-12)"
+                  (ok? (io-write-file apool af "atomic-f12-ok" #:atomic? #t)))
+                (test-equal "io-read-file matches atomic write payload (F-12)"
+                            (string->utf8 "atomic-f12-ok")
+                            (ok-value (io-read-file apool af)))))
+            #:threads 2)
+
+           (let ((stdio-expr
+                  "(begin
+                     (use-modules (guixmacs kernel raw))
+                     (let ((f0 (false-if-exception (fcntl 0 F_GETFD)))
+                           (f1 (false-if-exception (fcntl 1 F_GETFD)))
+                           (f2 (false-if-exception (fcntl 2 F_GETFD)))
+                           (ev (gm-eventfd-create 0))
+                           (tm (gm-timerfd-create)))
+                       (let ((ok? (and f0 f1 f2 (>= ev 3) (>= tm 3))))
+                         (when (>= ev 0) (gm-fd-close! ev))
+                         (when (>= tm 0) (gm-fd-close! tm))
+                         (exit (if ok? 0 42)))))"))
+             (call-with-pty
+              (list "sh" "-c"
+                    "exec \"$1\" --eval \"$2\" 0<&- 1>&- 2>&-"
+                    "sh" (readlink "/proc/self/exe") stdio-expr)
+              (lambda (p)
+                (let ((st (pty-wait p #:timeout-ms 5000)))
+                  (test-assert "closed FDs 0..2 sanitized to /dev/null and kernel FDs >= 3 (F-13)"
+                    (and (ok? st)
+                         (eq? (pty-status-state (ok-value st)) 'exited)
+                         (= (pty-status-code (ok-value st)) 0)))))))
 
            ;; Pool lifecycle: drain in-flight job, idempotent double-stop, post-stop GM_ECANCELED
            (let ((pool2 (ok-value (start-io-pool #:threads 2))))
@@ -958,12 +2246,424 @@
                  (ok? (get-message res-ch))))
              (test-assert "second stop-io-pool! idempotent ok" (ok? (stop-io-pool! pool2)))
              (test-equal "post-stop request returns GM_ECANCELED"
-                         GM_ECANCELED (err-errno (io-stat pool2 tmp-dir))))))))
-     #:hz 100 #:parallelism 2 #:drain? #t)
+                         GM_ECANCELED (err-errno (io-stat pool2 tmp-dir))))
+
+           ;; F-01: Guardian resurrection vs concurrent async pool_finalizer race
+           (let ((g (make-guardian))
+                 (seen-pools-box (make-atomic-box 0))
+                 (pool-race-err-box (make-atomic-box #f)))
+             (define (atomic-inc! box)
+               (let lp ()
+                 (let ((old (atomic-box-ref box)))
+                   (unless (eqv? (atomic-box-compare-and-swap! box old (+ old 1)) old)
+                     (lp)))))
+             (define (alloc-guarded-pools! count)
+               (let lp ((i 0))
+                 (when (< i count)
+                   (let ((raw (gm-pool-create 1)))
+                     (when (gm-pool? raw)
+                       (gm-pool-submit-sleep-us! raw 100)
+                       (g (cons 'pool raw))))
+                   (lp (+ i 1))))
+               #f)
+             (define (drain-pool-guardian!)
+               (let lp ()
+                 (let ((item (g)))
+                   (when item
+                     (with-exception-handler
+                       (lambda (ex) (atomic-box-set! pool-race-err-box ex))
+                       (lambda ()
+                         (let ((raw (cdr item)))
+                           (false-if-exception (gm-pool-poll! raw))
+                           (gm-pool-begin-shutdown! raw #t)
+                           (false-if-exception (gm-pool-submit-stat! raw tmp-dir #t))
+                           (false-if-exception (gm-pool-submit-sleep-us! raw 10))
+                           (gm-pool-destroy! raw)
+                           (atomic-inc! seen-pools-box)))
+                       #:unwind? #t)
+                     (lp)))))
+             (alloc-guarded-pools! 6)
+             (scrub-vm-stack 256)
+             (let ((w1 (make-channel))
+                   (w2 (make-channel)))
+               (spawn-fiber
+                (lambda ()
+                  (let lp ((k 0))
+                    (when (and (< k 50) (< (atomic-box-ref seen-pools-box) 6))
+                      (make-bytevector 1024 0)
+                      (gc)
+                      (drain-pool-guardian!)
+                      (perform-operation (sleep-operation 0.005))
+                      (lp (+ k 1))))
+                  (put-message w1 'done)))
+               (spawn-fiber
+                (lambda ()
+                  (let lp ((k 0))
+                    (when (and (< k 50) (< (atomic-box-ref seen-pools-box) 6))
+                      (drain-pool-guardian!)
+                      (perform-operation (sleep-operation 0.003))
+                      (lp (+ k 1))))
+                  (put-message w2 'done)))
+               (get-message w1)
+               (get-message w2))
+             (scrub-vm-stack 256)
+             (gc)
+             (perform-operation (sleep-operation 0.010))
+             (test-equal "guardian vs pool_finalizer concurrency zero errors (F-01)"
+                         #f (atomic-box-ref pool-race-err-box))
+             (test-equal "guardian resurrected all raw <gm-pool> instances (F-01)"
+                         6 (atomic-box-ref seen-pools-box)))
+
+           ;; F-03: <gm-pool> opaque handle forgery, in-place tampering, & job-alloc unwind
+           (let* ((raw (gm-pool-create 1))
+                  (vt (struct-vtable raw))
+                  (real-tok (struct-ref/unboxed raw 0))
+                  (forged-dead (make-struct/no-tail vt #xdeadbeef))
+                  (forged-zero (make-struct/no-tail vt 0)))
+             (test-assert "gm-pool-notify-fd rejects forged #xdeadbeef handle (F-03)"
+               (raises-wrong-type-arg? (lambda () (gm-pool-notify-fd forged-dead))))
+             (test-assert "gm-pool-submit-stat! rejects forged #xdeadbeef handle (F-03)"
+               (raises-wrong-type-arg?
+                (lambda () (gm-pool-submit-stat! forged-dead tmp-dir #t))))
+             (test-assert "gm-pool-poll! rejects forged #xdeadbeef handle (F-03)"
+               (raises-wrong-type-arg? (lambda () (gm-pool-poll! forged-dead))))
+             (test-assert "gm-pool-destroy! rejects forged #xdeadbeef handle (F-03)"
+               (raises-wrong-type-arg? (lambda () (gm-pool-destroy! forged-dead))))
+             (test-equal "gm-pool-begin-shutdown! treats zeroed handle as finalized #f (F-03)"
+                         #f (gm-pool-begin-shutdown! forged-zero #t))
+             (struct-set!/unboxed raw 0 #x87654321)
+             (test-assert "gm-pool-submit-sleep-us! rejects in-place tampered slot 0 (F-03)"
+               (raises-wrong-type-arg? (lambda () (gm-pool-submit-sleep-us! raw 10))))
+             (struct-set!/unboxed raw 0 real-tok)
+             (test-equal "restored <gm-pool> destroys cleanly (F-03)"
+                         0 (gm-pool-destroy! raw))
+             (scrub-vm-stack 256)
+             (gc)
+             (perform-operation (sleep-operation 0.010))
+             (test-assert "forged <gm-pool> handles finalized without crash (F-03)"
+               #t))
+
+           ;; F-01-R4: gm-pool-dup-notify-fd validation, flags, and lifecycle isolation
+           (let* ((raw (gm-pool-create 1))
+                  (nfd (gm-pool-notify-fd raw))
+                  (dfd (gm-pool-dup-notify-fd raw))
+                  (vt (struct-vtable raw))
+                  (forged (make-struct/no-tail vt #xdeadbeef)))
+             (test-assert "gm-pool-dup-notify-fd returns valid distinct fd (F-01-R4)"
+               (and (>= dfd 0) (not (= dfd nfd))))
+             (test-assert "gm-pool-dup-notify-fd preserves O_NONBLOCK (F-01-R4)"
+               (not (zero? (logand (fcntl dfd F_GETFL) O_NONBLOCK))))
+             (test-assert "gm-pool-dup-notify-fd sets FD_CLOEXEC (F-01-R4)"
+               (not (zero? (logand (fcntl dfd F_GETFD) FD_CLOEXEC))))
+             (test-assert "gm-pool-dup-notify-fd rejects forged handle (F-01-R4)"
+               (raises-wrong-type-arg? (lambda () (gm-pool-dup-notify-fd forged))))
+             (test-assert "close-fd! on duplicated notify_fd succeeds while pool live (F-01-R4)"
+               (ok? (close-fd! dfd)))
+             (test-equal "gm-pool-destroy! after closing dup_fd succeeds (F-01-R4)"
+                         0 (gm-pool-destroy! raw))
+             (test-assert "gm-pool-dup-notify-fd throws after gm-pool-destroy! (F-01-R4)"
+               (raises-any? (lambda () (gm-pool-dup-notify-fd raw))))
+             (scrub-vm-stack 256)
+             (gc)
+             (perform-operation (sleep-operation 0.010))
+             (test-assert "forged <gm-pool> handle in F-01-R4 finalized without crash"
+               #t))
+
+           ;; F-01-R4: Unstopped <io-pool> dropped inside an active run-fibers session
+           ;; breaks Fibers fdes-finalizers root cycle, runs close-fdes (INV-F2), and closes both eventfds
+           (let ((live-fin-box (make-atomic-box #f))
+                 (live-c-nfd-box (make-atomic-box -1))
+                 (live-s-nfd-box (make-atomic-box -1))
+                 (pool-raw (@@ (guixmacs kernel pool) io-pool-raw))
+                 (pool-notify-mfd (@@ (guixmacs kernel pool) io-pool-notify-mfd)))
+             (define (alloc-unstopped-live-pool!)
+               (let* ((p (ok-value (start-io-pool #:threads 1)))
+                      (c-nfd (gm-pool-notify-fd (pool-raw p)))
+                      (s-nfd (managed-fd-fd (pool-notify-mfd p))))
+                 (atomic-box-set! live-c-nfd-box c-nfd)
+                 (atomic-box-set! live-s-nfd-box s-nfd)
+                 (add-fdes-finalizer!
+                  s-nfd
+                  (lambda (_fd) (atomic-box-set! live-fin-box #t)))
+                 (io-sleep-us p 500)
+                 #f))
+             (alloc-unstopped-live-pool!)
+             (scrub-vm-stack 256)
+             (let ((c-nfd (atomic-box-ref live-c-nfd-box))
+                   (s-nfd (atomic-box-ref live-s-nfd-box)))
+               (let wait-live-gc ((k 0))
+                 (let ((cur-evfds (open-eventfds)))
+                   (when (and (< k 60)
+                              (or (not (atomic-box-ref live-fin-box))
+                                  (memv c-nfd cur-evfds)
+                                  (memv s-nfd cur-evfds)))
+                     (make-bytevector 1024 0)
+                     (gc)
+                     (perform-operation (sleep-operation 0.010))
+                     (wait-live-gc (+ k 1)))))
+               (test-assert "in-session unstopped <io-pool> GC runs fdes-finalizer (F-01-R4 / INV-F2)"
+                 (eq? (atomic-box-ref live-fin-box) #t))
+               (test-assert "in-session unstopped <io-pool> GC closes both C and Scheme eventfds (F-01-R4)"
+                 (let ((cur-evfds (open-eventfds)))
+                   (and (not (memv c-nfd cur-evfds))
+                        (not (memv s-nfd cur-evfds)))))))))))
+     #:hz 100 #:parallelism 2 #:drain? #t))
+    (setenv "GMF06" #f)
+    (setenv "GM_F06_INHERIT" #f)
     (system* "rm" "-rf" tmp-dir))
   #:unwind? #t)
 
-(define fail-count (test-runner-fail-count main-runner))
-(define xpass-count (test-runner-xpass-count main-runner))
-(test-end "guixmacs-kernel")
-(exit (if (and (= fail-count 0) (= xpass-count 0)) 0 1))
+;;; --- Group 11: unstopped <io-pool> GC INV-F2 parity & pthread reclamation (F-01-R4 / F-10) ---
+(test-begin "pool-gc-inv-f2")
+(let ((notify-fin-box (make-atomic-box #f))
+      (c-nfd-box (make-atomic-box -1))
+      (s-nfd-box (make-atomic-box -1))
+      (peak-threads-box (make-atomic-box 0))
+      (pool-raw (@@ (guixmacs kernel pool) io-pool-raw))
+      (pool-notify-mfd (@@ (guixmacs kernel pool) io-pool-notify-mfd)))
+  (define (count-process-threads)
+    (let ((d (opendir "/proc/self/task"))
+          (cnt 0))
+      (let lp ()
+        (let ((ent (readdir d)))
+          (unless (eof-object? ent)
+            (unless (or (string=? ent ".") (string=? ent ".."))
+              (set! cnt (+ cnt 1)))
+            (lp))))
+      (closedir d)
+      cnt))
+  (let ((baseline-threads (count-process-threads)))
+    (define (run-abandoned-io-pool!)
+      (run-fibers
+       (lambda ()
+         (let* ((p (ok-value (start-io-pool #:threads 4)))
+                (c-nfd (gm-pool-notify-fd (pool-raw p)))
+                (s-nfd (managed-fd-fd (pool-notify-mfd p))))
+           (atomic-box-set! c-nfd-box c-nfd)
+           (atomic-box-set! s-nfd-box s-nfd)
+           (add-fdes-finalizer!
+            s-nfd
+            (lambda (_fd) (atomic-box-set! notify-fin-box #t)))
+           ;; Run one pool request so Fibers registers s-nfd in scheduler-fd-waiters,
+           ;; then return from run-fibers (#:drain? #f) WITHOUT stop-io-pool!.
+           (io-sleep-us p 1000)
+           (atomic-box-set! peak-threads-box (count-process-threads))
+           #f))
+       #:hz 100 #:parallelism 1 #:drain? #f)
+      #f)
+    (run-abandoned-io-pool!)
+    (scrub-vm-stack 256)
+    (let ((c-nfd (atomic-box-ref c-nfd-box))
+          (s-nfd (atomic-box-ref s-nfd-box)))
+      (test-assert "abandoned <io-pool> allocated distinct C and Scheme eventfds (F-01-R4)"
+        (and (>= c-nfd 0) (>= s-nfd 0) (not (= c-nfd s-nfd))))
+      (test-assert "abandoned <io-pool> spawned 4 worker pthreads (F-10)"
+        (>= (atomic-box-ref peak-threads-box) (+ baseline-threads 4)))
+      (let wait-pool-gc ((k 0))
+        (let ((cur-evfds (open-eventfds))
+              (cur-threads (count-process-threads)))
+          (when (and (< k 60)
+                     (or (not (atomic-box-ref notify-fin-box))
+                         (memv c-nfd cur-evfds)
+                         (memv s-nfd cur-evfds)
+                         (> cur-threads baseline-threads)))
+            (make-bytevector 1024 0)
+            (gc)
+            (usleep 10000)
+            (wait-pool-gc (+ k 1)))))
+      (test-assert "GC of unstopped <io-pool> runs fdes-finalizer on notify-mfd (F-01-R4 / INV-F2)"
+        (eq? (atomic-box-ref notify-fin-box) #t))
+      (test-assert "GC of unstopped <io-pool> closed both Scheme and C eventfds (F-01-R4)"
+        (let ((cur-evfds (open-eventfds)))
+          (and (not (memv c-nfd cur-evfds))
+               (not (memv s-nfd cur-evfds)))))
+      (test-assert "GC of unstopped <io-pool> joined all 4 C worker pthreads (F-10)"
+        (<= (count-process-threads) baseline-threads)))))
+(test-end "pool-gc-inv-f2")
+
+;;; ============================================================================
+;;; Group: (guixmacs util) shared foundation helpers
+;;; ============================================================================
+(test-begin "util")
+
+;; 1. Predicates, assertions & slice validation
+(test-assert "exact-nonneg-int?"
+  (and (exact-nonneg-int? 0) (exact-nonneg-int? 42)
+       (not (exact-nonneg-int? -1)) (not (exact-nonneg-int? 1.0))
+       (not (exact-nonneg-int? "0"))))
+(test-assert "exact-pos-int?"
+  (and (exact-pos-int? 1) (not (exact-pos-int? 0)) (not (exact-pos-int? -2))))
+(test-assert "exact-int-in-range?"
+  (and (exact-int-in-range? 5 1 10) (exact-int-in-range? 1 1 10)
+       (exact-int-in-range? 10 1 10) (not (exact-int-in-range? 0 1 10))
+       (not (exact-int-in-range? 11 1 10))))
+(test-assert "assert-exact-int-range rejects out of range"
+  (raises-assertion? (lambda () (assert-exact-int-range 't "n" 11 1 10))))
+(test-assert "nul-free-string? rejects NUL and non-string"
+  (and (nul-free-string? "ok")
+       (not (nul-free-string? (string #\a #\nul #\b)))
+       (not (nul-free-string? 'sym))))
+(test-assert "assert-nul-free-string rejects NUL"
+  (raises-assertion? (lambda () (assert-nul-free-string 't "s" (string #\a #\nul)))))
+(test-assert "symbol-alist?"
+  (and (symbol-alist? '()) (symbol-alist? '((a . 1) (b . 2)))
+       (not (symbol-alist? '(("a" . 1))))
+       (not (symbol-alist? '((a . 1) . tail)))))
+(test-equal "validate-bv-slice re-exported from util"
+  3 (validate-bv-slice 't #vu8(1 2 3 4 5) 2 #f))
+(test-assert "validate-bv-slice rejects overflow"
+  (raises-assertion? (lambda () (validate-bv-slice 't #vu8(1 2 3) 2 5))))
+
+;; 2. Pure ASCII case-insensitive string ops & truncation
+(test-equal "ascii-downcase" #\a (ascii-downcase #\A))
+(test-equal "ascii-downcase leaves non-uppercase" #\z (ascii-downcase #\z))
+(test-assert "ascii-contains-ci?"
+  (and (ascii-contains-ci? "HelloWorld" "world")
+       (ascii-contains-ci? "abc" "")
+       (not (ascii-contains-ci? "ab" "abc"))))
+(test-assert "ascii-prefix-ci?"
+  (and (ascii-prefix-ci? "GUIX" "guixmacs")
+       (not (ascii-prefix-ci? "guixmacs" "guix"))))
+(test-assert "ascii-ci=?"
+  (and (ascii-ci=? "FooBar" "foobar")
+       (not (ascii-ci=? "foo" "foobar"))))
+(test-equal "truncate-string short" "abc" (truncate-string "abc" 5))
+(test-equal "truncate-string long" "abc..." (truncate-string "abcdef" 3))
+(test-equal "truncate-string custom suffix" "ab!" (truncate-string "abcd" 2 "!"))
+
+;; 3. Module-name validation, path mapping & locked user-module resolution
+(test-assert "symbol-list-nonempty? allows traversal symbol for inspect error contract"
+  (symbol-list-nonempty? '(.. escape)))
+(test-assert "valid-module-name? rejects traversal, slash, empty, NUL"
+  (and (valid-module-name? '(guixmacs util))
+       (not (valid-module-name? '(.. escape)))
+       (not (valid-module-name? (list (string->symbol ".") 'foo)))
+       (not (valid-module-name? (list (string->symbol "a/b") 'c)))
+       (not (valid-module-name? (list (string->symbol (string #\a #\nul)))))
+       (not (valid-module-name? '()))))
+(test-equal "module-name->rel-path valid"
+  "guixmacs/util.scm" (module-name->rel-path '(guixmacs util)))
+(test-equal "module-name->rel-path rejects traversal"
+  #f (module-name->rel-path '(.. escape)))
+(let ((m1 (resolve-user-module! '(gmtest-util-mod alpha)))
+      (m2 (resolve-user-module! '(gmtest-util-mod alpha))))
+  (test-assert "resolve-user-module! returns identical initialized module"
+    (and (eq? m1 m2)
+         (pair? (module-uses m1)))))
+
+;; 4. Wire-escaped string byte bounding
+(test-equal "char-wire-bytes control vs ascii vs utf8"
+  '(2 2 6 1 2 3 4)
+  (map char-wire-bytes
+       (list #\" #\newline #\x01 #\a (integer->char #x00e9)
+             (integer->char #x2603) (integer->char #x1f600))))
+(call-with-values (lambda () (bound-wire-string/used "abcdef" 4))
+  (lambda (s used)
+    (test-equal "bound-wire-string/used default reserve-suffix?=#f" "abcd..." s)
+    (test-equal "bound-wire-string/used counts quotes + suffix" 9 used)))
+(call-with-values
+  (lambda () (bound-wire-string/used "abcdef" 5 #:reserve-suffix? #t))
+  (lambda (s used)
+    (test-equal "bound-wire-string/used reserve-suffix?=#t" "ab..." s)
+    (test-equal "bound-wire-string/used reserve-suffix?=#t used" 7 used)))
+(test-equal "bound-wire-string non-string fallback #f"
+  #f (bound-wire-string #f 10 #:non-string-fallback #f))
+(test-equal "bound-wire-string non-string fallback default"
+  "" (bound-wire-string #f 10))
+
+;; 5. Bignum- & cycle-safe value representation
+(test-assert "huge-number-repr detects >1024-bit integer"
+  (string-prefix? "#<bignum " (huge-number-repr (ash 1 2000))))
+(test-equal "huge-number-repr detects big rational"
+  "#<big-rational>" (huge-number-repr (/ (ash 1 2000) 3)))
+(test-equal "huge-number-repr returns #f for normal numbers"
+  '(#f #f) (list (huge-number-repr 42) (huge-number-repr (make-rectangular 1 2))))
+(test-assert "safe-value-repr default preserves bytevector syntax"
+  (string-prefix? "#vu8(" (safe-value-repr (make-bytevector 40 7))))
+(test-assert "safe-value-repr summarize-bytevectors? summarizes large bytevector"
+  (string-contains (safe-value-repr (make-bytevector 40 7)
+                                    #:summarize-bytevectors? #t)
+                   "#vu8(40 bytes)"))
+(test-assert "safe-value-repr truncates long strings when max-string-chars set"
+  (string-contains (safe-value-repr (make-string 500 #\x)
+                                    #:max-width 40
+                                    #:max-string-chars 20
+                                    #:truncate-output? #t)
+                   "..."))
+
+;; 6. Bounded bytevector concatenation & TOCTOU-hardened regular-file reader
+(test-equal "concat-bytevectors joins forward list"
+  #vu8(1 2 3 4 5) (concat-bytevectors (list #vu8(1 2) #vu8() #vu8(3 4 5))))
+(test-equal "concat-bytevectors-rev joins reversed chunks"
+  #vu8(1 2 3 4) (concat-bytevectors-rev (list #vu8(3 4) #vu8(1 2)) 4))
+(let* ((tmp (format #f "/tmp/gm-util-test-~a-~a" (getpid) (monotonic-ns)))
+       (f-ok (string-append tmp "/ok.txt"))
+       (f-big (string-append tmp "/big.txt")))
+  (mkdir tmp #o700)
+  (call-with-output-file f-ok (lambda (p) (display "hello\n" p)))
+  (call-with-output-file f-big (lambda (p) (display (make-string 100 #\a) p)))
+  (let ((r-ok (read-regular-file-utf8 'util-test f-ok 64))
+        (r-big (read-regular-file-utf8 'util-test f-big 16))
+        (r-dir (read-regular-file-utf8 'util-test tmp 64)))
+    (test-equal "read-regular-file-utf8 reads valid UTF-8" "hello\n" (ok-value r-ok))
+    (test-assert "read-regular-file-utf8 rejects oversize with GM_EFBIG"
+      (and (err? r-big) (= (kernel-error-errno (err-error r-big)) GM_EFBIG)))
+    (test-assert "read-regular-file-utf8 rejects directory with GM_EINVAL"
+      (and (err? r-dir) (= (kernel-error-errno (err-error r-dir)) GM_EINVAL))))
+  (false-if-exception (delete-file f-ok))
+  (false-if-exception (delete-file f-big))
+  (false-if-exception (rmdir tmp)))
+
+;; 7. Concurrency, scoped cleanup, guardian pump & source locs
+(test-assert "require-fibers-scheduler rejects outside Fibers"
+  (raises-assertion? (lambda () (require-fibers-scheduler 'util-test))))
+(let ((b (make-atomic-box 0)))
+  (test-equal "atomic-next-id! increments monotonically"
+    '(1 2 3) (list (atomic-next-id! b) (atomic-next-id! b) (atomic-next-id! b))))
+(let ((closed 0))
+  (test-equal "call-with-managed-resource closes once on normal return"
+    99 (call-with-managed-resource (lambda () (ok 99))
+                                   (lambda (_x) (set! closed (+ closed 1)))
+                                   (lambda (x) x)))
+  (test-equal "call-with-managed-resource closed count normal" 1 closed)
+  (test-assert "call-with-managed-resource closes once on exception"
+    (raises-any?
+     (lambda ()
+       (call-with-managed-resource (lambda () (ok 1))
+                                   (lambda (_x) (set! closed (+ closed 1)))
+                                   (lambda (_x) (error "boom"))))))
+  (test-equal "call-with-managed-resource closed count after unwind" 2 closed))
+(let* ((queue (list 'a 'b))
+       (seen '())
+       (state-box (make-atomic-box 'idle))
+       (pump! #f))
+  (set! pump!
+        (make-guardian-pump
+         (lambda ()
+           (if (null? queue)
+               #f
+               (let ((x (car queue)))
+                 (set! queue (cdr queue))
+                 x)))
+         (lambda (item)
+           (set! seen (cons item seen))
+           ;; Trigger re-entrant pump while 'pumping -> transitions to 'again.
+           (when (eq? item 'a)
+             (set! queue (append queue (list 'c)))
+             (pump!)))
+         state-box))
+  (pump!)
+  (test-equal "make-guardian-pump drains re-entrant items and returns to idle"
+    '(a b c) (reverse seen))
+  (test-equal "make-guardian-pump state returns to idle"
+    'idle (atomic-box-ref state-box)))
+(call-with-values (lambda () (extract-guile-source-loc '(0 "foo.scm" 9 . 4)))
+  (lambda (f l c)
+    (test-equal "extract-guile-source-loc pair tuple" '("foo.scm" 10 4) (list f l c))))
+(call-with-values (lambda () (extract-guile-source-loc #("bar.scm" 0 2)))
+  (lambda (f l c)
+    (test-equal "extract-guile-source-loc vector tuple" '("bar.scm" 1 2) (list f l c))))
+
+(test-end "util")
+
+(finish-test-suite! "guixmacs-kernel")
