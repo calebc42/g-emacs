@@ -635,6 +635,53 @@
       (raises-any? (lambda () (eval '(define-wire-schema s3 -1 (a (x #t 0))) cmod))))))
 
 ;;; ============================================================================
+;;; Group 4b: Unicode Width & UAX #29 C11 Primitives (G3/G4/G5)
+;;; ============================================================================
+
+(test-group "unicode-width-and-uax29-primitives"
+  (test-equal "ASCII printable width 1" 1 (gm-unicode-char-width #\A))
+  (test-equal "C0/C1 controls width 0"
+              '(0 0 0 0 0)
+              (map gm-unicode-char-width '(#x0000 #x0007 #x001B #x007F #x0085)))
+  (test-equal "combining/format marks missing before G4 now width 0"
+              '(0 0 0 0 0 0 0 0 0 0 0 0)
+              (map gm-unicode-char-width
+                   '(#x00AD ; soft hyphen
+                     #x0591 ; Hebrew accent etnahta
+                     #x05BD ; Hebrew point meteg
+                     #x064B ; Arabic fathatan
+                     #x065F ; Arabic wavy hamza below
+                     #x0901 ; Devanagari candrabindu (Mn)
+                     #x093C ; Devanagari nukta (Mn)
+                     #x094D ; Devanagari virama (Mn)
+                     #x1161 ; Hangul jungseong A (V)
+                     #x11A8 ; Hangul jongseong kiyeok (T)
+                     #x2060 ; word joiner
+                     #xFEFF))) ; BOM
+  (test-equal "Devanagari spacing marks (Mc) width 1"
+              '(1 1)
+              (map gm-unicode-char-width '(#x0903 #x093F)))
+  (test-equal "CJK/Hangul-L/Emoji width 2"
+              '(2 2 2 2)
+              (map gm-unicode-char-width '(#x1100 #x6F22 #xAC00 #x1F980)))
+  (test-equal "ZWJ family emoji measures as 2 cells"
+              '(5 . 2)
+              (gm-string-measure-graphemes "👨\u200D👩\u200D👧" 0 #f))
+  (test-equal "flag pair measures as 2 cells, double flags as 4"
+              '(4 . 4)
+              (gm-string-measure-graphemes "🇺🇸🇯🇵" 0 #f))
+  (test-equal "skin-tone emoji measures as 2 cells"
+              '(2 . 2)
+              (gm-string-measure-graphemes "👋🏻" 0 #f))
+  (test-equal "VS16 heart is 2 cells, VS15 heart is 1 cell"
+              '(2 1)
+              (list (cdr (gm-string-measure-graphemes "\u2764\uFE0F" 0 #f))
+                    (cdr (gm-string-measure-graphemes "\u2764\uFE0E" 0 #f))))
+  (test-equal "default breaks after space, hyphen, ZWSP (not NBSP or WJ)"
+              '(8 16 17)
+              (gm-string-default-breaks "foo\u00A0bar-baz\u2060qux \u200B!")))
+
+;;; ============================================================================
 ;;; Phase B: Fibers Scheduler Tests (Groups 5-10)
 ;;; ============================================================================
 

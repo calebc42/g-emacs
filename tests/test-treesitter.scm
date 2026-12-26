@@ -642,4 +642,183 @@
   (ts-parser-free! p))
 
 (test-end "h3-treesitter-scheme-adversarial")
+
+;;; ============================================================================
+;;; 8. Finding P1 — Windowed >64-Chunk Feed, C-05 Mid-Window Safety & 64 MiB Gates
+;;; ============================================================================
+
+(test-begin "p1-windowed-64mib-feed")
+
+;; 8a. Multi-window (> 64 chunks, ~200 chunks) full & incremental parse parity at BOF, middle, EOF
+(let* ((line "(define (fn-sample x) (let ((y (+ x 1))) (+ y (* x 2))))\n")
+       (r0 (string->rope (apply string-append (make-list 3600 line))))
+       (idx0 (rope-chunk-index r0))
+       (parser (make-ts-parser scheme-lang))
+       (t0 (result-unwrap! (ts-parse-rope parser r0 #:slice-budget-us 1500))))
+  (test-assert "P1 multi-window fixture has > 150 chunks (> 2 rolling windows)"
+    (> (vector-length (car idx0)) 150))
+  (test-assert "P1 multi-window initial parse has zero syntax errors"
+    (not (ts-node-has-error? (ts-tree-root-node t0))))
+  (let loop ((edits (list (list 12 13 "Z")                                     ; BOF (window 0)
+                          (list (quotient (rope-byte-length r0) 2)
+                                (quotient (rope-byte-length r0) 2)
+                                " ")                                           ; Middle (window 1/2)
+                          (list (- (rope-byte-length r0) 10)
+                                (- (rope-byte-length r0) 9)
+                                "9")))                                         ; EOF (last window)
+             (r r0)
+             (tr t0))
+    (if (null? edits)
+        (let ((fresh (result-unwrap! (ts-parse-rope parser r #:slice-budget-us 1500))))
+          (test-equal "P1 multi-window incremental parse matches fresh parse across BOF/mid/EOF"
+            (ts-node-sexp (ts-tree-root-node fresh))
+            (ts-node-sexp (ts-tree-root-node tr)))
+          (ts-tree-free! fresh)
+          (ts-tree-free! tr))
+        (let* ((e (car edits))
+               (s (car e))
+               (end (cadr e))
+               (ins (caddr e)))
+          (call-with-values (lambda () (rope-replace/delta r s end ins))
+            (lambda (r-next delta)
+              (ts-tree-apply-delta! tr delta)
+              (let ((tr-next (result-unwrap!
+                              (ts-parse-rope parser r-next
+                                             #:old-tree tr
+                                             #:slice-budget-us 1500))))
+                (ts-tree-free! tr)
+                (loop (cdr edits) r-next tr-next)))))))
+  (ts-parser-free! parser))
+
+;; 8b. C-05 mid-array (> 64 chunks) corruption during lazy window refill raises cleanly & resets parser
+(let* ((line "(define (f x) (+ x 1))\n")
+       (r100 (string->rope (apply string-append (make-list 4500 line))))
+       (idx (rope-chunk-index r100))
+       (chunks (car idx))
+       (ends (cdr idx))
+       (k (vector-length chunks))
+       (total (rope-byte-length r100))
+       (raw-p (gm-ts-parser-new)))
+  (gm-ts-parser-set-language! raw-p (ts-language-id scheme-lang))
+  (test-assert "P1 C-05 mid-window fixture has > 85 chunks" (> k 85))
+  ;; Corrupt chunk element at index 80 (inside second rolling window)
+  ;; Drive cooperative 1.5 ms slices until Tree-sitter reaches chunk 80.
+  (let ((bad-chunks (vector-copy chunks)))
+    (vector-set! bad-chunks 80 'not-a-bytevector)
+    (test-assert "P1 C-05 mid-window non-bytevector chunk raises clean error"
+      (raises-any-error?
+       (lambda ()
+         (let loop ((n 0))
+           (when (< n 200)
+             (let ((res (gm-ts-parser-parse-slice! raw-p #f bad-chunks ends total 1500)))
+               (when (eq? res 'paused) (loop (+ n 1))))))))))
+  ;; Parser must have been reset cleanly and immediately succeed on valid input
+  (let* ((ok-r (string->rope "(+ 1 2)"))
+         (ok-idx (rope-chunk-index ok-r))
+         (ok-t (gm-ts-parser-parse-slice! raw-p #f (car ok-idx) (cdr ok-idx)
+                                          (rope-byte-length ok-r) 1500)))
+    (test-assert "P1 parser cleanly usable after mid-window non-bytevector error"
+      (and (gm-ts-tree? ok-t)
+           (not (logtest (gm-ts-node-flags ok-t (gm-ts-tree-root-node ok-t))
+                         GM_TS_NODE_FLAG_HAS_ERROR))))
+    (gm-ts-tree-free! ok-t))
+  ;; Corrupt cumulative end at index 80 (inside second rolling window, not 0 or k-1)
+  (let ((bad-ends (list->u32vector (u32vector->list ends))))
+    (u32vector-set! bad-ends 80 (+ (u32vector-ref bad-ends 80) 7))
+    (test-assert "P1 C-05 mid-window mismatched ends[80] raises clean error"
+      (raises-any-error?
+       (lambda ()
+         (let loop ((n 0))
+           (when (< n 200)
+             (let ((res (gm-ts-parser-parse-slice! raw-p #f chunks bad-ends total 1500)))
+               (when (eq? res 'paused) (loop (+ n 1))))))))))
+  ;; Parser must remain cleanly reusable after ends mismatch too
+  (let* ((ok-r2 (string->rope "(define ok 42)"))
+         (ok-idx2 (rope-chunk-index ok-r2))
+         (ok-t2 (gm-ts-parser-parse-slice! raw-p #f (car ok-idx2) (cdr ok-idx2)
+                                           (rope-byte-length ok-r2) 1500)))
+    (test-assert "P1 parser cleanly usable after mid-window ends mismatch error"
+      (and (gm-ts-tree? ok-t2)
+           (not (logtest (gm-ts-node-flags ok-t2 (gm-ts-tree-root-node ok-t2))
+                         GM_TS_NODE_FLAG_HAS_ERROR))))
+    (gm-ts-tree-free! ok-t2))
+  (gm-ts-parser-free! raw-p))
+
+;; 8c. 64 MiB (65,536-chunk) cooperative parse-slice budget (INV-TS3) & incremental chunk-index gate
+(let* ((head "(define (fn x) (let ((y (+ x 1))) (+ y (* x 2)))) ; ")
+       (line (string-append head (make-string (- 63 (string-length head)) #\a) "\n"))
+       (unit (apply string-append (make-list 16 line)))
+       (_ (test-equal "P1 64 MiB unit chunk is exact 1024 bytes" 1024 (string-length unit)))
+       (r64 (let double ((i 0) (r (string->rope unit)))
+              (if (>= i 16) r (double (+ i 1) (rope-concat r r)))))
+       (total64 (rope-byte-length r64))
+       (idx64 (rope-chunk-index r64))
+       (raw-p (gm-ts-parser-new)))
+  (test-equal "P1 64 MiB rope byte length" (* 64 1024 1024) total64)
+  (test-equal "P1 64 MiB chunk-index length" 65536 (vector-length (car idx64)))
+  (gm-ts-parser-set-language! raw-p (ts-language-id scheme-lang))
+
+  ;; 3 initial cooperative parse slices with 500 us budget must pause in <= 1.5 ms (INV-TS3)
+  (let ((slice-times-us '())
+        (all-paused? #t))
+    (do ((s 0 (+ s 1))) ((>= s 3))
+      (let* ((t0 (monotonic-ns))
+             (res (gm-ts-parser-parse-slice! raw-p #f (car idx64) (cdr idx64) total64 500))
+             (t1 (monotonic-ns)))
+        (unless (eq? res 'paused)
+          (set! all-paused? #f)
+          (gm-ts-tree-free! res))
+        (set! slice-times-us (cons (/ (- t1 t0) 1000.0) slice-times-us))))
+    (gm-ts-parser-free! raw-p)
+    (let ((max-us (apply max slice-times-us)))
+      (format #t "  [bench] 64 MiB parse-slice (500us budget): slices ~a us, max ~,1f us (gate <= 1500 us)~%"
+              (map (lambda (v) (/ (round (* v 10.0)) 10.0)) (reverse slice-times-us))
+              max-us)
+      (test-assert "P1 64 MiB initial 3 slices all returned 'paused" all-paused?)
+      (test-assert "P1 64 MiB 500us parse-slice completes in <= 1.5 ms (INV-TS3)"
+        (<= max-us 1500.0))))
+
+  ;; 15 iterations of 1-char edit + incremental rope-chunk-index on 64 MiB rope (< 250 us median)
+  (let* ((mid-off (+ (* 32 1024 1024) 500))
+         ;; 3 warmup iterations
+         (r-warm
+          (let warm ((i 0) (r r64))
+            (if (>= i 3)
+                r
+                (let* ((del? (even? i))
+                       (r2 (if del?
+                               (rope-replace r mid-off (+ mid-off 1) "")
+                               (rope-replace r mid-off mid-off " "))))
+                  (rope-chunk-index r2)
+                  (warm (+ i 1) r2)))))
+         (samples
+          (let loop ((i 0) (r r-warm) (acc '()))
+            (if (>= i 15)
+                acc
+                (let* ((del? (odd? i)) ; r-warm ended after delete (even 0, odd 1, even 2), so i=0 inserts!
+                       (t0 (monotonic-ns))
+                       (r2 (call-with-values
+                             (lambda ()
+                               (if del?
+                                   (rope-replace/delta r mid-off (+ mid-off 1) "")
+                                   (rope-replace/delta r mid-off mid-off " ")))
+                             (lambda (nr _d) nr)))
+                       (idx2 (rope-chunk-index r2))
+                       (t1 (monotonic-ns)))
+                  (when (= i 0)
+                    (test-equal "P1 64 MiB spliced chunk-index length preserved"
+                      65536 (vector-length (car idx2)))
+                    (test-equal "P1 64 MiB spliced chunk-index final end matches byte length"
+                      (rope-byte-length r2)
+                      (u32vector-ref (cdr idx2) 65535)))
+                  (loop (+ i 1) r2 (cons (- t1 t0) acc))))))
+         (med-us (/ (median-ns samples) 1000.0)))
+    (format #t "  [bench] 64 MiB 1-char edit + rope-chunk-index: median ~,1f us (gate < 250 us)~%"
+            med-us)
+    (test-assert "P1 64 MiB incremental 1-char edit + rope-chunk-index < 250 us median"
+      (< med-us 250.0))))
+
+(gc)
+
+(test-end "p1-windowed-64mib-feed")
 (finish-test-suite! "guixmacs-treesitter")

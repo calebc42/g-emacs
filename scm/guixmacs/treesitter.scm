@@ -477,7 +477,8 @@ or `(err <kernel-error>)' (e.g. `GM_EFBIG', `GM_ECANCELED', `GM_EINVAL')."
                                 (when on-slice
                                   (on-slice next-slices))
                                 (when (current-scheduler)
-                                  (yield-current-task))
+                                  (yield-current-task)
+                                  (maybe-test-yield!))
                                 (loop next-slices)))
                              ((gm-ts-tree? res)
                               (set! finished? #t)

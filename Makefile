@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-VERSION ?= 0.1.0-m0
+VERSION ?= 0.1.0-m1
 PREFIX  ?= /usr/local
 DESTDIR ?=
 
@@ -53,6 +53,10 @@ KERNEL_SRCS  := $(sort $(wildcard c/kernel/*.c))
 KERNEL_OBJS  := $(patsubst c/kernel/%.c,$(OBJ_DIR)/kernel/%.o,$(KERNEL_SRCS))
 KERNEL_LIB   := $(BUILD_DIR)/libguixmacs-kernel.so
 
+GEN_UNICODE_SRC  := tools/gen-unicode-tables.c
+GEN_UNICODE_BIN  := $(BUILD_DIR)/gen-unicode-tables
+UNICODE_TABLES_H := $(BUILD_DIR)/unicode_tables.h
+
 LAUNCHER_SRC := c/launcher/main.c
 LAUNCHER_OBJ := $(OBJ_DIR)/launcher/main.o
 LAUNCHER_BIN := $(BUILD_DIR)/guixmacs
@@ -72,7 +76,7 @@ BASE_CFLAGS := -std=c11 -O2 -g -D_GNU_SOURCE \
                -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
                -MMD -MP
 HARDEN_LDFLAGS := -Wl,-z,relro,-z,now -Wl,-z,noexecstack
-KERNEL_CFLAGS   := $(BASE_CFLAGS) -fPIC -fvisibility=hidden $(GUILE_CFLAGS) $(TS_CFLAGS) -Ic/kernel \
+KERNEL_CFLAGS   := $(BASE_CFLAGS) -fPIC -fvisibility=hidden $(GUILE_CFLAGS) $(TS_CFLAGS) -Ic/kernel -I$(BUILD_DIR) \
                    $(WHIPPET_FLAG) \
                    -DGUIXMACS_VERSION='"$(VERSION)"'
 LAUNCHER_CFLAGS := $(BASE_CFLAGS) $(GUILE_CFLAGS) $(TS_CFLAGS) -Ic/kernel \
@@ -90,8 +94,8 @@ GUILD_FLAGS := -O2 \
                -Wshadowed-toplevel
 
 # --- Primary Targets ---
-.PHONY: all check check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-stress \
-        check-ubsan bench-boot bench-rope repl install clean print-config check-toolchain
+.PHONY: all check check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-stress \
+        check-ubsan bench-boot bench-rope repl daemon install clean print-config check-toolchain
 
 all: check-toolchain $(KERNEL_LIB) $(LAUNCHER_BIN) $(SCM_GOS) $(CORE_GO)
 
@@ -105,6 +109,17 @@ check-toolchain:
 	  echo "ERROR: tree-sitter.pc not found via pkg-config." >&2; \
 	  exit 1; \
 	fi
+
+# Build-time Unicode width & UAX #29 table generator (links libunistring ONLY at build time)
+$(GEN_UNICODE_BIN): $(GEN_UNICODE_SRC) | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(BASE_CFLAGS) $(CFLAGS) $(HARDEN_LDFLAGS) $(LDFLAGS) \
+	      -o $@ $< -lunistring
+
+$(UNICODE_TABLES_H): $(GEN_UNICODE_BIN) | $(BUILD_DIR)
+	$< > $@.tmp && mv -f $@.tmp $@
+
+$(OBJ_DIR)/kernel/unicode.o: $(UNICODE_TABLES_H)
 
 # C11 Kernel Shared Library
 $(OBJ_DIR)/kernel/%.o: c/kernel/%.c | $(OBJ_DIR)/kernel

@@ -29,6 +29,16 @@
             gm-utf8-decode-strict
             gm-raw-argv
             gm-getenv-bytes
+            ;; Unicode width, UAX #29 grapheme & word-wrap primitives (G3/G4/G5)
+            gm-unicode-char-width
+            gm-string-measure-graphemes
+            gm-string-grapheme-info
+            gm-string-grapheme-boundaries
+            gm-string-default-breaks
+            gm-string-first-non-ws-end
+            gm-string-align-breaks
+            gm-bv-find-byte
+            gm-utf8-wrap-line!
             ;; eventfd / epoll / signalfd / timerfd primitives
             gm-eventfd-create
             gm-eventfd-signal!
@@ -98,11 +108,22 @@
             gm-chunk-build-masks
             gm-chunk-byte->point
             gm-chunk-point->byte
+            gm-chunk-byte->point-utf16
+            gm-chunk-point-utf16->byte
+            gm-chunk-clip-point-utf16
             gm-chunk-byte->counts
+            gm-chunk-byte->count
             gm-chunk-count->byte
             gm-chunk-valid-split-offset
+            gm-chunk-clip-offset
             gm-chunk-char-boundary?
             gm-rope-chunk-bytevector
+            gm-chunk-index-splice
+            gm-bytes-detect-eol
+            gm-bytes-strip-crlf
+            gm-chunk-scan-eol
+            gm-chunks-strip-crlf
+            gm-bv-copy-lf->crlf!
             GM_CHUNK_BLOCK_BYTES
             GM_CHUNK_MAX_BYTES
             GM_CHUNK_MIN_BYTES

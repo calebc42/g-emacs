@@ -4,6 +4,7 @@
 (define-module (guixmacs packages guixmacs)
   #:use-module ((guix licenses) #:prefix license:)
   #:use-module (gnu packages guile)
+  #:use-module (gnu packages libunistring)
   #:use-module (gnu packages pkg-config)
   #:use-module (guix build-system gnu)
   #:use-module (guix gexp)
@@ -61,6 +62,9 @@
                  (string-prefix? ".git/" rel)
                  (string=? rel "build")
                  (string-prefix? "build/" rel)
+                 (string=? rel "build-ubsan")
+                 (string-prefix? "build-ubsan/" rel)
+                 (string=? rel "devlog.org")
                  (string=? rel "docs")
                  (string-prefix? "docs/" rel)
                  (string=? rel "liturature.org")
@@ -90,11 +94,11 @@
 (define* (make-guixmacs-package #:key name guile-pkg fibers-pkg eff-ver whippet?)
   (package
     (name name)
-    (version "0.1.0-m0")
+    (version "0.1.0-m1")
     (source (guixmacs-package-source name))
     (build-system gnu-build-system)
     (native-inputs
-     (list pkg-config guile-pkg))
+     (list pkg-config guile-pkg libunistring))
     (inputs
      (list guile-pkg
            fibers-pkg
@@ -103,6 +107,7 @@
            c-tree-sitter-scheme))
     (arguments
      (list
+      #:parallel-tests? #f
       #:make-flags
       #~(list (string-append "PREFIX=" #$output)
               (string-append "CC=" #$(cc-for-target))
@@ -124,7 +129,7 @@
               (setenv "GUILE_AUTO_COMPILE" "0")
               #$@(if whippet?
                      #~((setenv "GUILE_GC_OPTIONS"
-                                "heap-size-policy=growable,heap-size=32m,heap-expansiveness=2.5"))
+                                "heap-size-policy=growable,heap-size=128m,heap-expansiveness=3.0"))
                      #~())))
           (add-after 'make-dynamic-linker-cache 'verify-ld-so-cache
             (lambda* (#:key outputs #:allow-other-keys)

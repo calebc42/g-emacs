@@ -268,7 +268,7 @@
           (let ((dpool (describe img pool)))
             (test-equal "io-pool kind" 'io-pool (description-kind dpool)))))
        (call-with-pty
-        '("/bin/sh" "-c" "exit 0")
+        '("sh" "-c" "exit 0")
         (lambda (pty)
           (let ((dpty (describe img pty)))
             (test-equal "pty kind" 'pty (description-kind dpty))
@@ -1146,6 +1146,127 @@
                     1 (assq-ref (description-meta d-q) 'capture-count)))
       (ts-query-free! q)
       (ts-parser-free! parser))))
+
+;; 12. Finding R3: <sumtree-map> & <sumtree-set> live describers + direct slots (object-limit=3)
+(let* ((img (make-live-image))
+       (tiny3 (make-live-image #:object-limit 3))
+       (m-plain (alist->sumtree-map < '((1 . a) (2 . b) (3 . c))))
+       (m-aug (alist->sumtree-map < '((1 . 10) (2 . 20) (3 . 30))
+                                  #:empty-aug 0
+                                  #:entry-aug (lambda (_k v) v)
+                                  #:add-aug +))
+       (s-ord (list->sumtree-set < '(10 20 30)))
+       (d-plain (describe img m-plain))
+       (d-aug (describe img m-aug))
+       (d-set (describe img s-ord)))
+  (test-equal "R3 describe plain <sumtree-map> kind" 'sumtree-map (description-kind d-plain))
+  (test-equal "R3 describe plain <sumtree-map> size meta" 3 (assq-ref (description-meta d-plain) 'size))
+  (test-equal "R3 describe plain <sumtree-map> augmented? meta" #f (assq-ref (description-meta d-plain) 'augmented?))
+  (test-assert "R3 describe plain <sumtree-map> has no aug-summary slot"
+    (not (assq 'aug-summary (description-slots d-plain))))
+  (test-equal "R3 describe augmented <sumtree-map> kind" 'sumtree-map (description-kind d-aug))
+  (test-equal "R3 describe augmented <sumtree-map> augmented? meta" #t (assq-ref (description-meta d-aug) 'augmented?))
+  (test-assert "R3 describe augmented <sumtree-map> summary includes aug"
+    (and (string-contains (description-summary d-aug) " aug>") #t))
+  (test-assert "R3 describe augmented <sumtree-map> exposes aug-summary slot"
+    (and (assq 'aug-summary (description-slots d-aug)) #t))
+  (test-equal "R3 describe <sumtree-set> kind" 'sumtree-set (description-kind d-set))
+  (test-equal "R3 describe <sumtree-set> size meta" 3 (assq-ref (description-meta d-set) 'size))
+  (test-equal "R3 describe <sumtree-set> empty? meta" #f (assq-ref (description-meta d-set) 'empty?))
+
+  ;; Direct slot resolution under object-limit=3 never self-evicts
+  (let* ((probe (lambda (obj slot)
+                  (let ((id (object-ref-id (image-register-object! tiny3 obj))))
+                    (inspect-slot tiny3 id slot))))
+         (mp-tree (probe m-plain 'sumtree))
+         (mp-min (probe m-plain 'min-entry))
+         (mp-max (probe m-plain 'max-entry))
+         (mp-noaug (probe m-plain 'aug-summary))
+         (ma-aug (probe m-aug 'aug-summary))
+         (st-tree (probe s-ord 'sumtree))
+         (st-min (probe s-ord 'min))
+         (st-max (probe s-ord 'max)))
+    (test-assert "R3 tiny3 inspect-slot map 'sumtree ok" (ok? mp-tree))
+    (test-equal "R3 tiny3 inspect-slot map 'sumtree kind" 'sumtree (description-kind (ok-value mp-tree)))
+    (test-assert "R3 tiny3 inspect-slot map 'min-entry ok" (ok? mp-min))
+    (test-assert "R3 tiny3 inspect-slot map 'max-entry ok" (ok? mp-max))
+    (test-assert "R3 tiny3 inspect-slot plain map 'aug-summary errs" (err? mp-noaug))
+    (test-assert "R3 tiny3 inspect-slot aug map 'aug-summary ok" (ok? ma-aug))
+    (test-equal "R3 tiny3 inspect-slot aug map 'aug-summary summary" "number: 60"
+                (description-summary (ok-value ma-aug)))
+    (test-assert "R3 tiny3 inspect-slot set 'sumtree ok" (ok? st-tree))
+    (test-equal "R3 tiny3 inspect-slot set 'sumtree kind" 'sumtree (description-kind (ok-value st-tree)))
+    (test-assert "R3 tiny3 inspect-slot set 'min ok" (ok? st-min))
+    (test-equal "R3 tiny3 inspect-slot set 'min summary" "number: 10" (description-summary (ok-value st-min)))
+    (test-assert "R3 tiny3 inspect-slot set 'max ok" (ok? st-max))
+    (test-equal "R3 tiny3 inspect-slot set 'max summary" "number: 30" (description-summary (ok-value st-max)))))
+
+;; 13. Finding P3: <display-map> decoration <sumtree-map> slots & direct slots (object-limit=3)
+(let* ((img (make-live-image))
+       (tiny3 (make-live-image #:object-limit 3))
+       (buf (make-buffer "alpha\nbeta\ngamma" #:name "p3-inspect.txt"))
+       (dm (make-display-map buf))
+       (_ (display-map-add-inlay! dm (buffer-anchor-at buf 2 'right) ":T"))
+       (_ (display-map-fold! dm 6 10 #:placeholder "..."))
+       (_ (display-map-add-block! dm (buffer-anchor-at buf 0 'left) 'above '("HDR")))
+       (d-dm (describe img dm))
+       (probe (lambda (slot)
+                (let ((id (object-ref-id (image-register-object! tiny3 dm))))
+                  (inspect-slot tiny3 id slot))))
+       (s-inl (probe 'inlay-map))
+       (s-fld (probe 'fold-map))
+       (s-blk (probe 'block-map)))
+  (test-equal "P3 describe <display-map> inlay-count meta" 1 (assq-ref (description-meta d-dm) 'inlay-count))
+  (test-equal "P3 describe <display-map> fold-count meta" 1 (assq-ref (description-meta d-dm) 'fold-count))
+  (test-equal "P3 describe <display-map> block-count meta" 1 (assq-ref (description-meta d-dm) 'block-count))
+  (test-assert "P3 describe <display-map> exposes inlay-map/fold-map/block-map slots"
+    (and (assq 'inlay-map (description-slots d-dm))
+         (assq 'fold-map (description-slots d-dm))
+         (assq 'block-map (description-slots d-dm))
+         #t))
+  (test-assert "P3 tiny3 inspect-slot display-map 'inlay-map ok" (ok? s-inl))
+  (test-equal "P3 tiny3 inspect-slot display-map 'inlay-map kind" 'sumtree-map (description-kind (ok-value s-inl)))
+  (test-assert "P3 tiny3 inspect-slot display-map 'fold-map ok" (ok? s-fld))
+  (test-equal "P3 tiny3 inspect-slot display-map 'fold-map kind" 'sumtree-map (description-kind (ok-value s-fld)))
+  (test-equal "P3 tiny3 inspect-slot display-map 'fold-map augmented? meta"
+              #t (assq-ref (description-meta (ok-value s-fld)) 'augmented?))
+  (test-assert "P3 tiny3 inspect-slot display-map 'block-map ok" (ok? s-blk))
+  (test-equal "P3 tiny3 inspect-slot display-map 'block-map kind" 'sumtree-map (description-kind (ok-value s-blk)))
+  ;; G6b & G7 inspector metadata
+  (test-equal "G6b describe <display-map> rewrap-fiber-running? meta"
+              #f (assq-ref (description-meta d-dm) 'rewrap-fiber-running?))
+  (test-equal "G3 describe <display-map> word-wrap? meta"
+              #t (assq-ref (description-meta d-dm) 'word-wrap?))
+  (test-equal "G5 describe <display-map> continuation-indent meta"
+              'same (assq-ref (description-meta d-dm) 'continuation-indent))
+  (test-equal "G7 describe <display-map> row-cache-limit meta"
+              512 (assq-ref (description-meta d-dm) 'row-cache-limit))
+  (let ((rc-stats (assq-ref (description-meta d-dm) 'row-cache-stats)))
+    (test-assert "G7 describe <display-map> row-cache-stats meta alist present"
+      (and (list? rc-stats)
+           (= 512 (assq-ref rc-stats 'limit))
+           (exact-integer? (assq-ref rc-stats 'hits))
+           (>= (assq-ref rc-stats 'hits) 0)
+           (exact-integer? (assq-ref rc-stats 'misses))
+           (>= (assq-ref rc-stats 'misses) 0)))
+    (test-equal "G7 describe <display-map> wire roundtrip preserves row-cache-limit"
+                512 (assq-ref (assq-ref (description->wire d-dm) 'meta) 'row-cache-limit)))
+  (let ((d-ds (describe img (display-map-snapshot dm))))
+    (test-equal "G6b describe <display-snapshot> rewrap-complete? meta"
+                #t (assq-ref (description-meta d-ds) 'rewrap-complete?))
+    (test-equal "G3 describe <display-snapshot> word-wrap? meta"
+                #t (assq-ref (description-meta d-ds) 'word-wrap?))
+    (test-equal "G5 describe <display-snapshot> continuation-indent meta"
+                'same (assq-ref (description-meta d-ds) 'continuation-indent)))
+  ;; R5 rope has-cr? and buffer eol-style metadata
+  (let* ((d-r-cr (describe img (string->rope "a\r\nb")))
+         (d-r-lf (describe img (string->rope "a\nb")))
+         (d-b-dos (describe img (make-buffer "a\r\nb\r\n" #:name "dos.txt"))))
+    (test-equal "R5 describe <rope> has-cr? #t" #t (assq-ref (description-meta d-r-cr) 'has-cr?))
+    (test-equal "R5 describe <rope> has-cr? #f" #f (assq-ref (description-meta d-r-lf) 'has-cr?))
+    (test-equal "R5 describe <buffer> eol-style 'crlf" 'crlf (assq-ref (description-meta d-b-dos) 'eol-style))
+    (test-equal "R5 describe <buffer> wire roundtrip preserves eol-style"
+                'crlf (assq-ref (assq-ref (description->wire d-b-dos) 'meta) 'eol-style))))
 
 ;;; ============================================================================
 ;;; Exit with explicit status

@@ -302,7 +302,7 @@
              (let ((res (image-eval-region
                          img
                          (format #f
-                                 "(use-modules (guixmacs result) (guixmacs utf8) (guixmacs kernel pool) (guixmacs kernel pty))\n(let ((file-txt (with-io-pool (lambda (p) (utf8->string-lossy (result-unwrap! (io-read-file p ~s))))))\n      (pty-txt (call-with-pty '(\"/bin/sh\" \"-c\" \"printf pty-ok\") (lambda (pty) (let ((txt (utf8->string-lossy (result-unwrap! (pty-read-all pty))))) (pty-wait pty) txt)))))\n  (list file-txt pty-txt))\n"
+                                 "(use-modules (guixmacs result) (guixmacs utf8) (guixmacs kernel pool) (guixmacs kernel pty))\n(let ((file-txt (with-io-pool (lambda (p) (utf8->string-lossy (result-unwrap! (io-read-file p ~s))))))\n      (pty-txt (call-with-pty '(\"sh\" \"-c\" \"printf pty-ok\") (lambda (pty) (let ((txt (utf8->string-lossy (result-unwrap! (pty-read-all pty))))) (pty-wait pty) txt)))))\n  (list file-txt pty-txt))\n"
                                  fpath)
                          #:module (make-fresh-user-module)
                          #:filename "fibers-kernel.scm")))

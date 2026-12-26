@@ -22,7 +22,9 @@
   #:use-module (rnrs bytevectors)
   #:use-module (ice-9 atomic)
   #:use-module (ice-9 exceptions)
+  #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs result)
+  #:use-module (guixmacs utf8)
   #:use-module (guixmacs util)
   #:use-module (guixmacs sumtree)
   #:use-module (guixmacs rope)
@@ -40,8 +42,10 @@
             %anchor-min
             %anchor-max
             buffer-anchor-at
+            buffer-anchor-at-point-utf16
             snapshot-resolve-anchor
             snapshot-resolve-anchor-point
+            snapshot-resolve-anchor-point-utf16
             anchor-locus<?
             anchor<?
             ;; Buffer snapshots
@@ -68,14 +72,22 @@
             <buffer>
             buffer?
             make-buffer
+            buffer-read-file
             buffer-id
             buffer-name
             buffer-language
+            buffer-eol-style
+            buffer-set-eol-style!
             buffer-version
             buffer-snapshot
             buffer-text
+            buffer->bytevector
             buffer-byte-length
             buffer-line-count
+            buffer-clip-offset
+            buffer-byte->point-utf16
+            buffer-point-utf16->byte
+            buffer-clip-point-utf16
             buffer-deltas-since
             buffer-insert!
             buffer-delete!
@@ -94,7 +106,11 @@
             buffer-reparse-now!
             start-buffer-syntax-fiber!
             stop-buffer-syntax-fiber!
-            buffer-syntax-fiber-running?))
+            buffer-syntax-fiber-running?
+            ;; Cross-structure invariant checker & diagnostics (H1, T5)
+            buffer-check-invariants!
+            buffer-fragment-count
+            buffer-max-locus-depth))
 
 ;;; ============================================================================
 ;;; 1. O(1)-Depth Monotonic Dense Locus Keys & Fragment SumTree (B-03)
@@ -303,24 +319,17 @@ extends that fragment forward so sequential typing stays F = O(1) (B-03)."
                               (values (sumtree-concat (sumtree-push left+mid new-frag) right)
                                       (cons new-base ins-len))))))))))))))
 
-(define (fragments-byte-key-at ftree byte-off)
-  "Return the locus key of visible byte BYTE-OFF (0 <= BYTE-OFF < total-visible) in O(log F)."
-  (let ((root (%sumtree-root ftree)))
-    (let descend ((node root) (vis-acc 0))
-      (let* ((h (node-height node))
-             (ch (node-children node))
-             (sums (node-child-summaries node)))
-        (let loop ((i 0) (acc vis-acc))
-          (let* ((cs (vector-ref sums i))
-                 (next-acc (+ acc (frag-summary-visible-bytes cs))))
-            (if (> next-acc byte-off)
-                (if (= h 1)
-                    (let ((f (vector-ref ch i)))
-                      (frag-byte-key (fragment-base f)
-                                     (fragment-start-off f)
-                                     (- byte-off acc)))
-                    (descend (vector-ref ch i) acc))
-                (loop (+ i 1) next-acc))))))))
+;; Return the locus key of visible byte BYTE-OFF (0 <= BYTE-OFF < total-visible) in O(log F).
+(define-sumtree-descender (fragments-byte-key-at ftree byte-off)
+  ((acc 0))
+  #:child (cs)
+  #:let ((next-acc (+ acc (frag-summary-visible-bytes cs))))
+  #:hit? (> next-acc byte-off)
+  #:advance (next-acc)
+  #:leaf (f)
+  (frag-byte-key (fragment-base f)
+                 (fragment-start-off f)
+                 (- byte-off acc)))
 
 (define (fragment-count-bytes-for-key f key bias)
   "Count visible bytes in fragment F strictly `< KEY' (bias='right) or `<= KEY' (bias='left)."
@@ -351,34 +360,20 @@ extends that fragment forward so sequential typing stays F = O(1) (B-03)."
 
 (define (fragments-resolve-key ftree key bias)
   "Zero-alloc O(log F) descent resolving locus KEY with BIAS ('left or 'right) to visible byte."
-  (let ((root (%sumtree-root ftree)))
-    (if (not root)
-        0
-        (let ((left? (eq? bias 'left)))
-          (let descend ((node root) (vis-acc 0))
-            (let* ((h (node-height node))
-                   (ch (node-children node))
-                   (sums (node-child-summaries node))
-                   (n (vector-length ch)))
-              (let loop ((i 0) (acc vis-acc))
-                (if (>= i n)
-                    acc
-                    (let* ((cs (vector-ref sums i))
-                           (cvis (frag-summary-visible-bytes cs))
-                           (cmin (frag-summary-min-key cs))
-                           (cmax (frag-summary-max-key cs)))
-                      (cond
-                       ;; Entire subtree precedes key
-                       ((if left? (not (key<? key cmax)) (key<? cmax key))
-                        (loop (+ i 1) (+ acc cvis)))
-                       ;; Entire subtree (and all following) lies after key
-                       ((if left? (key<? key cmin) (not (key<? cmin key)))
-                        acc)
-                       ;; Key falls inside this child's key range
-                       ((= h 1)
-                        (+ acc (fragment-count-bytes-for-key (vector-ref ch i) key bias)))
-                       (else
-                        (descend (vector-ref ch i) acc))))))))))))
+  (let ((left? (eq? bias 'left)))
+    (sumtree-descend ftree
+      ((acc 0))
+      #:empty 0
+      #:exhausted acc
+      #:child (cs)
+      #:let ((cmax (frag-summary-max-key cs)))
+      #:prune (let ((cmin (frag-summary-min-key cs)))
+                (if left? (key<? key cmin) (not (key<? cmin key))))
+              acc
+      #:hit? (if left? (key<? key cmax) (not (key<? cmax key)))
+      #:advance ((+ acc (frag-summary-visible-bytes cs)))
+      #:leaf (f)
+      (+ acc (fragment-count-bytes-for-key f key bias)))))
 
 ;;; ============================================================================
 ;;; 2. Cross-Buffer Biased <anchor> Records & Total Ordering (B-02, B-06)
@@ -488,7 +483,7 @@ extends that fragment forward so sequential typing stays F = O(1) (B-03)."
   (label            undo-node-label))
 
 (define-hot-record-type <buffer>
-  (%make-buffer id name-box lock snap-box
+  (%make-buffer id name-box eol-box lock snap-box
                 undo-table next-undo-id-box current-undo-box
                 undo-root-id-box undo-count-box max-undo-entries
                 ext-guard-box
@@ -499,6 +494,7 @@ extends that fragment forward so sequential typing stays F = O(1) (B-03)."
   buffer?
   (id                 buffer-id)
   (name-box           buffer-name-box)
+  (eol-box            buffer-eol-box)
   (lock               buffer-lock)
   (snap-box           buffer-snap-box)
   (undo-table         buffer-undo-table)
@@ -522,10 +518,69 @@ extends that fragment forward so sequential typing stays F = O(1) (B-03)."
 (define %max-display-deltas 512)
 (define %display-deltas-trim-slack 64)
 (define %default-max-undo-entries 10000)
+(define %buffer-read-file-hard-max-bytes (* 512 1024 1024))
 
 (define (assert-buffer who obj)
   (unless (buffer? obj)
     (raise-assertion-error who (format #f "expected <buffer>, got ~s" obj))))
+
+(define (assert-eol-style who style allow-auto?)
+  (let ((ok? (if allow-auto?
+                 (memq style '(auto lf crlf raw))
+                 (memq style '(lf crlf raw)))))
+    (unless ok?
+      (raise-assertion-error
+       who
+       (if allow-auto?
+           (format #f "eol must be 'auto, 'lf, 'crlf, or 'raw, got ~s" style)
+           (format #f "eol-style must be 'lf, 'crlf, or 'raw, got ~s" style))))))
+
+(define (ingest-initial-text who initial-text eol)
+  ;; Convert INITIAL-TEXT (rope, string, or bytevector) according to EOL policy (INV-R4),
+  ;; returning (values rope resolved-eol) with at most one rope construction.
+  (cond
+   ((rope? initial-text)
+    (case eol
+      ((lf)   (values initial-text 'lf))
+      ((raw)  (values initial-text 'raw))
+      ((crlf) (values (rope-normalize-crlf initial-text) 'crlf))
+      (else   ; 'auto
+       (case (rope-detect-eol initial-text)
+         ((crlf) (values (rope-normalize-crlf initial-text) 'crlf))
+         ((raw)  (values initial-text 'raw))
+         (else   (values initial-text 'lf))))))
+   ((string? initial-text)
+    (case eol
+      ((lf)   (values (string->rope initial-text) 'lf))
+      ((raw)  (values (string->rope initial-text) 'raw))
+      ((crlf)
+       (if (string-index initial-text #\return)
+           (values (bytevector->rope (gm-bytes-strip-crlf (string->utf8 initial-text))) 'crlf)
+           (values (string->rope initial-text) 'crlf)))
+      (else   ; 'auto
+       (if (not (string-index initial-text #\return))
+           (values (string->rope initial-text) 'lf)
+           (let* ((bv (string->utf8 initial-text))
+                  (code (gm-bytes-detect-eol bv)))
+             (if (= code 1)
+                 (values (bytevector->rope (gm-bytes-strip-crlf bv)) 'crlf)
+                 (values (bytevector->rope bv) 'lf)))))))
+   ((bytevector? initial-text)
+    (case eol
+      ((lf)   (values (bytevector->rope initial-text) 'lf))
+      ((raw)  (values (bytevector->rope initial-text) 'raw))
+      ((crlf) (values (bytevector->rope (gm-bytes-strip-crlf initial-text)) 'crlf))
+      (else   ; 'auto
+       (let ((code (gm-bytes-detect-eol initial-text)))
+         (cond
+          ((= code 1) (values (bytevector->rope (gm-bytes-strip-crlf initial-text)) 'crlf))
+          ((= code 3) (values (bytevector->rope initial-text) 'raw))
+          (else       (values (bytevector->rope initial-text) 'lf)))))))
+   (else
+    (raise-assertion-error
+     who
+     (format #f "initial-text must be string, bytevector, or rope, got ~s"
+             initial-text)))))
 
 (define (with-buffer-lock buf thunk)
   "Delegates to Fibers-safe `with-nonblocking-lock' (CAS + deferred eval-cancel)."
@@ -533,10 +588,12 @@ extends that fragment forward so sequential typing stays F = O(1) (B-03)."
 
 (define* (make-buffer #:optional (initial-text "")
                       #:key (name "*scratch*") (language #f)
-                      (max-undo-entries %default-max-undo-entries))
+                      (max-undo-entries %default-max-undo-entries)
+                      (eol 'auto))
   "Create a new transactional `<buffer>' initialized with INITIAL-TEXT
 (string, bytevector, or `<rope>'). MAX-UNDO-ENTRIES defaults to 10000 (`#f'
-for unbounded, `0' to disable undo recording)."
+for unbounded, `0' to disable undo recording). EOL controls I/O-boundary
+line-ending handling (`'auto', `'lf', `'crlf', or `'raw'; INV-R4)."
   (when language
     (unless (ts-language? language)
       (raise-assertion-error 'make-buffer
@@ -547,43 +604,99 @@ for unbounded, `0' to disable undo recording)."
        'make-buffer
        (format #f "max-undo-entries must be #f or non-negative exact integer, got ~s"
                max-undo-entries))))
-  (let* ((id (atomic-next-id! %next-buffer-id))
-         (rope (cond
-                ((rope? initial-text) initial-text)
-                ((string? initial-text) (string->rope initial-text))
-                ((bytevector? initial-text) (bytevector->rope initial-text))
-                (else
-                 (raise-assertion-error
-                  'make-buffer
-                  (format #f "initial-text must be string, bytevector, or rope, got ~s"
-                          initial-text))))))
-    (let-values (((frags ext-guard) (make-initial-fragments (rope-byte-length rope))))
-      (let* ((snap (%make-buffer-snapshot id 0 rope frags language #f -1))
-             (undo-tbl (make-hash-table 64))
-             (root-node (%make-undo-node 0 #f '() #f 0 0 rope frags rope frags '() '() 'root)))
-        (hashv-set! undo-tbl 0 root-node)
-        (%make-buffer id
-                      (make-atomic-box (if (string? name) name (format #f "~a" name)))
-                      (make-atomic-box #f)
-                      (make-atomic-box snap)
-                      undo-tbl
-                      (make-atomic-box 0)
-                      (make-atomic-box 0)
-                      (make-atomic-box 0)
-                      (make-atomic-box 0)
-                      max-undo-entries
-                      (make-atomic-box ext-guard)
-                      (make-atomic-box #f)
-                      (make-atomic-box '())
-                      (make-atomic-box #f)
-                      (make-atomic-box #f)
-                      (make-atomic-box '())
-                      (make-atomic-box #f)
-                      (make-atomic-box (cons 0 '())))))))
+  (assert-eol-style 'make-buffer eol #t)
+  (let-values (((rope resolved-eol) (ingest-initial-text 'make-buffer initial-text eol)))
+    (let ((id (atomic-next-id! %next-buffer-id)))
+      (let-values (((frags ext-guard) (make-initial-fragments (rope-byte-length rope))))
+        (let* ((snap (%make-buffer-snapshot id 0 rope frags language #f -1))
+               (undo-tbl (make-hash-table 64))
+               (root-node (%make-undo-node 0 #f '() #f 0 0 rope frags rope frags '() '() 'root)))
+          (hashv-set! undo-tbl 0 root-node)
+          (%make-buffer id
+                        (make-atomic-box (if (string? name) name (format #f "~a" name)))
+                        (make-atomic-box resolved-eol)
+                        (make-atomic-box #f)
+                        (make-atomic-box snap)
+                        undo-tbl
+                        (make-atomic-box 0)
+                        (make-atomic-box 0)
+                        (make-atomic-box 0)
+                        (make-atomic-box 0)
+                        max-undo-entries
+                        (make-atomic-box ext-guard)
+                        (make-atomic-box #f)
+                        (make-atomic-box '())
+                        (make-atomic-box #f)
+                        (make-atomic-box #f)
+                        (make-atomic-box '())
+                        (make-atomic-box #f)
+                        (make-atomic-box (cons 0 '()))))))))
+
+(define* (buffer-read-file path
+                           #:key (name #f) (language #f)
+                           (max-undo-entries %default-max-undo-entries)
+                           (max-bytes (* 256 1024 1024))
+                           (eol 'auto))
+  "Read regular file PATH (string or `<os-path>') up to MAX-BYTES into a new
+`<buffer>' applying EOL policy (`'auto', `'lf', `'crlf', or `'raw'; INV-R4).
+Returns `(ok <buffer>)' or `(err <kernel-error>)'."
+  (assert-exact-int-range 'buffer-read-file "max-bytes"
+                          max-bytes 0 %buffer-read-file-hard-max-bytes)
+  (when language
+    (unless (ts-language? language)
+      (raise-assertion-error 'buffer-read-file
+                             (format #f "language must be #f or <ts-language>, got ~s" language))))
+  (when max-undo-entries
+    (unless (exact-nonneg-int? max-undo-entries)
+      (raise-assertion-error
+       'buffer-read-file
+       (format #f "max-undo-entries must be #f or non-negative exact integer, got ~s"
+               max-undo-entries))))
+  (assert-eol-style 'buffer-read-file eol #t)
+  (let ((path-bv
+         (cond
+          ((os-path? path)
+           (let ((bv (%os-path-bytes path)))
+             (when (= (bytevector-length bv) 0)
+               (raise-assertion-error 'buffer-read-file "path must not be empty"))
+             bv))
+          ((string? path)
+           (assert-nul-free-string 'buffer-read-file "path" path)
+           (when (= (string-length path) 0)
+             (raise-assertion-error 'buffer-read-file "path must not be empty"))
+           (string->utf8 path))
+          (else
+           (raise-assertion-error 'buffer-read-file
+                                  (format #f "expected os-path or string, got ~s" path))))))
+    (let ((res (gm-read-regular-file-bounded path-bv max-bytes)))
+      (if (bytevector? res)
+          (let ((buf-name (or name
+                              (os-path->display-string (os-path-basename (->os-path path))))))
+            (ok (make-buffer res
+                             #:name buf-name
+                             #:language language
+                             #:max-undo-entries max-undo-entries
+                             #:eol eol)))
+          (let ((code (- res)))
+            (err (make-kernel-error 'buffer-read-file code (gm-errno->string code))))))))
 
 (define (buffer-name buf)
   (assert-buffer 'buffer-name buf)
   (atomic-box-ref (buffer-name-box buf)))
+
+(define (buffer-eol-style buf)
+  "Return the per-buffer EOL style (`'lf', `'crlf', or `'raw') for BUF (INV-R4)."
+  (assert-buffer 'buffer-eol-style buf)
+  (atomic-box-ref (buffer-eol-box buf)))
+
+(define (buffer-set-eol-style! buf eol-style)
+  "Set the per-buffer EOL style of BUF to EOL-STYLE (`'lf', `'crlf', or `'raw') (INV-R4)."
+  (assert-buffer 'buffer-set-eol-style! buf)
+  (assert-eol-style 'buffer-set-eol-style! eol-style #f)
+  (with-buffer-lock buf
+    (lambda ()
+      (atomic-box-set! (buffer-eol-box buf) eol-style)))
+  eol-style)
 
 (define (buffer-snapshot buf)
   "Lock-free O(1) read of the current `<buffer-snapshot>'. Returns the staged
@@ -605,11 +718,76 @@ snapshot to all other Fibers."
 (define (buffer-text buf)
   (rope->string (buffer-snapshot-rope (buffer-snapshot buf))))
 
+(define* (buffer->bytevector target #:key (eol #f))
+  "Export TARGET (`<buffer>' or `<buffer-snapshot>') as a bytevector, applying
+EOL (`'lf', `'crlf', or `'raw'; defaults to `(buffer-eol-style target)' on a
+`<buffer>' and `'lf' on a `<buffer-snapshot>') (INV-R4)."
+  (let* ((snap (target->snapshot 'buffer->bytevector target))
+         (eff-eol (cond
+                   (eol (assert-eol-style 'buffer->bytevector eol #f) eol)
+                   ((buffer? target) (buffer-eol-style target))
+                   (else 'lf))))
+    (rope->bytevector/eol (buffer-snapshot-rope snap) eff-eol)))
+
 (define (buffer-byte-length buf)
   (rope-byte-length (buffer-snapshot-rope (buffer-snapshot buf))))
 
 (define (buffer-line-count buf)
   (rope-line-count (buffer-snapshot-rope (buffer-snapshot buf))))
+
+(define (target->snapshot who target)
+  (cond
+   ((buffer-snapshot? target) target)
+   ((buffer? target) (buffer-snapshot target))
+   (else
+    (raise-assertion-error
+     who
+     (format #f "expected <buffer> or <buffer-snapshot>, got ~s" target)))))
+
+(define* (buffer-clip-offset target byte-off #:optional (bias 'left))
+  "Clip non-negative BYTE-OFF to a valid UTF-8 boundary in TARGET (`<buffer>' or
+`<buffer-snapshot>') in direction BIAS (`'left' floor or `'right' ceil) (H4)."
+  (assert-bias 'buffer-clip-offset bias)
+  (let ((snap (target->snapshot 'buffer-clip-offset target)))
+    (unless (exact-nonneg-int? byte-off)
+      (raise-assertion-error
+       'buffer-clip-offset
+       (format #f "byte-offset must be non-negative exact integer, got ~s" byte-off)))
+    (rope-clip-offset (buffer-snapshot-rope snap) byte-off bias)))
+
+(define (buffer-byte->point-utf16 target byte-off)
+  "Convert BYTE-OFF to 0-based LSP `(values row col-utf16)' in TARGET (`<buffer>' or
+`<buffer-snapshot>') (R4)."
+  (let* ((snap (target->snapshot 'buffer-byte->point-utf16 target))
+         (rope (buffer-snapshot-rope snap)))
+    (assert-exact-int-range 'buffer-byte->point-utf16 "byte-offset" byte-off 0 (rope-byte-length rope))
+    (rope-byte->point-utf16 rope byte-off)))
+
+(define* (buffer-point-utf16->byte target row col-utf16 #:optional (bias 'left))
+  "Convert 0-based LSP `(ROW, COL-UTF16)' to a valid UTF-8 byte offset in TARGET
+(`<buffer>' or `<buffer-snapshot>') clipping in direction BIAS (`'left' or `'right') (R4)."
+  (assert-bias 'buffer-point-utf16->byte bias)
+  (let ((snap (target->snapshot 'buffer-point-utf16->byte target)))
+    (unless (exact-nonneg-int? row)
+      (raise-assertion-error 'buffer-point-utf16->byte
+                             (format #f "row must be non-negative exact integer, got ~s" row)))
+    (unless (exact-nonneg-int? col-utf16)
+      (raise-assertion-error 'buffer-point-utf16->byte
+                             (format #f "col-utf16 must be non-negative exact integer, got ~s" col-utf16)))
+    (rope-point-utf16->byte (buffer-snapshot-rope snap) row col-utf16 bias)))
+
+(define* (buffer-clip-point-utf16 target row col-utf16 #:optional (bias 'left))
+  "Clip 0-based LSP `(ROW, COL-UTF16)' to a valid `(values row col-utf16)' in TARGET
+(`<buffer>' or `<buffer-snapshot>') in direction BIAS (`'left' or `'right') (R4)."
+  (assert-bias 'buffer-clip-point-utf16 bias)
+  (let ((snap (target->snapshot 'buffer-clip-point-utf16 target)))
+    (unless (exact-nonneg-int? row)
+      (raise-assertion-error 'buffer-clip-point-utf16
+                             (format #f "row must be non-negative exact integer, got ~s" row)))
+    (unless (exact-nonneg-int? col-utf16)
+      (raise-assertion-error 'buffer-clip-point-utf16
+                             (format #f "col-utf16 must be non-negative exact integer, got ~s" col-utf16)))
+    (rope-clip-point-utf16 (buffer-snapshot-rope snap) row col-utf16 bias)))
 
 ;;; ============================================================================
 ;;; 4. Anchor Creation & O(log F) Resolution (B-02, B-06)
@@ -662,12 +840,38 @@ in O(log F). Rejects anchors belonging to a different buffer."
                                (anchor-key anchor)
                                (anchor-bias anchor)))))))
 
+(define* (buffer-anchor-at-point-utf16 target row col-utf16
+                                       #:optional (anchor-bias 'right) (clip-bias 'left))
+  "Atomically clip 0-based LSP `(ROW, COL-UTF16)' with CLIP-BIAS on one snapshot of
+TARGET (`<buffer>' or `<buffer-snapshot>') and return a biased `<anchor>' with
+ANCHOR-BIAS at the resulting UTF-8 boundary (R4)."
+  (assert-bias 'buffer-anchor-at-point-utf16 anchor-bias)
+  (assert-bias 'buffer-anchor-at-point-utf16 clip-bias)
+  (let ((snap (target->snapshot 'buffer-anchor-at-point-utf16 target)))
+    (unless (exact-nonneg-int? row)
+      (raise-assertion-error 'buffer-anchor-at-point-utf16
+                             (format #f "row must be non-negative exact integer, got ~s" row)))
+    (unless (exact-nonneg-int? col-utf16)
+      (raise-assertion-error 'buffer-anchor-at-point-utf16
+                             (format #f "col-utf16 must be non-negative exact integer, got ~s" col-utf16)))
+    (let ((off (rope-point-utf16->byte (buffer-snapshot-rope snap) row col-utf16 clip-bias)))
+      (buffer-anchor-at snap off anchor-bias))))
+
 (define (snapshot-resolve-anchor-point target anchor)
   "Resolve ANCHOR to `(row . col-bytes)' in TARGET."
   (let* ((snap (if (buffer? target) (buffer-snapshot target) target))
          (off (snapshot-resolve-anchor snap anchor)))
     (call-with-values
       (lambda () (rope-byte->point (buffer-snapshot-rope snap) off))
+      cons)))
+
+(define (snapshot-resolve-anchor-point-utf16 target anchor)
+  "Resolve ANCHOR to 0-based LSP `(row . col-utf16)' in TARGET (`<buffer>' or
+`<buffer-snapshot>') (R4)."
+  (let* ((snap (target->snapshot 'snapshot-resolve-anchor-point-utf16 target))
+         (off (snapshot-resolve-anchor snap anchor)))
+    (call-with-values
+      (lambda () (rope-byte->point-utf16 (buffer-snapshot-rope snap) off))
       cons)))
 
 (define (anchor<? target a b)
@@ -770,8 +974,11 @@ history wrapped past FROM-VER."
     (false-if-exception (signal-condition! wait-cond))))
 
 (define (wait-outside-lock-for-tx! wait-cond)
+  (maybe-test-yield!)
   (if wait-cond
-      (perform-operation (wait-operation wait-cond))
+      (begin
+        (perform-operation (wait-operation wait-cond))
+        (maybe-test-yield!))
       (usleep 100)))
 
 (define (ensure-tx-wait-cond-locked! buf)
@@ -884,7 +1091,10 @@ history wrapped past FROM-VER."
 
 (define (buffer-replace! buf start-byte old-end-byte replacement)
   "Replace `[START-BYTE, OLD-END-BYTE)' in BUF with REPLACEMENT (string, bytevector,
-or `<rope>'). Returns `(values new-snapshot delta)'."
+or `<rope>'). Returns `(values new-snapshot delta)'. Short-circuits no-op edits
+(`START-BYTE == OLD-END-BYTE' with empty replacement) after bounds/UTF-8 validation,
+returning the current snapshot unchanged (`eq?') without bumping version, pushing
+undo, or invalidating caches (H2)."
   (assert-buffer 'buffer-replace! buf)
   (let ((rep-rope (cond
                    ((rope? replacement) replacement)
@@ -915,27 +1125,29 @@ or `<rope>'). Returns `(values new-snapshot delta)'."
                                    (ins-len (rope-byte-length rep-rope)))
                               (let-values (((new-rope delta)
                                             (rope-replace/delta rope start-byte old-end-byte rep-rope)))
-                                (let-values (((new-frags new-guard)
-                                              (fragments-apply-replace
-                                               frags start-byte old-end-byte ins-len
-                                               (atomic-box-ref (buffer-ext-guard-box buf)))))
-                                  (let* ((inv-delta (invert-rope-delta delta))
-                                         (new-staged (%make-buffer-snapshot
-                                                      (buffer-id buf)
-                                                      (buffer-snapshot-version staged)
-                                                      new-rope
-                                                      new-frags
-                                                      (buffer-snapshot-language staged)
-                                                      (buffer-snapshot-syntax-tree staged)
-                                                      (buffer-snapshot-syntax-version staged))))
-                                    (vector-set! top 0 new-rope)
-                                    (vector-set! top 1 new-frags)
-                                    (vector-set! top 2 (cons delta (vector-ref top 2)))
-                                    (vector-set! top 3 (cons inv-delta (vector-ref top 3)))
-                                    (vector-set! top 4 #t)
-                                    (atomic-box-set! (buffer-ext-guard-box buf) new-guard)
-                                    (atomic-box-set! (buffer-tx-staged-snap-box buf) new-staged)
-                                    (values 'staged new-staged delta))))))
+                                (if (and (= start-byte old-end-byte) (= ins-len 0))
+                                    (values 'noop staged delta)
+                                    (let-values (((new-frags new-guard)
+                                                  (fragments-apply-replace
+                                                   frags start-byte old-end-byte ins-len
+                                                   (atomic-box-ref (buffer-ext-guard-box buf)))))
+                                      (let* ((inv-delta (invert-rope-delta delta))
+                                             (new-staged (%make-buffer-snapshot
+                                                          (buffer-id buf)
+                                                          (buffer-snapshot-version staged)
+                                                          new-rope
+                                                          new-frags
+                                                          (buffer-snapshot-language staged)
+                                                          (buffer-snapshot-syntax-tree staged)
+                                                          (buffer-snapshot-syntax-version staged))))
+                                        (vector-set! top 0 new-rope)
+                                        (vector-set! top 1 new-frags)
+                                        (vector-set! top 2 (cons delta (vector-ref top 2)))
+                                        (vector-set! top 3 (cons inv-delta (vector-ref top 3)))
+                                        (vector-set! top 4 #t)
+                                        (atomic-box-set! (buffer-ext-guard-box buf) new-guard)
+                                        (atomic-box-set! (buffer-tx-staged-snap-box buf) new-staged)
+                                        (values 'staged new-staged delta)))))))
                            ;; Standalone edit (no active transaction)
                            (else
                             (let* ((snap (atomic-box-ref (buffer-snap-box buf)))
@@ -945,28 +1157,30 @@ or `<rope>'). Returns `(values new-snapshot delta)'."
                                    (ins-len (rope-byte-length rep-rope)))
                               (let-values (((new-rope delta)
                                             (rope-replace/delta rope start-byte old-end-byte rep-rope)))
-                                (let-values (((new-frags new-guard)
-                                              (fragments-apply-replace
-                                               frags start-byte old-end-byte ins-len
-                                               (atomic-box-ref (buffer-ext-guard-box buf)))))
-                                  (let* ((new-ver (+ ver 1))
-                                         (inv-delta (invert-rope-delta delta))
-                                         (new-snap (%make-buffer-snapshot
-                                                    (buffer-id buf)
-                                                    new-ver
-                                                    new-rope
-                                                    new-frags
-                                                    (buffer-snapshot-language snap)
-                                                    (buffer-snapshot-syntax-tree snap)
-                                                    (buffer-snapshot-syntax-version snap))))
-                                    (atomic-box-set! (buffer-ext-guard-box buf) new-guard)
-                                    (atomic-box-set! (buffer-snap-box buf) new-snap)
-                                    (enqueue-syntax-deltas-locked! buf ver new-ver (list delta))
-                                    (enqueue-display-deltas-locked! buf ver new-ver (list delta))
-                                    (commit-undo-node-locked! buf ver new-ver
-                                                              rope frags new-rope new-frags
-                                                              (list delta) (list inv-delta) 'edit)
-                                    (values 'committed new-snap delta))))))))))))
+                                (if (and (= start-byte old-end-byte) (= ins-len 0))
+                                    (values 'noop snap delta)
+                                    (let-values (((new-frags new-guard)
+                                                  (fragments-apply-replace
+                                                   frags start-byte old-end-byte ins-len
+                                                   (atomic-box-ref (buffer-ext-guard-box buf)))))
+                                      (let* ((new-ver (+ ver 1))
+                                             (inv-delta (invert-rope-delta delta))
+                                             (new-snap (%make-buffer-snapshot
+                                                        (buffer-id buf)
+                                                        new-ver
+                                                        new-rope
+                                                        new-frags
+                                                        (buffer-snapshot-language snap)
+                                                        (buffer-snapshot-syntax-tree snap)
+                                                        (buffer-snapshot-syntax-version snap))))
+                                        (atomic-box-set! (buffer-ext-guard-box buf) new-guard)
+                                        (atomic-box-set! (buffer-snap-box buf) new-snap)
+                                        (enqueue-syntax-deltas-locked! buf ver new-ver (list delta))
+                                        (enqueue-display-deltas-locked! buf ver new-ver (list delta))
+                                        (commit-undo-node-locked! buf ver new-ver
+                                                                  rope frags new-rope new-frags
+                                                                  (list delta) (list inv-delta) 'edit)
+                                        (values 'committed new-snap delta)))))))))))))
         (cond
          ((eq? status 'wait)
           (wait-outside-lock-for-tx! v1)
@@ -1366,6 +1580,7 @@ prompt-abort cleanup via `call-with-eval-cleanup')."
                                         #:old-tree edited-old
                                         #:slice-budget-us slice-budget-us
                                         #:cancel? cancel?)))
+                (maybe-test-yield!)
                 (let ((published?
                        (and (ok? res)
                             (publish-syntax-tree! buf target-ver lang (ok-value res)))))
@@ -1500,9 +1715,11 @@ called inside an active Fibers scheduler."
                                                           (or (> (buffer-snapshot-version cur) target-ver)
                                                               (not (eq? (buffer-snapshot-language cur) lang)))))))))
                                      (yield-current-task)
+                                     (maybe-test-yield!)
                                      (loop next-tree next-ver)))
                                  (begin
                                    (perform-operation (wait-operation wake-c))
+                                   (maybe-test-yield!)
                                    (loop eff-tree eff-ver))))))))
                  #:unwind? #t))))
           #t))))
@@ -1519,3 +1736,263 @@ called inside an active Fibers scheduler."
             (when c
               (false-if-exception (signal-condition! c))))
           #t))))
+
+;;; ============================================================================
+;;; 7. Cross-Structure Rope <-> Fragments Invariant Checker (H1)
+;;; ============================================================================
+
+(define (proper-exact-int-list? x)
+  (and (pair? x)
+       (let lp ((cur x))
+         (cond
+          ((null? cur) #t)
+          ((not (pair? cur)) #f)
+          ((not (exact-integer? (car cur))) #f)
+          (else (lp (cdr cur)))))))
+
+(define (inv-fail! msg . args)
+  (raise-assertion-error 'buffer-check-invariants! (apply format #f msg args)))
+
+(define (run-sub-invariant! thunk)
+  (with-exception-handler
+    (lambda (ex)
+      (if (assertion-failure? ex)
+          (raise-exception ex)
+          (inv-fail! "~a"
+                     (if (exception-with-message? ex)
+                         (exception-message ex)
+                         ex))))
+    thunk
+    #:unwind? #t))
+
+(define (check-rope-and-fragments-invariants! rope frags deep?)
+  (unless (rope? rope)
+    (inv-fail! "expected <rope>, got ~s" rope))
+  (run-sub-invariant! (lambda () (rope-check-invariants! rope #:deep? deep?)))
+  (unless (and (sumtree? frags)
+               (eq? (sumtree-spec frags) %fragments-spec))
+    (inv-fail! "expected fragments <sumtree> with %%fragments-spec, got ~s" frags))
+  (run-sub-invariant! (lambda () (sumtree-check-invariants! frags)))
+  (let ((rope-bytes (rope-byte-length rope))
+        (fsum (sumtree-summary frags)))
+    (unless (frag-summary? fsum)
+      (inv-fail! "invalid <frag-summary>: ~s" fsum))
+    (unless (= (frag-summary-visible-bytes fsum) rope-bytes)
+      (inv-fail! "visible bytes mismatch: fragments summary has ~a, rope has ~a"
+                 (frag-summary-visible-bytes fsum) rope-bytes))
+    (if (sumtree-empty? frags)
+        (begin
+          (unless (= rope-bytes 0)
+            (inv-fail! "empty fragments tree paired with non-empty rope (~a bytes)" rope-bytes))
+          (when (frag-summary-min-key fsum)
+            (inv-fail! "empty fragments summary has non-#f min-key: ~s"
+                       (frag-summary-min-key fsum)))
+          (when (frag-summary-max-key fsum)
+            (inv-fail! "empty fragments summary has non-#f max-key: ~s"
+                       (frag-summary-max-key fsum))))
+        (let ((first-min #f)
+              (prev-max #f)
+              (vis-acc 0))
+          (sumtree-for-each
+           (lambda (f)
+             (unless (fragment? f)
+               (inv-fail! "non-fragment leaf in fragments tree: ~s" f))
+             (let ((base (fragment-base f))
+                   (so (fragment-start-off f))
+                   (flen (fragment-len f))
+                   (vis? (fragment-visible? f))
+                   (fmin (fragment-min-key f))
+                   (fmax (fragment-max-key f)))
+               (unless (proper-exact-int-list? base)
+                 (inv-fail! "fragment base must be non-empty exact-integer list, got ~s" base))
+               (unless (exact-nonneg-int? so)
+                 (inv-fail! "fragment start-off must be non-negative exact integer, got ~s" so))
+               (unless (and (exact-integer? flen) (> flen 0))
+                 (inv-fail! "fragment len must be positive exact integer, got ~s" flen))
+               (unless (boolean? vis?)
+                 (inv-fail! "fragment visible? must be boolean, got ~s" vis?))
+               (let ((exp-min (frag-byte-key base so 0))
+                     (exp-max (frag-byte-key base so (- flen 1))))
+                 (unless (equal? fmin exp-min)
+                   (inv-fail! "fragment min-key mismatch: got ~s, expected ~s" fmin exp-min))
+                 (unless (equal? fmax exp-max)
+                   (inv-fail! "fragment max-key mismatch: got ~s, expected ~s" fmax exp-max)))
+               (if (= flen 1)
+                   (unless (equal? fmin fmax)
+                     (inv-fail! "1-byte fragment min-key ~s != max-key ~s" fmin fmax))
+                   (unless (key<? fmin fmax)
+                     (inv-fail! "fragment min-key ~s not < max-key ~s" fmin fmax)))
+               (when prev-max
+                 (unless (key<? prev-max fmin)
+                   (inv-fail! "fragment keys not strictly increasing: prev-max ~s >= min-key ~s"
+                              prev-max fmin)))
+               (unless first-min
+                 (set! first-min fmin))
+               (set! prev-max fmax)
+               (when vis?
+                 (set! vis-acc (+ vis-acc flen)))))
+           frags)
+          (unless (= vis-acc rope-bytes)
+            (inv-fail! "accumulated visible fragment bytes ~a != rope byte length ~a"
+                       vis-acc rope-bytes))
+          (unless (equal? (frag-summary-min-key fsum) first-min)
+            (inv-fail! "fragments summary min-key ~s != first fragment min-key ~s"
+                       (frag-summary-min-key fsum) first-min))
+          (unless (equal? (frag-summary-max-key fsum) prev-max)
+            (inv-fail! "fragments summary max-key ~s != last fragment max-key ~s"
+                       (frag-summary-max-key fsum) prev-max))))))
+
+(define (check-buffer-snapshot-invariants! snap deep?)
+  (let ((bid (buffer-snapshot-buffer-id snap))
+        (ver (buffer-snapshot-version snap))
+        (lang (buffer-snapshot-language snap))
+        (syn (buffer-snapshot-syntax-tree snap))
+        (sver (buffer-snapshot-syntax-version snap)))
+    (unless (and (exact-integer? bid) (> bid 0))
+      (inv-fail! "snapshot buffer-id must be positive exact integer, got ~s" bid))
+    (unless (exact-nonneg-int? ver)
+      (inv-fail! "snapshot version must be non-negative exact integer, got ~s" ver))
+    (check-rope-and-fragments-invariants! (buffer-snapshot-rope snap)
+                                          (buffer-snapshot-fragments snap)
+                                          deep?)
+    (unless (or (not lang) (ts-language? lang))
+      (inv-fail! "snapshot language must be #f or <ts-language>, got ~s" lang))
+    (if (not syn)
+        (unless (and (exact-integer? sver) (= sver -1))
+          (inv-fail! "snapshot without syntax-tree must have syntax-version -1, got ~s" sver))
+        (begin
+          (unless (ts-tree? syn)
+            (inv-fail! "snapshot syntax-tree must be #f or <ts-tree>, got ~s" syn))
+          (unless (ts-tree-alive? syn)
+            (inv-fail! "snapshot syntax-tree is freed/dead"))
+          (unless (ts-language? lang)
+            (inv-fail! "snapshot has syntax-tree without attached <ts-language>"))
+          (unless (eq? (ts-tree-language syn) lang)
+            (inv-fail! "snapshot syntax-tree language does not match snapshot language"))
+          (unless (and (exact-integer? sver) (>= sver 0) (<= sver ver))
+            (inv-fail! "snapshot syntax-version ~s out of [0, ~a]" sver ver))))))
+
+(define (check-buffer-undo-invariants! buf deep?)
+  (let-values (((pairs root-id cur-id undo-cnt max-entries)
+                (with-buffer-lock buf
+                  (lambda ()
+                    (values (hash-map->list cons (buffer-undo-table buf))
+                            (atomic-box-ref (buffer-undo-root-id-box buf))
+                            (atomic-box-ref (buffer-current-undo-box buf))
+                            (atomic-box-ref (buffer-undo-count-box buf))
+                            (buffer-max-undo-entries buf))))))
+    (let ((tbl (make-hash-table (max 16 (length pairs))))
+          (total (length pairs))
+          (visited (make-hash-table (max 16 (length pairs))))
+          (checked-pairs (make-hash-table 32)))
+      (define (check-pair! r fr)
+        (let ((seen-r (hashq-ref checked-pairs fr)))
+          (unless (and seen-r (memq r seen-r))
+            (check-rope-and-fragments-invariants! r fr deep?)
+            (hashq-set! checked-pairs fr (cons r (or seen-r '()))))))
+      (for-each
+       (lambda (p)
+         (let ((k (car p))
+               (node (cdr p)))
+           (unless (and (exact-nonneg-int? k)
+                        (undo-node? node)
+                        (= (undo-node-id node) k))
+             (inv-fail! "invalid undo-table entry ~s -> ~s" k node))
+           (hashv-set! tbl k node)))
+       pairs)
+      (unless (exact-nonneg-int? undo-cnt)
+        (inv-fail! "undo-count must be non-negative exact integer, got ~s" undo-cnt))
+      (unless (= total (+ undo-cnt 1))
+        (inv-fail! "undo-table size ~a != undo-count + 1 (~a)" total (+ undo-cnt 1)))
+      (when max-entries
+        (unless (<= undo-cnt max-entries)
+          (inv-fail! "undo-count ~a exceeds max-undo-entries ~a" undo-cnt max-entries)))
+      (let ((root-node (hashv-ref tbl root-id)))
+        (unless root-node
+          (inv-fail! "undo root-id ~s missing from undo-table" root-id))
+        (when (undo-node-parent-id root-node)
+          (inv-fail! "undo root ~a must have parent-id #f, got ~s"
+                     root-id (undo-node-parent-id root-node))))
+      (let visit! ((nid root-id))
+        (when (hashv-ref visited nid)
+          (inv-fail! "cycle detected in undo tree at node ~a" nid))
+        (hashv-set! visited nid #t)
+        (let* ((node (hashv-ref tbl nid))
+               (cids (undo-node-children-ids node))
+               (act (undo-node-active-child-id node)))
+          (unless (or (null? cids) (proper-exact-int-list? cids))
+            (inv-fail! "undo node ~a children-ids must be proper list of exact integers, got ~s"
+                       nid cids))
+          (unless (or (not act) (and (exact-integer? act) (pair? (memv act cids))))
+            (inv-fail! "undo node ~a active-child-id ~s not in children-ids ~s"
+                       nid act cids))
+          (check-pair! (undo-node-rope-before node) (undo-node-fragments-before node))
+          (check-pair! (undo-node-rope-after node) (undo-node-fragments-after node))
+          (let lp ((rest cids) (seen-cids '()))
+            (unless (null? rest)
+              (let ((cid (car rest)))
+                (when (memv cid seen-cids)
+                  (inv-fail! "undo node ~a has duplicate child id ~a" nid cid))
+                (let ((child (hashv-ref tbl cid)))
+                  (unless child
+                    (inv-fail! "undo node ~a references missing child id ~a" nid cid))
+                  (unless (eqv? (undo-node-parent-id child) nid)
+                    (inv-fail! "undo child ~a parent-id ~s != parent ~a"
+                               cid (undo-node-parent-id child) nid))
+                  (visit! cid)
+                  (lp (cdr rest) (cons cid seen-cids))))))))
+      (unless (hashv-ref visited cur-id)
+        (inv-fail! "current undo-id ~s not reachable from undo root ~a" cur-id root-id))
+      (unless (= (hash-count (const #t) visited) total)
+        (inv-fail! "undo-table has orphaned nodes: visited ~a of ~a"
+                   (hash-count (const #t) visited) total)))))
+
+(define* (buffer-check-invariants! target #:key (check-undo? #f) (deep? #f))
+  "Verify cross-structure invariants between TARGET's `<rope>' and `<fragment>'
+SumTree (plus snapshot metadata and, when `#:check-undo? #t' on a `<buffer>',
+the full branching undo tree). When `#:deep? #t', also forwards deep chunk
+summary/mask/seam verification to `rope-check-invariants!' (H3). TARGET may be
+a `<buffer>' or `<buffer-snapshot>'. Lock-free by default (`#:check-undo? #f').
+Returns `#t' or raises `&assertion'."
+  (let ((snap (cond
+               ((buffer-snapshot? target) target)
+               ((buffer? target) (buffer-snapshot target))
+               (else
+                (raise-assertion-error
+                 'buffer-check-invariants!
+                 (format #f "expected <buffer> or <buffer-snapshot>, got ~s" target))))))
+    (check-buffer-snapshot-invariants! snap deep?)
+    (when (buffer? target)
+      (let ((eol (buffer-eol-style target)))
+        (unless (memq eol '(lf crlf raw))
+          (inv-fail! "invalid buffer-eol-style ~s" eol))))
+    (when (and check-undo? (buffer? target))
+      (check-buffer-undo-invariants! target deep?))
+    #t))
+
+(define (resolve-buffer-snapshot-arg who target)
+  (cond
+   ((buffer-snapshot? target) target)
+   ((buffer? target) (buffer-snapshot target))
+   (else
+    (raise-assertion-error
+     who
+     (format #f "expected <buffer> or <buffer-snapshot>, got ~s" target)))))
+
+(define (buffer-fragment-count target)
+  "Return total number of `<fragment>' leaves (visible + tombstone) in TARGET."
+  (sumtree-item-count
+   (buffer-snapshot-fragments
+    (resolve-buffer-snapshot-arg 'buffer-fragment-count target))))
+
+(define (buffer-max-locus-depth target)
+  "Return maximum CRDT locus-key tuple length across all `<fragment>' leaves in
+TARGET (`0' when empty). Used for O(1)-depth regression testing (T5)."
+  (let ((frags (buffer-snapshot-fragments
+                (resolve-buffer-snapshot-arg 'buffer-max-locus-depth target))))
+    (if (sumtree-empty? frags)
+        0
+        (sumtree-fold (lambda (f acc)
+                        (max acc (length (fragment-min-key f))))
+                      0
+                      frags))))

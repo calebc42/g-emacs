@@ -665,7 +665,7 @@
                      "                               (ok (ok? (io-read-file p \"" file-reg-path "\")))))))\n"
                      "         (pty-out (utf8->string-lossy\n"
                      "                   (ok-value (call-with-pty\n"
-                     "                              '(\"/bin/sh\" \"-c\" \"echo pty-rpc-ok\")\n"
+                     "                              '(\"sh\" \"-c\" \"echo pty-rpc-ok\")\n"
                      "                              (lambda (pt) (pty-read-all pt))))))\n"
                      "         (pty-ok (and (string-contains pty-out \"pty-rpc-ok\") #t)))\n"
                      "    (list f pool-ok pty-ok)))"))))

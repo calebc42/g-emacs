@@ -34,7 +34,7 @@
 #endif
 
 #ifndef GUIXMACS_VERSION
-#define GUIXMACS_VERSION "0.1.0-m0"
+#define GUIXMACS_VERSION "0.1.0-m1"
 #endif
 
 /* ISO C11 -Wpedantic-clean adapter from typed C function pointer to scm_t_subr. */
@@ -166,6 +166,7 @@ char **gm_copy_process_environ (void);
 char *gm_getenv_dup (const char *name);
 
 void gm_init_utf8 (void);
+void gm_init_unicode (void);
 void gm_init_fds (void);
 void gm_init_pty (void);
 void gm_init_pool (void);

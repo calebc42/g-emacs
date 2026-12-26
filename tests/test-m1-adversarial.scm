@@ -170,8 +170,8 @@
          (r1 (bytevector->rope lead-bv))
          (r2 (bytevector->rope tail-bv))
          (joined (rope-concat r1 r2)))
-    (test-assert "3-way 2048B raw-lead + continuation coalesce preserves invariants (S-01, S-02)"
-      (rope-check-invariants! joined))
+    (test-assert "3-way 2048B raw-lead + continuation coalesce preserves invariants (S-01, S-02, H3)"
+      (rope-check-invariants! joined #:deep? #t))
     (test-assert "joined emoji is no longer raw bytes (S-02)"
       (not (rope-has-raw-bytes? joined)))
     (test-equal "joined emoji exact char count (1022 + 1 + 1022)"
@@ -182,8 +182,8 @@
          (r-right (bytevector->rope (u8-list->bytevector (append '(#x80) (bytevector->u8-list (make-bytevector 600 98))))))
          (r-both (rope-concat r-left r-right))
          (r-fixed (rope-replace r-both 601 601 (u8-list->bytevector '(#x9F #xA6)))))
-    (test-assert "fast-path seam guard merges newly formed 4-byte UTF-8 (S-03)"
-      (and (rope-check-invariants! r-fixed)
+    (test-assert "fast-path seam guard merges newly formed 4-byte UTF-8 (S-03, H3)"
+      (and (rope-check-invariants! r-fixed #:deep? #t)
            (not (rope-has-raw-bytes? r-fixed)))))
 
   ;; S-05: Lossless non-UTF-8 <os-path> rope-read-file (INV-U2)
@@ -271,7 +271,69 @@
         (test-assert "100 MiB incremental edit + snapshot + 60-row viewport < 2.0 ms median (D-02)"
           (< med-ms 2.0))
         (test-assert "post-edit 100 MiB SumTree invariants hold"
-          (sumtree-check-invariants! (display-snapshot-rows-sumtree last-ds)))))))
+          (sumtree-check-invariants! (display-snapshot-rows-sumtree last-ds)))
+        (test-assert "post-edit 100 MiB buffer cross-structure invariants hold (H1)"
+          (buffer-check-invariants! buf))
+        ;; G6 100 MiB (2.16M-row) incremental decoration toggle & O(1) wrap-width gate (< 2.0 ms each)
+        (let* ((rope-now (buffer-snapshot-rope (buffer-snapshot buf)))
+               (anc-inl (buffer-anchor-at buf (+ mid-byte 4) 'right))
+               (fold-end (rope-point->byte rope-now (+ mid-row 4) 0))
+               (measure-g6 (lambda (thunk)
+                             (let* ((t0 (monotonic-ns))
+                                    (_ (thunk))
+                                    (ds (display-map-snapshot dm))
+                                    (vp (display-snapshot-rows ds mid-row 60))
+                                    (dt-ms (/ (- (monotonic-ns) t0) 1000000.0)))
+                               (values dt-ms ds vp))))
+               (iid #f)
+               (fid #f))
+          (let*-values (((ms-inl ds-inl _vp1)
+                        (measure-g6 (lambda () (set! iid (display-map-add-inlay! dm anc-inl ":int")))))
+                       ((ms-rem ds-rem _vp2)
+                        (measure-g6 (lambda () (display-map-remove-inlay! dm iid))))
+                       ((ms-fld ds-fld _vp3)
+                        (measure-g6 (lambda () (set! fid (display-map-fold! dm mid-byte fold-end #:placeholder "...")))))
+                       ((ms-unf ds-unf _vp4)
+                        (measure-g6 (lambda () (display-map-unfold! dm fid))))
+                       ((ms-ww ds-ww _vp5)
+                        (measure-g6 (lambda () (display-map-set-wrap-width! dm 80)))))
+            (format #t "  [120Hz G6 gate] 100 MiB (~a rows): add-inlay=~,3f ms, rem-inlay=~,3f ms, fold=~,3f ms, unfold=~,3f ms, O(1)-wrap(80)=~,3f ms (gate < 2.0 ms)~%"
+                    total-rows ms-inl ms-rem ms-fld ms-unf ms-ww)
+            (test-assert (format #f "100 MiB G6a add-inlay+snap+60vp (~,3f ms < 2.0 ms)" ms-inl) (< ms-inl 2.0))
+            (test-assert (format #f "100 MiB G6a remove-inlay+snap+60vp (~,3f ms < 2.0 ms)" ms-rem) (< ms-rem 2.0))
+            (test-assert (format #f "100 MiB G6a fold+snap+60vp (~,3f ms < 2.0 ms)" ms-fld) (< ms-fld 2.0))
+            (test-assert (format #f "100 MiB G6a unfold+snap+60vp (~,3f ms < 2.0 ms)" ms-unf) (< ms-unf 2.0))
+            (test-assert (format #f "100 MiB G6b O(1) wrap-width(80)+snap+60vp (~,3f ms < 2.0 ms)" ms-ww) (< ms-ww 2.0))
+            (test-assert "100 MiB G6b O(1) wrap-width(80) reused rows-sumtree eq?"
+              (eq? (display-snapshot-rows-sumtree ds-unf) (display-snapshot-rows-sumtree ds-ww)))
+            (test-assert "100 MiB G6 post-decoration SumTree invariants hold"
+              (and (sumtree-check-invariants! (display-snapshot-rows-sumtree ds-inl))
+                   (sumtree-check-invariants! (display-snapshot-rows-sumtree ds-rem))
+                   (sumtree-check-invariants! (display-snapshot-rows-sumtree ds-fld))
+                   (sumtree-check-invariants! (display-snapshot-rows-sumtree ds-ww))))
+            ;; G7 100 MiB (2.16M-row) cached 60-row 120 Hz steady-state redraw gate (< 0.5 ms median)
+            (let* ((_ (display-map-end-frame! dm))
+                   (vp-first (display-snapshot-rows ds-ww mid-row 60))
+                   (_ (display-map-end-frame! dm))
+                   (misses-before (assq-ref (display-map-row-cache-stats dm) 'misses))
+                   (redraw-samples '())
+                   (vp-last #f))
+              (do ((k 0 (+ k 1))) ((>= k 25))
+                (let* ((t0 (monotonic-ns))
+                       (vp (display-snapshot-rows ds-ww mid-row 60))
+                       (_ (display-map-end-frame! dm))
+                       (dt (- (monotonic-ns) t0)))
+                  (set! redraw-samples (cons dt redraw-samples))
+                  (set! vp-last vp)))
+              (let ((redraw-med-ms (/ (median-ns redraw-samples) 1000000.0)))
+                (format #t "  [120Hz G7 gate] 100 MiB (~a rows): cached 60-row redraw+end-frame median=~,3f ms (gate < 0.5 ms)~%"
+                        total-rows redraw-med-ms)
+                (test-assert (format #f "100 MiB G7 cached 60-row redraw median (~,3f ms < 0.5 ms)" redraw-med-ms)
+                  (< redraw-med-ms 0.5))
+                (test-assert "100 MiB G7 cached 60-row redraw preserves 60/60 eq? <display-row>"
+                  (every eq? vp-first vp-last))
+                (test-equal "100 MiB G7 25 steady-state frames incur 0 cache misses"
+                            misses-before (assq-ref (display-map-row-cache-stats dm) 'misses))))))))))
 
 ;;; ============================================================================
 ;;; 4. Buffer, DisplayMap, Inspector & M0.5 Concurrency Cross-Checks
@@ -333,7 +395,9 @@
              (eval-handle-await h)
              (buffer-insert! buf 4 "-clean"))))
        #:parallelism 1 #:hz 100 #:drain? #f)
-      (test-equal "abort-to-prompt rolled back tx & released gate (M-02)" "base-clean" (buffer-text buf)))
+      (test-equal "abort-to-prompt rolled back tx & released gate (M-02)" "base-clean" (buffer-text buf))
+      (test-assert "post-abort rollback buffer & undo invariants hold (H1)"
+        (buffer-check-invariants! buf #:check-undo? #t)))
 
     ;; I-01: inspect-slot under object-limit = 3 on <display-snapshot> materializes <display-row>
     (let* ((img (make-live-image #:object-limit 3))

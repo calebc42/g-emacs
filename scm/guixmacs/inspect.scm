@@ -1299,6 +1299,51 @@
     #:priority 100)
 
    (register-describer!
+    'guixmacs:sumtree-map sumtree-map?
+    (lambda (img val ref)
+      (let* ((tree (sumtree-map-tree val))
+             (aug? (sumtree-map-augmented? val))
+             (base-slots
+              (list (inspect-make-slot img 'sumtree tree)
+                    (inspect-make-slot img 'min-entry (sumtree-map-min-entry val))
+                    (inspect-make-slot img 'max-entry (sumtree-map-max-entry val)))))
+        (make-description
+         'sumtree-map
+         (format #f "<sumtree-map size=~a height=~a~a>"
+                 (sumtree-map-size val)
+                 (sumtree-height tree)
+                 (if aug? " aug" ""))
+         #:object-ref ref
+         #:slots (if aug?
+                     (append base-slots
+                             (list (inspect-make-slot img 'aug-summary
+                                                      (sumtree-map-aug-summary val))))
+                     base-slots)
+         #:meta `((size . ,(sumtree-map-size val))
+                  (height . ,(sumtree-height tree))
+                  (empty? . ,(sumtree-map-empty? val))
+                  (augmented? . ,aug?)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:sumtree-set sumtree-set?
+    (lambda (img val ref)
+      (let ((tree (sumtree-set-tree val)))
+        (make-description
+         'sumtree-set
+         (format #f "<sumtree-set size=~a height=~a>"
+                 (sumtree-set-size val)
+                 (sumtree-height tree))
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'sumtree tree)
+                       (inspect-make-slot img 'min (sumtree-set-min val))
+                       (inspect-make-slot img 'max (sumtree-set-max val)))
+         #:meta `((size . ,(sumtree-set-size val))
+                  (height . ,(sumtree-height tree))
+                  (empty? . ,(sumtree-set-empty? val))))))
+    #:priority 100)
+
+   (register-describer!
     'guixmacs:text-summary text-summary?
     (lambda (_img val ref)
       (make-description
@@ -1351,7 +1396,8 @@
                   (chunks . ,(sumtree-item-count (rope-sumtree val)))
                   (height . ,(sumtree-height (rope-sumtree val)))
                   (has-raw-bytes? . ,(rope-has-raw-bytes? val))
-                  (has-tabs? . ,(rope-has-tabs? val))))))
+                  (has-tabs? . ,(rope-has-tabs? val))
+                  (has-cr? . ,(rope-has-cr? val))))))
     #:priority 100)
 
    (register-describer!
@@ -1540,6 +1586,7 @@
                        (inspect-make-slot img 'undo-node unode))
          #:meta `((id . ,(buffer-id val))
                   (name . ,(buffer-name val))
+                  (eol-style . ,(buffer-eol-style val))
                   (version . ,(buffer-snapshot-version snap))
                   (bytes . ,(rope-byte-length rope))
                   (lines . ,(rope-line-count rope))
@@ -1676,9 +1723,9 @@
     'guixmacs:display-map display-map?
     (lambda (img val ref)
       (let ((snap (display-map-snapshot val))
-            (inls (display-map-inlays val))
-            (flds (display-map-folds val))
-            (blks (display-map-blocks val)))
+            (in-cnt (display-map-inlay-count val))
+            (fl-cnt (display-map-fold-count val))
+            (bl-cnt (display-map-block-count val)))
         (make-description
          'display-map
          (format #f "<display-map ~s rows=~a tab=~a wrap=~a inlays=~a folds=~a blocks=~a>"
@@ -1686,20 +1733,28 @@
                  (display-snapshot-row-count snap)
                  (display-map-tab-width val)
                  (display-map-wrap-width val)
-                 (length inls)
-                 (length flds)
-                 (length blks))
+                 in-cnt
+                 fl-cnt
+                 bl-cnt)
          #:object-ref ref
          #:slots (list (inspect-make-slot img 'buffer (display-map-buffer val))
                        (inspect-make-slot img 'snapshot snap)
-                       (inspect-make-slot img 'inlays inls)
-                       (inspect-make-slot img 'folds flds)
-                       (inspect-make-slot img 'blocks blks))
+                       (inspect-make-slot img 'inlays (display-map-inlays val))
+                       (inspect-make-slot img 'folds (display-map-folds val))
+                       (inspect-make-slot img 'blocks (display-map-blocks val))
+                       (inspect-make-slot img 'inlay-map (display-map-inlay-map val))
+                       (inspect-make-slot img 'fold-map (display-map-fold-map val))
+                       (inspect-make-slot img 'block-map (display-map-block-map val)))
          #:meta `((tab-width . ,(display-map-tab-width val))
                   (wrap-width . ,(display-map-wrap-width val))
-                  (inlay-count . ,(length inls))
-                  (fold-count . ,(length flds))
-                  (block-count . ,(length blks))))))
+                  (word-wrap? . ,(and (display-map-break-opportunities-fn val) #t))
+                  (continuation-indent . ,(display-map-continuation-indent val))
+                  (inlay-count . ,in-cnt)
+                  (fold-count . ,fl-cnt)
+                  (block-count . ,bl-cnt)
+                  (rewrap-fiber-running? . ,(display-map-rewrap-fiber-running? val))
+                  (row-cache-limit . ,(display-map-row-cache-limit val))
+                  (row-cache-stats . ,(display-map-row-cache-stats val))))))
     #:priority 100)
 
    (register-describer!
@@ -1725,7 +1780,10 @@
                   (row-count . ,rcount)
                   (max-cols . ,(display-snapshot-max-cols val))
                   (tab-width . ,(display-snapshot-tab-width val))
-                  (wrap-width . ,(display-snapshot-wrap-width val))))))
+                  (wrap-width . ,(display-snapshot-wrap-width val))
+                  (word-wrap? . ,(and (display-snapshot-break-opportunities-fn val) #t))
+                  (continuation-indent . ,(display-snapshot-continuation-indent val))
+                  (rewrap-complete? . ,(display-snapshot-rewrap-complete? val))))))
     #:priority 100)
 
    (register-describer!
@@ -2153,6 +2211,23 @@
              (cons 'first-item (lambda () (sumtree-first-item val)))
              (cons 'last-item (lambda () (sumtree-last-item val))))
        key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:sumtree-map))
+      (let ((base (list (cons 'sumtree (lambda () (sumtree-map-tree val)))
+                        (cons 'min-entry (lambda () (sumtree-map-min-entry val)))
+                        (cons 'max-entry (lambda () (sumtree-map-max-entry val))))))
+        (inspect-lookup-alist-slot
+         who
+         (if (sumtree-map-augmented? val)
+             (append base (list (cons 'aug-summary (lambda () (sumtree-map-aug-summary val)))))
+             base)
+         key)))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:sumtree-set))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'sumtree (lambda () (sumtree-set-tree val)))
+             (cons 'min (lambda () (sumtree-set-min val)))
+             (cons 'max (lambda () (sumtree-set-max val))))
+       key))
      ((and entry (eq? (describer-entry-name entry) 'guixmacs:rope))
       (inspect-lookup-alist-slot
        who
@@ -2235,7 +2310,10 @@
              (cons 'snapshot (lambda () (display-map-snapshot val)))
              (cons 'inlays (lambda () (display-map-inlays val)))
              (cons 'folds (lambda () (display-map-folds val)))
-             (cons 'blocks (lambda () (display-map-blocks val))))
+             (cons 'blocks (lambda () (display-map-blocks val)))
+             (cons 'inlay-map (lambda () (display-map-inlay-map val)))
+             (cons 'fold-map (lambda () (display-map-fold-map val)))
+             (cons 'block-map (lambda () (display-map-block-map val))))
        key))
      ((and entry (eq? (describer-entry-name entry) 'guixmacs:display-snapshot))
       (inspect-lookup-alist-slot

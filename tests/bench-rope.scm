@@ -71,8 +71,7 @@
       (if (>= i n)
           acc
           (let* ((pos (modulo (* (+ i 1) 104729) (- (rope-byte-length r) 64)))
-                 (pos (let align ((b pos))
-                        (if (rope-valid-char-boundary? r b) b (align (- b 1)))))
+                 (pos (rope-clip-offset r pos 'left))
                  (s (monotonic-ns)))
             (call-with-values (lambda () (rope-replace/delta r pos pos ins))
               (lambda (r2 _delta)
@@ -110,26 +109,36 @@
   (rope-point->byte big-rope (modulo (+ 1000 (* (+ i 1) 1009)) total-l) 12))
 (define (c2b-fn i)
   (rope-char->byte big-rope (modulo (+ 25000 (* (+ i 1) 51193)) total-c)))
+(define (b2pu16-fn i)
+  (rope-byte->point-utf16 big-rope (modulo (+ 12288 (* (+ i 1) 51977)) total-b)))
+(define (p2bu16-fn i)
+  (rope-point-utf16->byte big-rope (modulo (+ 500 (* (+ i 1) 1009)) total-l) 12))
 
 (define b2p-cold-us (bench-lookup-pass "byte->point (cold)" b2p-fn 2000))
 (define p2b-cold-us (bench-lookup-pass "point->byte (cold)" p2b-fn 2000))
 (define c2b-cold-us (bench-lookup-pass "char->byte (cold)"  c2b-fn 2000))
+(define b2pu16-cold-us (bench-lookup-pass "byte->point-utf16 (cold)" b2pu16-fn 2000))
+(define p2bu16-cold-us (bench-lookup-pass "point-utf16->byte (cold)" p2bu16-fn 2000))
 
 ;; Warm pass over the same 2,000 offsets now that their chunk masks are cached
 (define b2p-warm-us (bench-lookup-pass "byte->point (warm)" b2p-fn 2000))
 (define p2b-warm-us (bench-lookup-pass "point->byte (warm)" p2b-fn 2000))
 (define c2b-warm-us (bench-lookup-pass "char->byte (warm)"  c2b-fn 2000))
+(define b2pu16-warm-us (bench-lookup-pass "byte->point-utf16 (warm)" b2pu16-fn 2000))
+(define p2bu16-warm-us (bench-lookup-pass "point-utf16->byte (warm)" p2bu16-fn 2000))
 
 ;; Gate summary
 (define load-ok? (< load-ms 250.0))
 (define edit-ok? (< edit-med-us 10.0))
-(define cold-ok? (and (< b2p-cold-us 2.5) (< p2b-cold-us 2.5) (< c2b-cold-us 2.5)))
-(define warm-ok? (and (< b2p-warm-us 1.0) (< p2b-warm-us 1.0) (< c2b-warm-us 1.0)))
+(define cold-ok? (and (< b2p-cold-us 2.5) (< p2b-cold-us 2.5) (< c2b-cold-us 2.5)
+                      (< b2pu16-cold-us 2.5) (< p2bu16-cold-us 2.5)))
+(define warm-ok? (and (< b2p-warm-us 1.0) (< p2b-warm-us 1.0) (< c2b-warm-us 1.0)
+                      (< b2pu16-warm-us 1.0) (< p2bu16-warm-us 1.0)))
 
-(format #t "Gates: load<250ms=~a (~,2fms), edit<10us=~a (~,2fus), cold<2.5us=~a (~,3f/~,3f/~,3fus), warm<1.0us=~a (~,3f/~,3f/~,3fus)~%"
+(format #t "Gates: load<250ms=~a (~,2fms), edit<10us=~a (~,2fus), cold<2.5us=~a (~,3f/~,3f/~,3f/~,3f/~,3fus), warm<1.0us=~a (~,3f/~,3f/~,3f/~,3f/~,3fus)~%"
         load-ok? load-ms
         edit-ok? edit-med-us
-        cold-ok? b2p-cold-us p2b-cold-us c2b-cold-us
-        warm-ok? b2p-warm-us p2b-warm-us c2b-warm-us)
+        cold-ok? b2p-cold-us p2b-cold-us c2b-cold-us b2pu16-cold-us p2bu16-cold-us
+        warm-ok? b2p-warm-us p2b-warm-us c2b-warm-us b2pu16-warm-us p2bu16-warm-us)
 
 (exit (if (and load-ok? edit-ok? cold-ok? warm-ok?) 0 1))

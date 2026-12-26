@@ -57,6 +57,8 @@
             %eval-cleanup-box
             %eval-cancel-defer-box
             %eval-abort-check
+            %test-yield-hook
+            maybe-test-yield!
             call-with-eval-cleanup
             call-with-managed-resource
             register-after-gc-callback!
@@ -501,6 +503,11 @@ inside MAX-WIRE-BYTES so the truncated output itself stays within the cap."
 (define-once %eval-cleanup-box (make-parameter #f))
 (define-once %eval-cancel-defer-box (make-parameter #f))
 (define-once %eval-abort-check (make-parameter #f))
+(define-once %test-yield-hook (make-parameter #f))
+
+(define-inlinable (maybe-test-yield!)
+  (let ((h (%test-yield-hook)))
+    (when h (h))))
 
 (define (with-nonblocking-lock lock thunk)
   "Execute strictly non-suspending THUNK while holding atomic LOCK.
@@ -543,7 +550,9 @@ via `yield-current-task'. Preserves multiple return values and introduces zero
                   (let ((chk (%eval-abort-check)))
                     (when chk (chk))))))
             (cond
-             ((current-scheduler) (yield-current-task))
+             ((current-scheduler)
+              (yield-current-task)
+              (maybe-test-yield!))
              ((>= spins 16) (usleep 50)))
             (acquire (+ spins 1)))))))
 

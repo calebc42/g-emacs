@@ -315,6 +315,7 @@ scm_init_guixmacs_kernel (void)
   scm_c_define ("GM_ENAMETOOLONG", scm_from_int (ENAMETOOLONG));
 
   gm_init_utf8 ();
+  gm_init_unicode ();
   gm_init_fds ();
   gm_init_pty ();
   gm_init_pool ();

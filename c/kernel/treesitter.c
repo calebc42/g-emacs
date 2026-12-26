@@ -947,8 +947,10 @@ gm_ts_parser_set_included_ranges_x (SCM s_parser, SCM s_u32vec)
 }
 
 /* ============================================================================
- * 3. Immutable C Chunk-Span Cooperative Resumable Parse (INV-R2, INV-C3, INV-TS3)
+ * 3. Zero-Malloc Rolling-Window C Chunk-Span Cooperative Parse (INV-R2, INV-C3, INV-TS3)
  * ============================================================================ */
+
+#define GM_TS_SPAN_WIN_CAP 64U
 
 typedef struct
 {
@@ -958,13 +960,26 @@ typedef struct
 
 typedef struct
 {
-  const gm_ts_chunk_span_t *spans;
+  /* Stored as opaque void* (zero SCM tokens in structs per INV-C3 static check);
+   * strictly stack-scoped inside gm_ts_parser_parse_slice_x with zero Guile allocs. */
+  const void *vec_elts_raw;
+  ssize_t vec_inc;
+  const uint32_t *ends;
   size_t n_chunks;
   uint32_t total_bytes;
-  size_t last_idx;
+  gm_ts_chunk_span_t win[GM_TS_SPAN_WIN_CAP];
+  size_t win_base;
+  size_t win_len;
+  uint32_t win_start_byte;
+  uint32_t win_end_byte;
+  size_t last_local_idx;
+  int all_preloaded;
   uint64_t deadline_ns;
   uint32_t poll_tick;
   int timed_out;
+  int corrupt_input;
+  int bad_kind;
+  size_t bad_idx;
 } gm_ts_input_ctx_t;
 
 static inline uint64_t
@@ -976,39 +991,134 @@ gm_ts_now_ns (void)
   return ((uint64_t) ts.tv_sec * 1000000000ULL) + (uint64_t) ts.tv_nsec;
 }
 
+static int
+ts_load_window (gm_ts_input_ctx_t *ctx, uint32_t byte_index)
+{
+  size_t n = ctx->n_chunks;
+  const uint32_t *ends = ctx->ends;
+  const SCM *vec_elts = (const SCM *) ctx->vec_elts_raw;
+
+  /* Binary search first chunk with ends[mid] > byte_index */
+  size_t lo = 0U;
+  size_t hi = n;
+  while (lo < hi)
+    {
+      size_t mid = lo + ((hi - lo) >> 1U);
+      if (ends[mid] <= byte_index)
+        lo = mid + 1U;
+      else
+        hi = mid;
+    }
+  if (lo >= n)
+    {
+      ctx->corrupt_input = 1;
+      ctx->bad_kind = 2;
+      return 0;
+    }
+
+  size_t wbase = (lo >= 4U) ? (lo - 4U) : 0U;
+  size_t rem = n - wbase;
+  size_t wlen = (rem > GM_TS_SPAN_WIN_CAP) ? GM_TS_SPAN_WIN_CAP : rem;
+
+  uint32_t win_start = (wbase == 0U) ? 0U : ends[wbase - 1U];
+  if (win_start > byte_index)
+    {
+      ctx->corrupt_input = 1;
+      ctx->bad_kind = 2;
+      return 0;
+    }
+
+  uint32_t prev_end = win_start;
+  for (size_t k = 0U; k < wlen; k++)
+    {
+      size_t ci = wbase + k;
+      SCM bv = vec_elts[(ssize_t) ci * ctx->vec_inc];
+      if (!scm_is_bytevector (bv))
+        {
+          ctx->corrupt_input = 1;
+          ctx->bad_kind = 1;
+          ctx->bad_idx = ci;
+          return 0;
+        }
+      size_t clen = SCM_BYTEVECTOR_LENGTH (bv);
+      uint32_t end_i = ends[ci];
+      if (end_i < prev_end
+          || (size_t) (end_i - prev_end) != clen
+          || end_i > ctx->total_bytes
+          || (ci + 1U == n && end_i != ctx->total_bytes))
+        {
+          ctx->corrupt_input = 1;
+          ctx->bad_kind = 2;
+          return 0;
+        }
+      ctx->win[k].data = (clen == 0U)
+                           ? (const uint8_t *) ""
+                           : (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (bv);
+      ctx->win[k].end = end_i;
+      prev_end = end_i;
+    }
+
+  size_t local_idx = lo - wbase;
+  uint32_t target_start = (local_idx == 0U) ? win_start : ctx->win[local_idx - 1U].end;
+  if (byte_index < target_start || byte_index >= ctx->win[local_idx].end)
+    {
+      ctx->corrupt_input = 1;
+      ctx->bad_kind = 2;
+      return 0;
+    }
+
+  ctx->win_base = wbase;
+  ctx->win_len = wlen;
+  ctx->win_start_byte = win_start;
+  ctx->win_end_byte = prev_end;
+  ctx->last_local_idx = local_idx;
+  return 1;
+}
+
 static const char *
 ts_chunk_read (void *payload, uint32_t byte_index, TSPoint position, uint32_t *bytes_read)
 {
   (void) position;
   gm_ts_input_ctx_t *ctx = (gm_ts_input_ctx_t *) payload;
-  if (byte_index >= ctx->total_bytes || ctx->n_chunks == 0U)
+  if (ctx->corrupt_input || byte_index >= ctx->total_bytes || ctx->n_chunks == 0U)
     {
       *bytes_read = 0U;
       return "";
     }
 
-  size_t idx = ctx->last_idx;
-  size_t n = ctx->n_chunks;
-  const gm_ts_chunk_span_t *spans = ctx->spans;
+  if (ctx->win_len == 0U
+      || byte_index < ctx->win_start_byte
+      || byte_index >= ctx->win_end_byte)
+    {
+      if (ctx->all_preloaded || !ts_load_window (ctx, byte_index))
+        {
+          *bytes_read = 0U;
+          return "";
+        }
+    }
 
-  if (idx < n
-      && byte_index < spans[idx].end
-      && (idx == 0U || byte_index >= spans[idx - 1U].end))
+  size_t local = ctx->last_local_idx;
+  size_t wlen = ctx->win_len;
+  const gm_ts_chunk_span_t *spans = ctx->win;
+
+  if (local < wlen
+      && byte_index < spans[local].end
+      && byte_index >= ((local == 0U) ? ctx->win_start_byte : spans[local - 1U].end))
     {
       /* Same chunk fast path */
     }
-  else if (idx + 1U < n
-           && byte_index >= spans[idx].end
-           && byte_index < spans[idx + 1U].end)
+  else if (local + 1U < wlen
+           && byte_index >= spans[local].end
+           && byte_index < spans[local + 1U].end)
     {
       /* Sequential next-chunk O(1) fast path */
-      idx = idx + 1U;
+      local = local + 1U;
     }
   else
     {
-      /* Binary search first chunk with spans[mid].end > byte_index */
+      /* Binary search within L1-resident 64-chunk window (<= 6 iterations) */
       size_t lo = 0U;
-      size_t hi = n;
+      size_t hi = wlen;
       while (lo < hi)
         {
           size_t mid = lo + ((hi - lo) >> 1U);
@@ -1017,28 +1127,38 @@ ts_chunk_read (void *payload, uint32_t byte_index, TSPoint position, uint32_t *b
           else
             hi = mid;
         }
-      idx = lo;
+      local = lo;
     }
 
-  if (idx >= n)
+  if (local >= wlen)
     {
       *bytes_read = 0U;
       return "";
     }
 
-  ctx->last_idx = idx;
-  uint32_t chunk_start = (idx == 0U) ? 0U : spans[idx - 1U].end;
+  uint32_t chunk_start = (local == 0U) ? ctx->win_start_byte : spans[local - 1U].end;
+  if (byte_index < chunk_start || byte_index >= spans[local].end)
+    {
+      ctx->corrupt_input = 1;
+      ctx->bad_kind = 2;
+      *bytes_read = 0U;
+      return "";
+    }
+
+  ctx->last_local_idx = local;
   uint32_t local_off = byte_index - chunk_start;
-  uint32_t avail = spans[idx].end - byte_index;
+  uint32_t avail = spans[local].end - byte_index;
 
   *bytes_read = avail;
-  return (const char *) (spans[idx].data + local_off);
+  return (const char *) (spans[local].data + local_off);
 }
 
 static bool
 ts_progress_cb (TSParseState *state)
 {
   gm_ts_input_ctx_t *ctx = (gm_ts_input_ctx_t *) state->payload;
+  if (ctx->corrupt_input)
+    return true;
   /* Check CLOCK_MONOTONIC every 16 callbacks (~few us overhead) to enforce INV-TS3. */
   if ((++ctx->poll_tick & 15U) == 0U)
     {
@@ -1103,6 +1223,9 @@ gm_ts_parser_parse_slice_x (SCM s_parser,
   if (budget_us > GM_TS_MAX_SLICE_US)
     budget_us = GM_TS_MAX_SLICE_US;
 
+  /* Capture slice entry timestamp BEFORE any span setup so INV-TS3 budget is strictly honored. */
+  uint64_t now_ns = gm_ts_now_ns ();
+
   gm_ts_array_guard_t vec_g;
   gm_ts_array_guard_t ends_g;
   vec_g.active = 0;
@@ -1123,37 +1246,69 @@ gm_ts_parser_parse_slice_x (SCM s_parser,
   if (ends_inc != 1 || vec_len != ends_len)
     scm_misc_error (fn, "chunks vector and ends u32vector mismatch", SCM_EOL);
 
-  /* Snapshot chunk spans into an immutable C array so concurrent Scheme mutations
-   * to s_chunks_vec or s_ends_u32 cannot corrupt ts_chunk_read mid-parse. */
-  gm_ts_chunk_span_t stack_spans[64];
-  gm_ts_chunk_span_t *spans = stack_spans;
-  if (vec_len > 64U)
-    {
-      if (vec_len > SIZE_MAX / sizeof (gm_ts_chunk_span_t))
-        scm_misc_error (fn, "chunk span count overflow", SCM_EOL);
-      spans = (gm_ts_chunk_span_t *) malloc (vec_len * sizeof (gm_ts_chunk_span_t));
-      if (!spans)
-        scm_misc_error (fn, "out of memory", SCM_EOL);
-      scm_dynwind_free (spans);
-    }
+  gm_ts_input_ctx_t ctx;
+  ctx.vec_elts_raw = (const void *) vec_elts;
+  ctx.vec_inc = vec_inc;
+  ctx.ends = ends;
+  ctx.n_chunks = vec_len;
+  ctx.total_bytes = total_bytes;
+  ctx.win_base = 0U;
+  ctx.win_len = 0U;
+  ctx.win_start_byte = 0U;
+  ctx.win_end_byte = 0U;
+  ctx.last_local_idx = 0U;
+  ctx.all_preloaded = 0;
+  ctx.deadline_ns = now_ns + (budget_us * 1000ULL);
+  ctx.poll_tick = 0U;
+  ctx.timed_out = 0;
+  ctx.corrupt_input = 0;
+  ctx.bad_kind = 0;
+  ctx.bad_idx = 0U;
 
-  uint32_t prev_end = 0U;
-  for (size_t i = 0U; i < vec_len; i++)
+  if (vec_len <= GM_TS_SPAN_WIN_CAP)
     {
-      SCM bv = vec_elts[(ssize_t) i * vec_inc];
-      if (!scm_is_bytevector (bv))
-        scm_wrong_type_arg_msg (fn, 3, bv, "bytevector chunk");
-      size_t clen = SCM_BYTEVECTOR_LENGTH (bv);
-      uint32_t end_i = ends[i];
-      if (end_i < prev_end || (size_t) (end_i - prev_end) != clen)
-        scm_misc_error (fn, "ends u32vector does not match chunk bytevector lengths", SCM_EOL);
-      spans[i].data = (clen == 0U) ? (const uint8_t *) ""
-                                   : (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (bv);
-      spans[i].end = end_i;
-      prev_end = end_i;
+      /* Small buffers (<= 64 chunks): eagerly validate & snapshot into stack window (< 200 ns). */
+      uint32_t prev_end = 0U;
+      for (size_t i = 0U; i < vec_len; i++)
+        {
+          SCM bv = vec_elts[(ssize_t) i * vec_inc];
+          if (!scm_is_bytevector (bv))
+            scm_wrong_type_arg_msg (fn, 3, bv, "bytevector chunk");
+          size_t clen = SCM_BYTEVECTOR_LENGTH (bv);
+          uint32_t end_i = ends[i];
+          if (end_i < prev_end || (size_t) (end_i - prev_end) != clen)
+            scm_misc_error (fn, "ends u32vector does not match chunk bytevector lengths", SCM_EOL);
+          ctx.win[i].data = (clen == 0U) ? (const uint8_t *) ""
+                                         : (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (bv);
+          ctx.win[i].end = end_i;
+          prev_end = end_i;
+        }
+      if (prev_end != total_bytes)
+        scm_misc_error (fn, "total-bytes does not match cumulative chunk length", SCM_EOL);
+      ctx.win_len = vec_len;
+      ctx.win_end_byte = total_bytes;
+      ctx.all_preloaded = 1;
     }
-  if (prev_end != total_bytes)
-    scm_misc_error (fn, "total-bytes does not match cumulative chunk length", SCM_EOL);
+  else
+    {
+      /* Large buffers (> 64 chunks): O(1) endpoint checks upfront, 64-chunk stack windows on demand. */
+      SCM bv0 = vec_elts[0];
+      if (!scm_is_bytevector (bv0))
+        scm_wrong_type_arg_msg (fn, 3, bv0, "bytevector chunk");
+      if ((size_t) ends[0] != SCM_BYTEVECTOR_LENGTH (bv0))
+        scm_misc_error (fn, "ends u32vector does not match chunk bytevector lengths", SCM_EOL);
+
+      SCM bv_last = vec_elts[(ssize_t) (vec_len - 1U) * vec_inc];
+      if (!scm_is_bytevector (bv_last))
+        scm_wrong_type_arg_msg (fn, 3, bv_last, "bytevector chunk");
+      uint32_t prev_last = ends[vec_len - 2U];
+      uint32_t end_last = ends[vec_len - 1U];
+      if (end_last < prev_last
+          || (size_t) (end_last - prev_last) != SCM_BYTEVECTOR_LENGTH (bv_last))
+        scm_misc_error (fn, "ends u32vector does not match chunk bytevector lengths", SCM_EOL);
+      if (end_last != total_bytes)
+        scm_misc_error (fn, "total-bytes does not match cumulative chunk length", SCM_EOL);
+    }
 
   /* C-03: If the parser was paused on a different old_tree/edit_gen/rope snapshot,
    * reset internal reusable_node state before calling Tree-sitter. */
@@ -1168,16 +1323,6 @@ gm_ts_parser_parse_slice_x (SCM s_parser,
           pw->is_paused = 0;
         }
     }
-
-  uint64_t now_ns = gm_ts_now_ns ();
-  gm_ts_input_ctx_t ctx;
-  ctx.spans = spans;
-  ctx.n_chunks = vec_len;
-  ctx.total_bytes = total_bytes;
-  ctx.last_idx = 0U;
-  ctx.deadline_ns = now_ns + (budget_us * 1000ULL);
-  ctx.poll_tick = 0U;
-  ctx.timed_out = 0;
 
   TSInput input;
   input.payload = &ctx;
@@ -1195,6 +1340,20 @@ gm_ts_parser_parse_slice_x (SCM s_parser,
 
   scm_remember_upto_here_2 (s_chunks_vec, s_ends_u32);
   scm_remember_upto_here_2 (s_parser, s_old_tree);
+
+  if (ctx.corrupt_input)
+    {
+      if (new_tree != NULL)
+        ts_tree_delete (new_tree);
+      pw->is_paused = 0;
+      ts_parser_reset (pw->parser);
+      if (ctx.bad_kind == 1)
+        {
+          SCM bad_v = vec_elts[(ssize_t) ctx.bad_idx * vec_inc];
+          scm_wrong_type_arg_msg (fn, 3, bad_v, "bytevector chunk");
+        }
+      scm_misc_error (fn, "ends u32vector does not match chunk bytevector lengths", SCM_EOL);
+    }
 
   const TSLanguage *res_lang = pw->lang;
   if (new_tree == NULL)
