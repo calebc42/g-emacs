@@ -4,10 +4,18 @@
 (define-module (guixmacs boot)
   #:use-module (guixmacs kernel raw)
   #:use-module (guixmacs env)
+  #:use-module ((guixmacs result) #:select (ok? ok-value err-error))
   #:autoload (guixmacs repl) (run-interactive-repl
                               run-repl-daemon
                               run-repl-client
                               run-repl-oneshot)
+  #:autoload (guixmacs app tty) (tty-cli-config-socket-path
+                                 tty-cli-config-listen?
+                                 tty-cli-config-theme
+                                 tty-cli-config-eval-exprs
+                                 tty-cli-config-file-specs
+                                 parse-tty-cli-args
+                                 run-tty-workbench)
   #:export (%expected-kernel-abi
             guixmacs-main))
 
@@ -42,7 +50,12 @@
     "                          Evaluate EXPR once on a running daemon and exit\n"
     "  --rpc [--socket PATH] METHOD [PARAMS-SEXP]\n"
     "                          Invoke one-shot RPC method on a running daemon\n"
-    "  -h, --help              Display this help message\n")))
+    "  -h, --help              Display this help message\n"
+    "\n"
+    "Milestone 2 Terminal UI (-nw) options:\n"
+    "  -nw, --no-window-system [--listen | --socket PATH] [--theme dark|light]\n"
+    "                          [--eval EXPR]... [--] [+LINE[:COL]] [FILE...]\n"
+    "                          Launch interactive Compose terminal editor\n")))
 
 (define (eval-all-in-user-module expr-str)
   (save-module-excursion
@@ -202,6 +215,16 @@ Returns `(values valid? sock method params)'."
            (else
             (loop (cdr xs) sock (cons a pos))))))))
 
+(define (has-nw-flag? args)
+  (let loop ((xs args))
+    (cond
+     ((null? xs) #f)
+     ((string=? (car xs) "--") #f)
+     ((or (string=? (car xs) "-nw")
+          (string=? (car xs) "--no-window-system"))
+      #t)
+     (else (loop (cdr xs))))))
+
 (define (guixmacs-main args)
   (let ((abi (gm-kernel-abi-version)))
     (unless (= abi %expected-kernel-abi)
@@ -236,6 +259,18 @@ Returns `(values valid? sock method params)'."
                (string=? (car rest) "-h")))
       (print-help)
       0)
+     ((has-nw-flag? rest)
+      (let ((pres (parse-tty-cli-args rest)))
+        (if (ok? pres)
+            (let ((cfg (ok-value pres)))
+              (run-tty-workbench #:socket-path (tty-cli-config-socket-path cfg)
+                                 #:listen? (tty-cli-config-listen? cfg)
+                                 #:theme (tty-cli-config-theme cfg)
+                                 #:eval-exprs (tty-cli-config-eval-exprs cfg)
+                                 #:file-specs (tty-cli-config-file-specs cfg)))
+            (begin
+              (format (current-error-port) "guixmacs: ~a~%" (err-error pres))
+              2))))
      ((and (string=? (car rest) "--eval")
            (pair? (cdr rest))
            (null? (cddr rest)))

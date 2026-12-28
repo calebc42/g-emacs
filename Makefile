@@ -94,8 +94,8 @@ GUILD_FLAGS := -O2 \
                -Wshadowed-toplevel
 
 # --- Primary Targets ---
-.PHONY: all check check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-stress \
-        check-ubsan bench-boot bench-rope repl daemon install clean print-config check-toolchain
+.PHONY: all check check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-snapshot check-compose check-tty check-modifier check-ui-layout check-foundation check-layout check-editor-surface check-nw check-stress \
+        check-ubsan bench-boot bench-rope bench-compose bench-tty repl daemon nw nw-dev install clean print-config check-toolchain
 
 all: check-toolchain $(KERNEL_LIB) $(LAUNCHER_BIN) $(SCM_GOS) $(CORE_GO)
 
@@ -200,7 +200,15 @@ repl: check-toolchain $(LAUNCHER_BIN)
 daemon: check-toolchain $(LAUNCHER_BIN)
 	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(DEV_ENV) $(LAUNCHER_BIN) --daemon $(if $(SOCKET),--socket=$(SOCKET),)
 
-check: check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-stress
+ARGS ?=
+
+nw: check-toolchain $(LAUNCHER_BIN) $(CORE_GO)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) -nw $(ARGS)
+
+nw-dev: check-toolchain $(LAUNCHER_BIN)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(DEV_ENV) $(LAUNCHER_BIN) -nw $(ARGS)
+
+check: check-invariants check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-snapshot check-compose check-tty check-modifier check-ui-layout check-foundation check-layout check-editor-surface check-nw check-stress
 
 check-invariants: $(KERNEL_LIB) $(LAUNCHER_BIN)
 	bash tests/test-static-invariants.sh $(KERNEL_LIB) $(LAUNCHER_BIN)
@@ -212,7 +220,7 @@ check-image: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-image.scm
 
 check-inspect: $(LAUNCHER_BIN) $(CORE_GO)
-	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-inspect.scm
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-inspect.scm
 
 check-repl: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-repl.scm
@@ -236,6 +244,39 @@ check-display-map: $(LAUNCHER_BIN) $(CORE_GO)
 check-m1-adversarial: $(LAUNCHER_BIN) $(CORE_GO)
 	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-m1-adversarial.scm
 
+check-snapshot: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-snapshot-mvcc.scm
+
+check-compose: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-compose-runtime.scm
+
+bench-compose: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/bench-compose.scm
+
+check-tty: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-tty-protocol.scm
+
+check-modifier: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-ui-modifier.scm
+
+check-ui-layout: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-ui-layout.scm
+
+check-foundation: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-ui-foundation.scm
+
+check-layout: $(LAUNCHER_BIN) $(CORE_GO)
+	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-layout-golden.scm
+
+check-editor-surface: $(LAUNCHER_BIN) $(CORE_GO)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-editor-surface.scm
+
+check-nw: $(LAUNCHER_BIN) $(CORE_GO)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-m2e-nw.scm
+
+bench-tty: $(LAUNCHER_BIN) $(CORE_GO)
+	TS_GRAMMAR_PATHS="$(TS_GRAMMAR_PATHS)" $(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/bench-tty-frame.scm
+
 check-stress: $(LAUNCHER_BIN) $(CORE_GO)
 	$(RUN_ENV) $(LAUNCHER_BIN) --run-script tests/test-fibers-stress.scm
 
@@ -243,7 +284,7 @@ check-ubsan:
 	$(MAKE) BUILD_DIR=build-ubsan \
 	  CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" \
 	  LDFLAGS="-fsanitize=undefined" \
-	  clean all check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-stress
+	  clean all check-unit check-image check-inspect check-repl check-rope check-treesitter check-buffer check-display-map check-m1-adversarial check-snapshot check-compose check-tty check-modifier check-ui-layout check-foundation check-layout check-editor-surface check-nw check-stress
 	rm -rf build-ubsan
 
 bench-boot: $(LAUNCHER_BIN) $(CORE_GO)

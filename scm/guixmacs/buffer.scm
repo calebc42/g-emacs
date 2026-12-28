@@ -32,7 +32,8 @@
   ;; INV-B5: strictly lazy Fibers autoloads (avoid shadowing core `wait')
   #:autoload (fibers) (spawn-fiber)
   #:autoload (fibers conditions) (make-condition signal-condition! wait-operation)
-  #:autoload (fibers operations) (perform-operation)
+  #:autoload (fibers operations) (perform-operation choice-operation wrap-operation)
+  #:autoload (fibers timers) (sleep-operation)
   #:autoload (fibers scheduler) (current-scheduler yield-current-task)
   #:export (;; Anchors
             <anchor>
@@ -1638,12 +1639,17 @@ version and publish the resulting `<ts-tree>' onto `<buffer-snapshot>'. Returns
   (assert-buffer 'buffer-syntax-fiber-running? buf)
   (and (atomic-box-ref (buffer-syntax-session-box buf)) #t))
 
-(define* (start-buffer-syntax-fiber! buf #:key (slice-budget-us 500) (on-parse #f))
+(define* (start-buffer-syntax-fiber! buf #:key (slice-budget-us 500) (debounce-ms 0) (on-parse #f))
   "Spawn a coalesced background syntax-maintainer Fiber for BUF using a single
 per-session condition token (zero helper fibers, zero stop/restart ABA). Must be
-called inside an active Fibers scheduler."
+called inside an active Fibers scheduler. When DEBOUNCE-MS > 0, incremental
+edits coalesce until typing pauses for DEBOUNCE-MS milliseconds."
   (assert-buffer 'start-buffer-syntax-fiber! buf)
   (require-fibers-scheduler 'start-buffer-syntax-fiber!)
+  (unless (exact-nonneg-int? debounce-ms)
+    (raise-assertion-error 'start-buffer-syntax-fiber!
+                           (format #f "debounce-ms must be non-negative exact integer, got ~s"
+                                   debounce-ms)))
   (when (and on-parse (not (procedure? on-parse)))
     (raise-assertion-error 'start-buffer-syntax-fiber!
                            "on-parse must be #f or a procedure"))
@@ -1701,22 +1707,34 @@ called inside an active Fibers scheduler."
                                     ((eq? eff-tree snap-tree) snap-sver)
                                     (else prev-ver))))
                              (if (and lang (or (not eff-tree) (< eff-ver target-ver)))
-                                 (begin
-                                   (ensure-lang! lang)
-                                   (let-values (((_res next-tree next-ver)
-                                                 (parse-buffer-once!
-                                                  buf parser eff-tree eff-ver
-                                                  #:slice-budget-us slice-budget-us
-                                                  #:on-parse on-parse
-                                                  #:cancel?
-                                                  (lambda ()
-                                                    (or (not (atomic-box-ref alive-box))
-                                                        (let ((cur (atomic-box-ref (buffer-snap-box buf))))
-                                                          (or (> (buffer-snapshot-version cur) target-ver)
-                                                              (not (eq? (buffer-snapshot-language cur) lang)))))))))
-                                     (yield-current-task)
-                                     (maybe-test-yield!)
-                                     (loop next-tree next-ver)))
+                                 (let ((run-parse!
+                                        (lambda ()
+                                          (ensure-lang! lang)
+                                          (let-values (((_res next-tree next-ver)
+                                                        (parse-buffer-once!
+                                                         buf parser eff-tree eff-ver
+                                                         #:slice-budget-us slice-budget-us
+                                                         #:on-parse on-parse
+                                                         #:cancel?
+                                                         (lambda ()
+                                                           (or (not (atomic-box-ref alive-box))
+                                                               (let ((cur (atomic-box-ref (buffer-snap-box buf))))
+                                                                 (or (> (buffer-snapshot-version cur) target-ver)
+                                                                     (not (eq? (buffer-snapshot-language cur) lang)))))))))
+                                            (yield-current-task)
+                                            (maybe-test-yield!)
+                                            (loop next-tree next-ver)))))
+                                   (if (and (> debounce-ms 0) eff-tree)
+                                       (let ((ev (perform-operation
+                                                  (choice-operation
+                                                   (wrap-operation (wait-operation wake-c) (lambda () 'woken))
+                                                   (wrap-operation (sleep-operation (/ debounce-ms 1000.0))
+                                                                   (lambda () 'ready))))))
+                                         (maybe-test-yield!)
+                                         (if (or (eq? ev 'woken) (not (atomic-box-ref alive-box)))
+                                             (loop eff-tree eff-ver)
+                                             (run-parse!)))
+                                       (run-parse!)))
                                  (begin
                                    (perform-operation (wait-operation wake-c))
                                    (maybe-test-yield!)

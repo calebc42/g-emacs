@@ -21,6 +21,7 @@
             GM_ECHILD
             GM_EMFILE
             GM_ENAMETOOLONG
+            GM_ENOTTY
             ;; UTF-8 & raw-bytes boundary primitives
             gm-utf8-valid?
             gm-utf8-scan-prefix
@@ -39,6 +40,8 @@
             gm-string-align-breaks
             gm-bv-find-byte
             gm-utf8-wrap-line!
+            gm-utf8-scan-clusters!
+            gm-string-scan-clusters!
             ;; eventfd / epoll / signalfd / timerfd primitives
             gm-eventfd-create
             gm-eventfd-signal!
@@ -87,6 +90,17 @@
             gm-pty-detach-pidfd!
             gm-pty-detach-fd!
             gm-pty-close!
+            ;; Controlling-TTY non-blocking leaf primitives (M2C-1)
+            gm-tty-open
+            gm-tty-isatty?
+            gm-tty-ptsname
+            gm-tty-winsize
+            gm-tty-set-winsize!
+            gm-tty-enter-raw!
+            gm-tty-leave-raw!
+            gm-tty-termios-raw?
+            gm-tty-read!
+            gm-tty-write!
             ;; Pure-C11 worker pool primitives
             gm-pool-create
             gm-pool?

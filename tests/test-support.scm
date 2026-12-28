@@ -4,6 +4,7 @@
 (use-modules (srfi srfi-1)
              (ice-9 atomic)
              (ice-9 exceptions)
+             (ice-9 format)
              ((guixmacs env) #:select (monotonic-ns))
              ((guixmacs util) #:select (%test-yield-hook maybe-test-yield!)))
 

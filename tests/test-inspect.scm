@@ -24,8 +24,77 @@
              (guixmacs treesitter)
              (guixmacs buffer)
              (guixmacs display-map)
+             (guixmacs compose snapshot)
+             (guixmacs compose slot-table)
+             (guixmacs compose changelist)
+             (guixmacs compose runtime)
+             (guixmacs compose macros)
+             ((system base compile) #:select (compile))
+             ((system vm program) #:select (program? program-source source:file))
+             ((guixmacs util) #:select (call-with-eval-cleanup))
+             ((guixmacs tty input) #:select (key-event? key-event-key))
+             ((guixmacs ui design) #:select (%dark-theme %light-theme style-fg theme-capture-style))
+             ((guixmacs tty surface) #:select (surface-cell-style))
+             ((guixmacs ui modifier)
+              #:select (modifier
+                        padding
+                        focus-target
+                        fill-max-size
+                        on-key-event
+                        modifier-elements))
+             ((guixmacs ui layout)
+              #:select (layout-node-children
+                        layout-node-modifier-chain
+                        layout-node-subcompose-state
+                        subcompose-active-count
+                        subcompose-pool-count
+                        focus-next!
+                        request-focus!))
+             ((guixmacs ui foundation)
+              #:select (Column Text))
+             ((guixmacs ui editor-surface)
+              #:select (make-editor-view-state
+                        editor-view-display-map
+                        editor-view-sync!
+                        editor-view-reparse-syntax!
+                        editor-view-move-char!
+                        editor-view-insert!
+                        editor-view-set-scroll!
+                        editor-view-add-composable-block!
+                        editor-view-clear-composable-blocks!
+                        EditorSurface))
+             ((guixmacs applier headless)
+              #:select (make-headless-session
+                        headless-render-frame!
+                        headless-root
+                        headless-surface
+                        headless-focus-manager
+                        headless-lines
+                        headless-cursor
+                        headless-stats
+                        headless-set-theme!
+                        headless-session-check-invariants!
+                        headless-dispose!))
+             ((guixmacs applier tty)
+              #:select (%tty-mosaic-applier
+                        tty-session?
+                        start-tty-session
+                        tty-session-running?
+                        tty-session-closed?
+                        tty-session-width
+                        tty-session-height
+                        tty-session-focus-manager
+                        tty-session-stats
+                        tty-session-request-stop!
+                        tty-session-stop!
+                        tty-session-wait
+                        tty-session-poll-winsize!))
              (guixmacs wire)
-             (fibers))
+             (fibers)
+             ((fibers operations)
+              #:select (choice-operation wrap-operation perform-operation))
+             ((fibers timers)
+              #:select ((sleep-operation . fibers-sleep-operation))))
 
 (primitive-load
  (string-append (dirname (or (current-filename) "tests/test-inspect.scm"))
@@ -1267,6 +1336,799 @@
     (test-equal "R5 describe <buffer> eol-style 'crlf" 'crlf (assq-ref (description-meta d-b-dos) 'eol-style))
     (test-equal "R5 describe <buffer> wire roundtrip preserves eol-style"
                 'crlf (assq-ref (assq-ref (description->wire d-b-dos) 'meta) 'eol-style))))
+
+;; 14. M2A: Snapshot MVCC & 3-phase frame observer describers + tiny3 direct slots + zero observer pollution
+(let* ((img (make-live-image))
+       (tiny3 (make-live-image #:object-limit 3))
+       (sidset (snapshot-id-set-set (snapshot-id-set-set %empty-snapshot-id-set 5) 140))
+       (st (make-state 42 #:policy %structural-equality-policy))
+       (ds (derived-state-of (lambda () (* 2 (state-ref st)))))
+       (_ (state-ref ds))
+       (ro (take-snapshot))
+       ;; Create a conflict failure cleanly
+       (m1 (take-mutable-snapshot))
+       (m2 (take-mutable-snapshot))
+       (_ (call-with-snapshot m1 (lambda () (state-set! st 100))))
+       (_ (call-with-snapshot m2 (lambda () (state-set! st 200))))
+       (_ (snapshot-apply! m1))
+       (_ (snapshot-dispose! m1))
+       (fail-res (snapshot-apply! m2))
+       (fail-obj (err-error fail-res))
+       (_ (snapshot-dispose! m2))
+       (sobs (make-snapshot-observer (lambda (_ph _sc) #f)))
+       (fobs (make-frame-snapshot-observer))
+       (_ (frame-observer-start! fobs))
+       ;; Verify describing & inspect-slot inside active observation registers ZERO dependencies!
+       (_ (frame-observer-observe-recompose!
+           fobs 'inspect-no-pollute-scope
+           (lambda ()
+             (let* ((d-st (describe img st))
+                    (d-ds (describe img ds))
+                    (id-st (object-ref-id (image-register-object! tiny3 st)))
+                    (id-ds (object-ref-id (image-register-object! tiny3 ds))))
+               (inspect-slot tiny3 id-st 'value)
+               (inspect-slot tiny3 id-ds 'value)
+               (list d-st d-ds)))))
+       (_ (call-with-mutable-snapshot (lambda () (state-set! st 999))))
+       (polluted-phases (frame-observer-dirty-phases fobs))
+       ;; Now observe a draw scope and trigger a dirty phase to inspect fobs with dirty-phases
+       (_ (frame-observer-observe-draw! fobs 'draw-scope (lambda () (state-ref st))))
+       (_ (call-with-mutable-snapshot (lambda () (state-set! st 1000))))
+       (_ (state-ref ds))
+       (d-sid (describe img sidset))
+       (d-st (describe img st))
+       (d-ds (describe img ds))
+       (d-ro (describe img ro))
+       (d-fail (describe img fail-obj))
+       (d-sobs (describe img sobs))
+       (d-fobs (describe img fobs))
+       (probe (lambda (obj slot)
+                (let ((id (object-ref-id (image-register-object! tiny3 obj))))
+                  (inspect-slot tiny3 id slot)))))
+  (test-equal "M2A describe inside observe registers zero reactive deps" '() polluted-phases)
+  (test-equal "M2A describe <snapshot-id-set> kind" 'snapshot-id-set (description-kind d-sid))
+  (test-equal "M2A describe <snapshot-id-set> count" 2 (assq-ref (description-meta d-sid) 'count))
+  (test-equal "M2A describe <snapshot-id-set> lowest" 5 (assq-ref (description-meta d-sid) 'lowest))
+  (test-equal "M2A describe <state-object> kind" 'state-object (description-kind d-st))
+  (test-equal "M2A describe <state-object> policy" 'structural-equality (assq-ref (description-meta d-st) 'policy))
+  (test-equal "M2A describe <derived-state> kind" 'derived-state (description-kind d-ds))
+  (test-equal "M2A describe <derived-state> cached? #t" #t (assq-ref (description-meta d-ds) 'cached?))
+  (test-equal "M2A describe <derived-state> dep-count" 1 (assq-ref (description-meta d-ds) 'dependency-count))
+  (test-equal "M2A describe <snapshot> kind" 'snapshot (description-kind d-ro))
+  (test-equal "M2A describe <snapshot> read-only?" #t (assq-ref (description-meta d-ro) 'read-only?))
+  (test-equal "M2A describe <snapshot-apply-failure> kind" 'snapshot-apply-failure (description-kind d-fail))
+  (test-equal "M2A describe <snapshot-apply-failure> conflicts" 1 (assq-ref (description-meta d-fail) 'conflict-count))
+  (test-equal "M2A describe <snapshot-observer> kind" 'snapshot-observer (description-kind d-sobs))
+  (test-equal "M2A describe <frame-snapshot-observer> kind" 'frame-snapshot-observer (description-kind d-fobs))
+  (test-equal "M2A describe <frame-snapshot-observer> dirty-phases" '(draw) (assq-ref (description-meta d-fobs) 'dirty-phases))
+  ;; Wire round-trips
+  (test-equal "M2A wire roundtrip state-object" (description->wire d-st) (wire-roundtrip (description->wire d-st)))
+  (test-equal "M2A wire roundtrip derived-state" (description->wire d-ds) (wire-roundtrip (description->wire d-ds)))
+  (test-equal "M2A wire roundtrip frame-observer" (description->wire d-fobs) (wire-roundtrip (description->wire d-fobs)))
+  ;; Direct slot lookups under object-limit=3
+  (let ((s-ids (probe sidset 'ids))
+        (s-val (probe st 'value))
+        (s-pol (probe st 'policy))
+        (s-dval (probe ds 'value))
+        (s-ddeps (probe ds 'dependencies))
+        (s-inv (probe ro 'invalid-set))
+        (s-mod (probe ro 'modified))
+        (s-conf (probe fail-obj 'conflicts))
+        (s-dirty (probe fobs 'dirty-phases)))
+    (test-assert "M2A tiny3 sidset 'ids ok" (ok? s-ids))
+    (test-assert "M2A tiny3 state 'value ok" (ok? s-val))
+    (test-equal "M2A tiny3 state 'value summary" "number: 1000" (description-summary (ok-value s-val)))
+    (test-assert "M2A tiny3 state 'policy ok" (ok? s-pol))
+    (test-assert "M2A tiny3 derived 'value ok" (ok? s-dval))
+    (test-equal "M2A tiny3 derived 'value summary" "number: 2000" (description-summary (ok-value s-dval)))
+    (test-assert "M2A tiny3 derived 'dependencies ok" (ok? s-ddeps))
+    (test-assert "M2A tiny3 snapshot 'invalid-set ok" (ok? s-inv))
+    (test-equal "M2A tiny3 snapshot 'invalid-set kind" 'snapshot-id-set (description-kind (ok-value s-inv)))
+    (test-assert "M2A tiny3 snapshot 'modified ok" (ok? s-mod))
+    (test-assert "M2A tiny3 failure 'conflicts ok" (ok? s-conf))
+    (test-assert "M2A tiny3 frame-observer 'dirty-phases ok" (ok? s-dirty)))
+  ;; F-09: Non-evaluating inspection of unevaluated and stale <derived-state>
+  (let* ((ran 0)
+         (src (make-state 10))
+         (ds-lazy (derived-state-of
+                   (lambda ()
+                     (set! ran (+ ran 1))
+                     (* 3 (state-ref src)))))
+         (stale-ran 0)
+         (ds-stale (derived-state-of
+                    (lambda ()
+                      (set! stale-ran (+ stale-ran 1))
+                      (+ 1 (state-ref src))))))
+    ;; 1. Unevaluated derived-state
+    (let* ((d-lazy (describe img ds-lazy))
+           (id-lazy (object-ref-id (image-register-object! tiny3 ds-lazy)))
+           (sv-lazy (inspect-slot tiny3 id-lazy 'value))
+           (sd-lazy (inspect-slot tiny3 id-lazy 'dependencies)))
+      (test-equal "F-09 describe unevaluated derived-state executes thunk 0 times" 0 ran)
+      (test-equal "F-09 describe unevaluated derived-state recompute-count is 0"
+                  0 (derived-state-recompute-count ds-lazy))
+      (test-equal "F-09 describe unevaluated derived-state cached? is #f"
+                  #f (assq-ref (description-meta d-lazy) 'cached?))
+      (test-assert "F-09 tiny3 unevaluated derived-state 'value ok" (ok? sv-lazy))
+      (test-assert "F-09 tiny3 unevaluated derived-state 'value reports #<uncached>"
+                   (string-contains (description-summary (ok-value sv-lazy)) "#<uncached>"))
+      (test-assert "F-09 tiny3 unevaluated derived-state 'dependencies ok" (ok? sd-lazy)))
+    ;; 2. Stale derived-state (previously evaluated, then dependency mutated)
+    (state-ref ds-stale)
+    (call-with-mutable-snapshot (lambda () (state-set! src 20)))
+    (let* ((d-stale (describe img ds-stale))
+           (id-stale (object-ref-id (image-register-object! tiny3 ds-stale)))
+           (sv-stale (inspect-slot tiny3 id-stale 'value)))
+      (test-equal "F-09 describe stale derived-state does not re-execute thunk" 1 stale-ran)
+      (test-equal "F-09 describe stale derived-state recompute-count stays 1"
+                  1 (derived-state-recompute-count ds-stale))
+      (test-equal "F-09 describe stale derived-state cached? is #f"
+                  #f (assq-ref (description-meta d-stale) 'cached?))
+      (test-assert "F-09 tiny3 stale derived-state 'value ok" (ok? sv-stale))
+      (test-assert "F-09 tiny3 stale derived-state 'value reports #<uncached>"
+                   (string-contains (description-summary (ok-value sv-stale)) "#<uncached>"))))
+  (frame-observer-stop! fobs)
+  (snapshot-dispose! ro))
+
+;;; ============================================================================
+;;; Section 15: M2B Compose Runtime & Macro Compiler Describers
+;;; ============================================================================
+
+(define-composable (inspect-demo-widget label)
+  "Demo composable for inspect tests."
+  (emit-node (lambda () (make-tree-node 'demo))
+             (((lambda (n v) (set-tree-node-prop! n 'label v)) label))))
+
+(let* ((img (make-live-image))
+       (tiny3 (make-live-image #:object-limit 3))
+       (st (make-state "hello"))
+       (loc (make-composition-local (lambda () 'default-theme) #:name 'theme))
+       (comp (make-composition))
+       (reads-observed '()))
+  (composition-set-content!
+   comp
+   (lambda ()
+     (with-composition-locals ((loc 'nord))
+       (emit-node (lambda () (make-tree-node 'label))
+                  (((lambda (n v) (set-tree-node-prop! n 'text v)) (state-ref st))))
+       (call-composable inspect-demo-widget 'greeting))))
+  (let* ((tbl (composition-slot-table comp))
+         (c (composition-composer comp))
+         (cl (make-change-list))
+         (rscope (composition-root-scope comp))
+         (_ (emit-ups! cl 2))
+         (d-tbl (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                               (lambda () (describe img tbl))))
+         (d-cl (describe img cl))
+         (d-comp (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                                (lambda () (describe img comp))))
+         (d-c (describe img c))
+         (d-rs (describe img rscope))
+         (d-loc (describe img loc))
+         (d-sym (describe-symbol img 'inspect-demo-widget #:module (current-module)))
+         (f-src (find-source img inspect-demo-widget)))
+    (define (probe obj slot)
+      (let* ((ref (image-register-object! tiny3 obj))
+             (id (object-ref-id ref)))
+        (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                       (lambda () (inspect-slot tiny3 id slot)))))
+    (test-equal "M2B describe does not pollute read-observers" '() reads-observed)
+    (test-equal "M2B describe <slot-table> kind" 'slot-table (description-kind d-tbl))
+    (test-assert "M2B describe <slot-table> group-count > 0"
+                 (> (assq-ref (description-meta d-tbl) 'group-count) 0))
+    (test-equal "M2B describe <change-list> kind" 'change-list (description-kind d-cl))
+    (test-equal "M2B describe <change-list> op-count" 1 (assq-ref (description-meta d-cl) 'op-count))
+    (test-equal "M2B describe <composition> kind" 'composition (description-kind d-comp))
+    (test-equal "M2B describe <composition> frame-count" 1 (assq-ref (description-meta d-comp) 'frame-count))
+    (test-equal "M2B describe <composer> kind" 'composer (description-kind d-c))
+    (test-equal "M2B describe <composer> composing? #f" #f (assq-ref (description-meta d-c) 'composing?))
+    (test-equal "M2B describe <recompose-scope> kind" 'recompose-scope (description-kind d-rs))
+    (test-equal "M2B describe <recompose-scope> valid? #t" #t (assq-ref (description-meta d-rs) 'valid?))
+    (test-equal "M2B describe <composition-local> kind" 'composition-local (description-kind d-loc))
+    (test-equal "M2B describe <composition-local> name" 'theme (assq-ref (description-meta d-loc) 'name))
+    (test-equal "M2B describe <composition-local> static? #f" #f (assq-ref (description-meta d-loc) 'static?))
+    ;; First-class <program> introspection on define-composable
+    (test-assert "M2B describe-symbol on define-composable ok" (ok? d-sym))
+    (test-equal "M2B describe-symbol on define-composable kind is procedure"
+                'procedure (description-kind (ok-value d-sym)))
+    (test-equal "M2B describe-symbol preserves docstring"
+                "Demo composable for inspect tests." (description-doc (ok-value d-sym)))
+    (test-assert "M2B find-source on define-composable ok" (ok? f-src))
+    ;; Wire round-trips
+    (test-equal "M2B wire roundtrip slot-table" (description->wire d-tbl) (wire-roundtrip (description->wire d-tbl)))
+    (test-equal "M2B wire roundtrip change-list" (description->wire d-cl) (wire-roundtrip (description->wire d-cl)))
+    (test-equal "M2B wire roundtrip composition" (description->wire d-comp) (wire-roundtrip (description->wire d-comp)))
+    (test-equal "M2B wire roundtrip composer" (description->wire d-c) (wire-roundtrip (description->wire d-c)))
+    (test-equal "M2B wire roundtrip recompose-scope" (description->wire d-rs) (wire-roundtrip (description->wire d-rs)))
+    (test-equal "M2B wire roundtrip composition-local" (description->wire d-loc) (wire-roundtrip (description->wire d-loc)))
+    ;; Direct slot drill-downs under tiny3 (object-limit=3)
+    (test-assert "M2B tiny3 slot-table 'summary-tree ok" (ok? (probe tbl 'summary-tree)))
+    (test-assert "M2B tiny3 change-list 'operations ok" (ok? (probe cl 'operations)))
+    (test-assert "M2B tiny3 composition 'root ok" (ok? (probe comp 'root)))
+    (test-assert "M2B tiny3 composition 'slot-table ok" (ok? (probe comp 'slot-table)))
+    (test-assert "M2B tiny3 composition 'frame-observer ok" (ok? (probe comp 'frame-observer)))
+    (test-assert "M2B tiny3 composition 'stats ok" (ok? (probe comp 'stats)))
+    (test-assert "M2B tiny3 composer 'slot-table ok" (ok? (probe c 'slot-table)))
+    (test-assert "M2B tiny3 composer 'change-list ok" (ok? (probe c 'change-list)))
+    (test-assert "M2B tiny3 recompose-scope 'anchor ok" (ok? (probe rscope 'anchor)))
+    (test-assert "M2B tiny3 composition-local 'default-thunk ok" (ok? (probe loc 'default-thunk)))
+    (test-equal "M2B probe did not pollute read-observers" '() reads-observed))
+  (composition-deactivate! comp)
+  (let ((d-deact (describe img comp)))
+    (test-equal "M2C2 describe deactivated <composition> meta"
+                #t (assq-ref (description-meta d-deact) 'deactivated?))
+    (test-assert "M2C2 describe deactivated summary mentions deactivated"
+                 (string-contains (description-summary d-deact) "deactivated"))
+    (test-equal "M2C2 wire roundtrip deactivated composition"
+                (description->wire d-deact) (wire-roundtrip (description->wire d-deact))))
+  (composition-dispose! comp))
+
+;;; ============================================================================
+;;; Section 17: M2C-2 / M2D Layout, Modifier & Headless Session Describers
+;;; ============================================================================
+
+(test-group "layout-modifier-and-headless-session-describers"
+  (let* ((img (make-live-image))
+         (tiny3 (make-live-image #:object-limit 3))
+         (label-st (make-state "Hello Inspect"))
+         (reads-observed '())
+         (sample-mod (modifier (padding 1) (focus-target #:id 'pane-a)))
+         (sample-elem (vector-ref (modifier-elements sample-mod) 0))
+         (sess (make-headless-session
+                (lambda ()
+                  (Column #:modifier (fill-max-size)
+                          #:content
+                          (lambda ()
+                            (Text (state-ref label-st)
+                                  #:modifier (modifier (padding 1)
+                                                       (focus-target #:id 'pane-a))))))
+                #:width 32
+                #:height 6
+                #:theme %dark-theme)))
+    (headless-render-frame! sess)
+    (focus-next! (headless-focus-manager sess))
+    (let* ((root (headless-root sess))
+           (col (car (layout-node-children root)))
+           (txt (car (layout-node-children col)))
+           (chain (layout-node-modifier-chain txt))
+           (d-mod (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                                 (lambda () (describe img sample-mod))))
+           (d-elem (describe img sample-elem))
+           (d-chain (describe img chain))
+           (d-ln (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                                (lambda () (describe img txt))))
+           (d-sess (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                                  (lambda () (describe img sess)))))
+      (define (probe obj slot)
+        (let* ((ref (image-register-object! tiny3 obj))
+               (id (object-ref-id ref)))
+          (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                         (lambda () (inspect-slot tiny3 id slot)))))
+      (test-equal "M2D describe does not pollute read-observers" '() reads-observed)
+      (test-equal "M2D describe <modifier> kind" 'modifier (description-kind d-mod))
+      (test-equal "M2D describe <modifier> element-count"
+                  2 (assq-ref (description-meta d-mod) 'element-count))
+      (test-equal "M2D describe <modifier> type-tags"
+                  '(padding focus-target) (assq-ref (description-meta d-mod) 'type-tags))
+      (test-equal "M2D describe <modifier-element> kind"
+                  'modifier-element (description-kind d-elem))
+      (test-equal "M2D describe <modifier-element> type-tag"
+                  'padding (assq-ref (description-meta d-elem) 'type-tag))
+      (test-equal "M2D describe <modifier-chain> kind"
+                  'modifier-chain (description-kind d-chain))
+      (test-equal "M2D describe <modifier-chain> count"
+                  2 (assq-ref (description-meta d-chain) 'count))
+      (test-equal "M2D describe <modifier-chain> attached?"
+                  #t (assq-ref (description-meta d-chain) 'attached?))
+      (test-equal "M2D describe <layout-node> kind" 'layout-node (description-kind d-ln))
+      (test-equal "M2D describe <layout-node> tag" 'text (assq-ref (description-meta d-ln) 'tag))
+      (test-equal "M2D describe <layout-node> attached?"
+                  #t (assq-ref (description-meta d-ln) 'attached?))
+      (test-equal "M2D describe <layout-node> placed?"
+                  #t (assq-ref (description-meta d-ln) 'placed?))
+      (test-equal "M2D describe <headless-session> kind"
+                  'headless-session (description-kind d-sess))
+      (test-equal "M2D describe <headless-session> disposed?"
+                  #f (assq-ref (description-meta d-sess) 'disposed?))
+      (test-equal "M2D describe <headless-session> width"
+                  32 (assq-ref (description-meta d-sess) 'width))
+      (test-equal "M2D describe <headless-session> height"
+                  6 (assq-ref (description-meta d-sess) 'height))
+      (test-equal "M2D describe <headless-session> focused-id"
+                  'pane-a (assq-ref (description-meta d-sess) 'focused-id))
+      (test-equal "M2D describe <headless-session> theme"
+                  'dark (assq-ref (description-meta d-sess) 'theme))
+      (test-assert "M2D describe <headless-session> preview-lines contains text"
+                   (any (lambda (ln) (string-contains ln "Hello Inspect"))
+                        (assq-ref (description-meta d-sess) 'preview-lines)))
+      ;; Wire round-trips (including cyclic parent/children layout-node pointers)
+      (test-equal "M2D wire roundtrip modifier"
+                  (description->wire d-mod) (wire-roundtrip (description->wire d-mod)))
+      (test-equal "M2D wire roundtrip modifier-element"
+                  (description->wire d-elem) (wire-roundtrip (description->wire d-elem)))
+      (test-equal "M2D wire roundtrip modifier-chain"
+                  (description->wire d-chain) (wire-roundtrip (description->wire d-chain)))
+      (test-equal "M2D wire roundtrip layout-node"
+                  (description->wire d-ln) (wire-roundtrip (description->wire d-ln)))
+      (test-equal "M2D wire roundtrip headless-session"
+                  (description->wire d-sess) (wire-roundtrip (description->wire d-sess)))
+      ;; Direct slot drill-downs under tiny3 (object-limit=3)
+      (test-assert "M2D tiny3 modifier slot 0 ok" (ok? (probe sample-mod 0)))
+      (test-assert "M2D tiny3 modifier slot 1 ok" (ok? (probe sample-mod 1)))
+      (test-assert "M2D tiny3 modifier out-of-range is err" (err? (probe sample-mod 5)))
+      (test-assert "M2D tiny3 modifier-element 'props ok" (ok? (probe sample-elem 'props)))
+      (test-assert "M2D tiny3 modifier-chain 'modifier ok" (ok? (probe chain 'modifier)))
+      (test-assert "M2D tiny3 modifier-chain 'nodes ok" (ok? (probe chain 'nodes)))
+      (test-assert "M2D tiny3 modifier-chain 'owner ok" (ok? (probe chain 'owner)))
+      (test-assert "M2D tiny3 layout-node 'modifier-chain ok" (ok? (probe txt 'modifier-chain)))
+      (test-assert "M2D tiny3 layout-node 'children ok" (ok? (probe txt 'children)))
+      (test-assert "M2D tiny3 layout-node 'parent ok" (ok? (probe txt 'parent)))
+      (test-assert "M2D tiny3 layout-node 'subcompose-state ok" (ok? (probe txt 'subcompose-state)))
+      (test-assert "M2D tiny3 headless-session 'composition ok" (ok? (probe sess 'composition)))
+      (test-assert "M2D tiny3 headless-session 'root ok" (ok? (probe sess 'root)))
+      (test-assert "M2D tiny3 headless-session 'surface ok" (ok? (probe sess 'surface)))
+      (test-assert "M2D tiny3 headless-session 'encoder ok" (ok? (probe sess 'encoder)))
+      (test-assert "M2D tiny3 headless-session 'focus-manager ok" (ok? (probe sess 'focus-manager)))
+      (test-assert "M2D tiny3 headless-session 'input-parser ok" (ok? (probe sess 'input-parser)))
+      (test-assert "M2D tiny3 headless-session 'theme ok" (ok? (probe sess 'theme)))
+      (test-assert "M2D tiny3 headless-session 'lines ok" (ok? (probe sess 'lines)))
+      (test-assert "M2D tiny3 headless-session 'cursor ok" (ok? (probe sess 'cursor)))
+      (test-assert "M2D tiny3 headless-session 'stats ok" (ok? (probe sess 'stats)))
+      (test-equal "M2D tiny3 probes did not pollute read-observers" '() reads-observed))
+    ;; Disposed session inspection must remain safe and bounded
+    (headless-dispose! sess)
+    (let ((d-disp (describe img sess)))
+      (test-equal "M2D describe disposed <headless-session> disposed? #t"
+                  #t (assq-ref (description-meta d-disp) 'disposed?))
+      (test-assert "M2D describe disposed summary mentions disposed"
+                   (string-contains (description-summary d-disp) "disposed"))
+      (test-equal "M2D describe disposed preview-lines empty"
+                  '() (assq-ref (description-meta d-disp) 'preview-lines))
+      (test-equal "M2D wire roundtrip disposed headless-session"
+                  (description->wire d-disp) (wire-roundtrip (description->wire d-disp))))))
+
+;;; ============================================================================
+;;; Section 18: M2D Step 2 <editor-view-state> Describer & EditorSurface Smoke
+;;; ============================================================================
+
+(test-group "editor-view-state-describer-and-editor-surface-smoke"
+  (let* ((img (make-live-image))
+         (tiny3 (make-live-image #:object-limit 3))
+         (reads-observed '())
+         (lang-res (ts-load-language 'scheme))
+         (scheme-lang (and (ok? lang-res) (ok-value lang-res)))
+         (src ";; comment\n(define (add x y)\n  (+ x y 42))\n(add 1 2)\n")
+         (buf (make-buffer src #:name "demo.scm" #:language scheme-lang))
+         (evs (make-editor-view-state buf #:gutter-mode 'absolute))
+         (dmap (editor-view-display-map evs))
+         ;; Stage 1 Inlay after `x` (byte 25 in "(define (add x y)")
+         (_inl (display-map-add-inlay! dmap (buffer-anchor-at buf 25 'left) " :int"
+                                       #:side 'after #:kind 'hint))
+         ;; Stage 2 Fold covering line 2 ("  (+ x y 42))", bytes 29..42)
+         (_fld (display-map-fold! dmap (buffer-anchor-at buf 29 'left)
+                                  (buffer-anchor-at buf 42 'right)
+                                  #:placeholder "[...]"))
+         ;; Stage 5 Tier-2 composable virtual block below line 0 (byte 0)
+         (_blk (editor-view-add-composable-block!
+                evs (buffer-anchor-at buf 0 'left)
+                (lambda (_b) (Text "[DIAG: ok]" #:style 'info))
+                #:placement 'below
+                #:height 1))
+         (sess (make-headless-session
+                (lambda ()
+                  (EditorSurface evs
+                                 #:modifier (fill-max-size)
+                                 #:focus-id 'editor-1))
+                #:width 48
+                #:height 8
+                #:theme %dark-theme)))
+    (editor-view-sync! evs)
+    (headless-render-frame! sess)
+    (request-focus! (headless-focus-manager sess) 'editor-1)
+    (headless-render-frame! sess)
+
+    ;; 1. M0.5 <editor-view-state> describer, non-pollution, wire roundtrip & tiny3 slots
+    (let ((d-evs (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                                (lambda () (describe img evs)))))
+      (define (probe obj slot)
+        (let* ((ref (image-register-object! tiny3 obj))
+               (id (object-ref-id ref)))
+          (observe-reads (lambda (o) (set! reads-observed (cons o reads-observed)))
+                         (lambda () (inspect-slot tiny3 id slot)))))
+      (test-equal "M2D2 describe <editor-view-state> pollutes zero read-observers" '() reads-observed)
+      (test-equal "M2D2 describe <editor-view-state> kind" 'editor-view-state (description-kind d-evs))
+      (test-equal "M2D2 describe buffer-name" "demo.scm" (assq-ref (description-meta d-evs) 'buffer-name))
+      (test-equal "M2D2 describe composable-blocks" 1 (assq-ref (description-meta d-evs) 'composable-blocks))
+      (test-equal "M2D2 describe gutter-mode" 'absolute (assq-ref (description-meta d-evs) 'gutter-mode))
+      (test-equal "M2D2 wire roundtrip editor-view-state"
+                  (description->wire d-evs) (wire-roundtrip (description->wire d-evs)))
+      (test-assert "M2D2 tiny3 'buffer ok" (ok? (probe evs 'buffer)))
+      (test-assert "M2D2 tiny3 'display-map ok" (ok? (probe evs 'display-map)))
+      (test-assert "M2D2 tiny3 'display-snapshot ok" (ok? (probe evs 'display-snapshot)))
+      (test-assert "M2D2 tiny3 'point-anchor ok" (ok? (probe evs 'point-anchor)))
+      (test-assert "M2D2 tiny3 'mark-anchor ok" (ok? (probe evs 'mark-anchor)))
+      (test-assert "M2D2 tiny3 'highlight-query ok" (ok? (probe evs 'highlight-query)))
+      (test-equal "M2D2 tiny3 probes did not pollute read-observers" '() reads-observed))
+
+    ;; 2. Rendered 5-stage DisplayMap + Tier-2 SubcomposeLayout block + hardware cursor
+    (let ((lines (headless-lines sess #:trim-trailing? #t))
+          (cur (headless-cursor sess))
+          (ed-node (car (layout-node-children (headless-root sess)))))
+      (test-assert "M2D2 session invariants hold" (headless-session-check-invariants! sess))
+      (test-equal "M2D2 row 0 gutter + comment" "  1 ;; comment" (list-ref lines 0))
+      (test-equal "M2D2 row 1 Tier-2 composable block" "    [DIAG: ok]" (list-ref lines 1))
+      (test-equal "M2D2 row 2 gutter + code + inlay" "  2 (define (add x :int y)" (list-ref lines 2))
+      (test-equal "M2D2 row 3 gutter + fold placeholder" "  3 [...]" (list-ref lines 3))
+      (test-equal "M2D2 cursor visible on focused EditorSurface" #t (assq-ref cur 'visible?))
+      (test-equal "M2D2 cursor at (row=0, col=4)" '(0 4) (list (assq-ref cur 'row) (assq-ref cur 'col)))
+      (test-equal "M2D2 1 active SubcomposeLayout block"
+                  1 (subcompose-active-count (layout-node-subcompose-state ed-node))))
+
+    ;; 3. Strict 3-phase isolation deltas on EditorSurface
+    ;; 3a. Clean idle frame -> +0/+0/+0, 0 B ANSI
+    (let* ((s0 (headless-stats sess))
+           (bv (headless-render-frame! sess))
+           (s1 (headless-stats sess)))
+      (test-equal "M2D2 clean frame emits 0 bytes" 0 (bytevector-length bv))
+      (test-equal "M2D2 clean frame (+0 recomp, +0 layout, +0 draw)"
+                  '(0 0 0)
+                  (list (- (assq-ref s1 'recompose-frames) (assq-ref s0 'recompose-frames))
+                        (- (assq-ref s1 'layout-frames) (assq-ref s0 'layout-frames))
+                        (- (assq-ref s1 'draw-frames) (assq-ref s0 'draw-frames)))))
+
+    ;; 3b. In-viewport cursor move -> +0 recomp, +0 layout, +1 draw
+    (let ((s0 (headless-stats sess)))
+      (editor-view-move-char! evs 2)
+      (headless-render-frame! sess)
+      (let ((s1 (headless-stats sess))
+            (cur (headless-cursor sess)))
+        (test-equal "M2D2 in-viewport cursor move (+0 recomp, +0 layout, +1 draw)"
+                    '(0 0 1)
+                    (list (- (assq-ref s1 'recompose-frames) (assq-ref s0 'recompose-frames))
+                          (- (assq-ref s1 'layout-frames) (assq-ref s0 'layout-frames))
+                          (- (assq-ref s1 'draw-frames) (assq-ref s0 'draw-frames))))
+        (test-equal "M2D2 cursor moved to col 6" 6 (assq-ref cur 'col))))
+
+    ;; 3c. Tree-sitter syntax reparse (same buffer version) -> +0 recomp, +0 layout, +1 draw
+    (when scheme-lang
+      (let ((s0 (headless-stats sess)))
+        (editor-view-reparse-syntax! evs)
+        (headless-render-frame! sess)
+        (let ((s1 (headless-stats sess))
+              (surf (headless-surface sess)))
+          (test-equal "M2D2 syntax reparse (+0 recomp, +0 layout, +1 draw)"
+                      '(0 0 1)
+                      (list (- (assq-ref s1 'recompose-frames) (assq-ref s0 'recompose-frames))
+                            (- (assq-ref s1 'layout-frames) (assq-ref s0 'layout-frames))
+                            (- (assq-ref s1 'draw-frames) (assq-ref s0 'draw-frames))))
+          (test-equal "M2D2 Scheme comment fg highlighted"
+                      (style-fg (theme-capture-style %dark-theme "comment"))
+                      (style-fg (surface-cell-style surf 0 4)))
+          (test-equal "M2D2 Scheme special form 'define' fg highlighted as keyword"
+                      (style-fg (theme-capture-style %dark-theme "keyword"))
+                      (style-fg (surface-cell-style surf 2 5))))))
+
+    ;; 3d. Buffer edit -> +0 recomp, +1 layout, +1 draw
+    (let ((s0 (headless-stats sess)))
+      (editor-view-insert! evs "!")
+      (headless-render-frame! sess)
+      (let ((s1 (headless-stats sess)))
+        (test-equal "M2D2 buffer edit (+0 recomp, +1 layout, +1 draw)"
+                    '(0 1 1)
+                    (list (- (assq-ref s1 'recompose-frames) (assq-ref s0 'recompose-frames))
+                          (- (assq-ref s1 'layout-frames) (assq-ref s0 'layout-frames))
+                          (- (assq-ref s1 'draw-frames) (assq-ref s0 'draw-frames))))
+        (test-equal "M2D2 inserted text painted on row 0"
+                    "  1 ;;! comment" (list-ref (headless-lines sess) 0))))
+
+    ;; 3e. Scrolling composable block out of viewport pools it (INV-LAY3) & theme switch is +1/+0/+1
+    (editor-view-set-scroll! evs 2)
+    (headless-render-frame! sess)
+    (let* ((ed-node (car (layout-node-children (headless-root sess))))
+           (sc (layout-node-subcompose-state ed-node)))
+      (test-equal "M2D2 scrolled-out block deactivated (active=0)" 0 (subcompose-active-count sc))
+      (test-equal "M2D2 scrolled-out block pooled (pool=1)" 1 (subcompose-pool-count sc)))
+    (let ((s0 (headless-stats sess)))
+      (headless-set-theme! sess %light-theme)
+      (headless-render-frame! sess)
+      (let ((s1 (headless-stats sess)))
+        (test-equal "M2D2 theme switch with 0 active blocks (+1 recomp, +0 layout, +1 draw)"
+                    '(1 0 1)
+                    (list (- (assq-ref s1 'recompose-frames) (assq-ref s0 'recompose-frames))
+                          (- (assq-ref s1 'layout-frames) (assq-ref s0 'layout-frames))
+                          (- (assq-ref s1 'draw-frames) (assq-ref s0 'draw-frames))))))
+
+    ;; 4. Compiled 0 B steady-state clean-frame gate on mounted EditorSurface (with active block!)
+    (editor-view-set-scroll! evs 0)
+    (headless-render-frame! sess)
+    (when (and (program? headless-render-frame!)
+               (let ((src-info (program-source headless-render-frame! 0)))
+                 (and src-info (string? (source:file src-info))
+                      (string-suffix? "headless.scm" (source:file src-info)))))
+      (let* ((bench-fn
+              (compile
+               '(lambda (s warmup n)
+                  (define (run-loop count)
+                    (let lp ((i 0))
+                      (when (< i count)
+                        (headless-render-frame! s)
+                        (lp (+ i 1)))))
+                  (when (> warmup 0) (run-loop warmup))
+                  (define (ms count)
+                    (let* ((x0 (assq-ref (gc-stats) 'heap-total-allocated))
+                           (_  (run-loop count))
+                           (x1 (assq-ref (gc-stats) 'heap-total-allocated)))
+                      (- x1 x0)))
+                  (let* ((s1 (ms 1)) (l1 (ms n))
+                         (s2 (ms 1)) (l2 (ms n))
+                         (s3 (ms 1)) (l3 (ms n)))
+                    (min (abs (- l1 s1)) (abs (- l2 s2)) (abs (- l3 s3)))))
+               #:env (current-module)
+               #:to 'value
+               #:optimization-level 2))
+             (delta (bench-fn sess 2000 10000)))
+        (format #t "  [M2D Step 2 0-alloc] 10k clean EditorSurface frame delta=~a B~%" delta)
+        (test-equal "M2D2 10k clean EditorSurface frame delta=0 B" 0 delta)))
+
+    (editor-view-clear-composable-blocks! evs)
+    (headless-dispose! sess)))
+
+;;; ============================================================================
+;;; Section 19: M2D Step 3 <tty-session> Describer & Real-PTY Fibers CML Reactor
+;;; ============================================================================
+
+(test-group "tty-session-describer-and-real-pty-reactor"
+  (test-assert "M2D3 %tty-mosaic-applier implements %applier-contract"
+               (and (implementation? %tty-mosaic-applier)
+                    (eq? (implementation-contract %tty-mosaic-applier) %applier-contract)))
+  (run-deterministic-fibers
+   (derive-seed (test-seed) 'm2d-step3-tty-reactor)
+   (lambda (progress!)
+     (define (read-pty-until pty initial-str pred timeout-ms)
+       (let ((deadline (+ (monotonic-ns) (* timeout-ms 1000000)))
+             (read-op (pty-read-chunk-operation pty #:max-bytes 4096)))
+         (let loop ((acc initial-str))
+           (progress!)
+           (if (pred acc)
+               acc
+               (let ((rem-ns (- deadline (monotonic-ns))))
+                 (if (<= rem-ns 0)
+                     acc
+                     (let* ((wait-s (min 0.02 (/ rem-ns 1000000000.0)))
+                            (res (perform-operation
+                                  (choice-operation
+                                   read-op
+                                   (wrap-operation (fibers-sleep-operation wait-s)
+                                                   (lambda () 'tick))))))
+                       (cond
+                        ((eq? res 'tick) (loop acc))
+                        ((and (ok? res) (bytevector? (ok-value res)))
+                         (loop (string-append acc (gm-utf8-decode-lossy (ok-value res)))))
+                        (else acc)))))))))
+
+     (let ((img (make-live-image))
+           (tiny3 (make-live-image #:object-limit 3))
+           (reads-observed '())
+           (label-st (make-state "TTY-INIT"))
+           (key-log '())
+           (fallback-events '())
+           (blink-log '())
+           (resize-log '())
+           (sess-box (make-atomic-box #f)))
+       (let ((pty-res
+              (call-with-pty
+               (list "/bin/sh" "-c" "sleep 10")
+               (lambda (pty)
+                 (progress!)
+                 (let* ((sname (gm-tty-ptsname (pty-fd pty)))
+                        (obs-sfd (and (string? sname) (gm-tty-open sname))))
+                   (test-assert "M2D3 ptsname returned valid slave path" (string? sname))
+                   (test-assert "M2D3 opened observer slave FD" (and (integer? obs-sfd) (>= obs-sfd 0)))
+                   (call-with-eval-cleanup
+                     (lambda ()
+                       (let ((s (atomic-box-ref sess-box)))
+                         (when (and s (not (tty-session-closed? s)))
+                           (false-if-exception (tty-session-stop! s))))
+                       (when (and (integer? obs-sfd) (>= obs-sfd 0))
+                         (false-if-exception (gm-fd-close! obs-sfd)))
+                       (false-if-exception (pty-kill! pty GM_SIGTERM #:group? #t)))
+                     (lambda ()
+                       (let ((sres
+                              (start-tty-session
+                               (lambda ()
+                                 (Column
+                                  #:modifier (modifier (fill-max-size)
+                                                       (focus-target #:id 'tty-root)
+                                                       (on-key-event
+                                                        (lambda (ev)
+                                                          (set! key-log (cons (key-event-key ev) key-log))
+                                                          (if (eqv? (key-event-key ev) #\q)
+                                                              (let ((s (atomic-box-ref sess-box)))
+                                                                (when s
+                                                                  (tty-session-request-stop! s 'quit-by-key))
+                                                                #t)
+                                                              #f))))
+                                  #:content
+                                  (lambda ()
+                                    (Text (state-ref label-st)))))
+                               #:tty-target sname
+                               #:query-decrpm-2026? #t
+                               #:escape-timeout-ms 15
+                               #:cursor-blink-ms 20
+                               #:on-cursor-blink (lambda (vis?)
+                                                   (set! blink-log (cons vis? blink-log)))
+                               #:on-resize (lambda (cols rows)
+                                             (set! resize-log (cons (cons cols rows) resize-log)))
+                               #:on-event (lambda (ev)
+                                            (set! fallback-events (cons ev fallback-events))))))
+                         (test-assert "M2D3 start-tty-session returned ok" (ok? sres))
+                         (let ((sess (ok-value sres)))
+                           (atomic-box-set! sess-box sess)
+                           (request-focus! (tty-session-focus-manager sess) 'tty-root)
+                           (progress!)
+
+                           ;; 1. Verify raw termios active + alt-screen / DECRPM / Mode 2026 Frame 1
+                           (test-equal "M2D3 kernel PTY slave entered raw mode"
+                                       #t (gm-tty-termios-raw? obs-sfd))
+                           (let ((out1 (read-pty-until
+                                        pty ""
+                                        (lambda (s)
+                                          (and (string-contains s "\x1b[?1049h")
+                                               (string-contains s "\x1b[?2026$p")
+                                               (string-contains s "\x1b[?2026h")
+                                               (string-contains s "TTY-INIT")))
+                                        1500)))
+                             (test-assert "M2D3 Frame 1 emitted enter-alt-screen (1049h)"
+                                          (and (string-contains out1 "\x1b[?1049h") #t))
+                             (test-assert "M2D3 Frame 1 emitted DECRQM Mode 2026 probe"
+                                          (and (string-contains out1 "\x1b[?2026$p") #t))
+                             (test-assert "M2D3 Frame 1 emitted DEC Mode 2026 begin (2026h)"
+                                          (and (string-contains out1 "\x1b[?2026h") #t))
+                             (test-assert "M2D3 Frame 1 rendered initial text"
+                                          (and (string-contains out1 "TTY-INIT") #t)))
+
+                           ;; 2. M0.5 live <tty-session> describer, zero observer pollution, wire & tiny3 slots
+                           (let ((d-live (observe-reads
+                                          (lambda (o) (set! reads-observed (cons o reads-observed)))
+                                          (lambda () (describe img sess)))))
+                             (define (probe obj slot)
+                               (let* ((ref (image-register-object! tiny3 obj))
+                                      (id (object-ref-id ref)))
+                                 (observe-reads
+                                  (lambda (o) (set! reads-observed (cons o reads-observed)))
+                                  (lambda () (inspect-slot tiny3 id slot)))))
+                             (test-equal "M2D3 live describe pollutes zero read-observers" '() reads-observed)
+                             (test-equal "M2D3 live describe kind" 'tty-session (description-kind d-live))
+                             (test-equal "M2D3 live describe running? #t"
+                                         #t (assq-ref (description-meta d-live) 'running?))
+                             (test-equal "M2D3 live describe closed? #f"
+                                         #f (assq-ref (description-meta d-live) 'closed?))
+                             (test-equal "M2D3 live describe raw-mode? #t"
+                                         #t (assq-ref (description-meta d-live) 'raw-mode?))
+                             (test-equal "M2D3 live describe dimensions"
+                                         '(40 12)
+                                         (list (assq-ref (description-meta d-live) 'width)
+                                               (assq-ref (description-meta d-live) 'height)))
+                             (test-equal "M2D3 live describe focused-id"
+                                         'tty-root (assq-ref (description-meta d-live) 'focused-id))
+                             (test-assert "M2D3 live describe preview-lines contains text"
+                                          (any (lambda (ln) (string-contains ln "TTY-INIT"))
+                                               (assq-ref (description-meta d-live) 'preview-lines)))
+                             (test-equal "M2D3 wire roundtrip live tty-session"
+                                         (description->wire d-live)
+                                         (wire-roundtrip (description->wire d-live)))
+                             (test-assert "M2D3 tiny3 'headless-session ok" (ok? (probe sess 'headless-session)))
+                             (test-assert "M2D3 tiny3 'composition ok" (ok? (probe sess 'composition)))
+                             (test-assert "M2D3 tiny3 'root ok" (ok? (probe sess 'root)))
+                             (test-assert "M2D3 tiny3 'surface ok" (ok? (probe sess 'surface)))
+                             (test-assert "M2D3 tiny3 'encoder ok" (ok? (probe sess 'encoder)))
+                             (test-assert "M2D3 tiny3 'focus-manager ok" (ok? (probe sess 'focus-manager)))
+                             (test-assert "M2D3 tiny3 'lines ok" (ok? (probe sess 'lines)))
+                             (test-assert "M2D3 tiny3 'stats ok" (ok? (probe sess 'stats)))
+                             (test-equal "M2D3 tiny3 probes polluted zero read-observers" '() reads-observed))
+
+                           ;; 3. Cross-Fiber MVCC state mutation wakes dirty-sig and emits DEC 2026 delta
+                           (let ((f0 (assq-ref (tty-session-stats sess) 'frames-written)))
+                             (call-with-mutable-snapshot
+                              (lambda () (state-set! label-st "M2D-STEP3")))
+                             (let ((out2 (read-pty-until
+                                          pty ""
+                                          (lambda (s)
+                                            (and (> (assq-ref (tty-session-stats sess) 'frames-written) f0)
+                                                 (string-contains s "\x1b[?2026h")
+                                                 (string-contains s "M2D-STEP3")))
+                                          1500)))
+                               (test-assert "M2D3 MVCC mutation emitted DEC 2026 delta frame"
+                                            (and (string-contains out2 "\x1b[?2026h")
+                                                 (string-contains out2 "M2D-STEP3")
+                                                 #t))))
+
+                           ;; 4. Lone ESC disambiguation timer fires and dispatches 'escape
+                           (test-assert "M2D3 pty-write lone ESC ok" (ok? (pty-write-all pty #vu8(27))))
+                           (read-pty-until
+                            pty ""
+                            (lambda (_s)
+                              (and (>= (assq-ref (tty-session-stats sess) 'escape-timeouts) 1)
+                                   (memq 'escape key-log)))
+                            1500)
+                           (test-assert "M2D3 escape-timeouts >= 1"
+                                        (>= (assq-ref (tty-session-stats sess) 'escape-timeouts) 1))
+                           (test-assert "M2D3 lone ESC dispatched 'escape to on-key-event"
+                                        (and (memq 'escape key-log) #t))
+                           (test-assert "M2D3 unhandled lone ESC fell through to on-event"
+                                        (any (lambda (ev)
+                                               (and (key-event? ev)
+                                                    (eq? (key-event-key ev) 'escape)))
+                                             fallback-events))
+
+                           ;; 5. Periodic cursor-blink timer fires
+                           (read-pty-until
+                            pty ""
+                            (lambda (_s)
+                              (and (>= (assq-ref (tty-session-stats sess) 'blink-toggles) 1)
+                                   (pair? blink-log)))
+                            1500)
+                           (test-assert "M2D3 blink-toggles >= 1"
+                                        (>= (assq-ref (tty-session-stats sess) 'blink-toggles) 1))
+                           (test-assert "M2D3 on-cursor-blink callback invoked" (pair? blink-log))
+
+                           ;; 6. PTY resize + tty-session-poll-winsize! resizes & emits resized frame
+                           (let ((f-pre-rsz (assq-ref (tty-session-stats sess) 'frames-written)))
+                             (test-assert "M2D3 pty-resize! 16x52 ok" (ok? (pty-resize! pty 16 52)))
+                             (test-equal "M2D3 tty-session-poll-winsize! detected change"
+                                         #t (tty-session-poll-winsize! sess))
+                             (test-equal "M2D3 session resized to 52x16"
+                                         '(52 16)
+                                         (list (tty-session-width sess) (tty-session-height sess)))
+                             (test-equal "M2D3 on-resize callback received (52 . 16)"
+                                         '((52 . 16)) resize-log)
+                             (let ((out3 (read-pty-until
+                                          pty ""
+                                          (lambda (s)
+                                            (and (> (assq-ref (tty-session-stats sess) 'frames-written) f-pre-rsz)
+                                                 (string-contains s "\x1b[?2026h")))
+                                          1500)))
+                               (test-assert "M2D3 resize emitted new DEC 2026 frame"
+                                            (and (string-contains out3 "\x1b[?2026h") #t))))
+
+                           ;; 7. Writing "q" requests stop from inside on-key-event; verify clean exit,
+                           ;; leave-alt-screen, termios restore, and closed <tty-session> describe.
+                           (test-assert "M2D3 pty-write 'q' ok" (ok? (pty-write-all pty "q")))
+                           (let ((exit-val (tty-session-wait sess)))
+                             (progress!)
+                             (test-equal "M2D3 tty-session-wait returned 'quit-by-key"
+                                         'quit-by-key exit-val)
+                             (test-equal "M2D3 session closed after exit" #t (tty-session-closed? sess))
+                             (test-equal "M2D3 session not running after exit" #f (tty-session-running? sess))
+                             (test-equal "M2D3 kernel PTY slave restored out of raw mode"
+                                         #f (gm-tty-termios-raw? obs-sfd))
+                             (let ((out-exit (read-pty-until
+                                              pty ""
+                                              (lambda (s) (string-contains s "\x1b[?1049l"))
+                                              1500)))
+                               (test-assert "M2D3 teardown emitted leave-alt-screen (1049l)"
+                                            (and (string-contains out-exit "\x1b[?1049l") #t)))
+                             (let ((d-closed (describe img sess)))
+                               (test-equal "M2D3 closed describe closed? #t"
+                                           #t (assq-ref (description-meta d-closed) 'closed?))
+                               (test-equal "M2D3 closed describe running? #f"
+                                           #f (assq-ref (description-meta d-closed) 'running?))
+                               (test-equal "M2D3 closed describe raw-mode? #f"
+                                           #f (assq-ref (description-meta d-closed) 'raw-mode?))
+                               (test-equal "M2D3 closed describe preview-lines empty"
+                                           '() (assq-ref (description-meta d-closed) 'preview-lines))
+                               (test-assert "M2D3 closed summary mentions closed"
+                                            (string-contains (description-summary d-closed) "closed"))
+                               (test-equal "M2D3 wire roundtrip closed tty-session"
+                                           (description->wire d-closed)
+                                           (wire-roundtrip (description->wire d-closed)))))
+                           (ok #t)))))))
+               #:rows 12
+               #:cols 40
+               #:reap-timeout-ms 50)))
+         (test-assert "M2D3 call-with-pty returned ok" (ok? pty-res)))))
+   #:max-extra-yields 4
+   #:watchdog-ms 5000))
 
 ;;; ============================================================================
 ;;; Exit with explicit status

@@ -250,6 +250,7 @@ static SCM
 gm_fd_close_x (SCM s_fd)
 {
   int fd = scm_to_int (s_fd);
+  gm_tty_notify_fd_close (fd);
   if (close (fd) != 0)
     return scm_from_int (-errno);
   return scm_from_int (0);
@@ -313,11 +314,13 @@ scm_init_guixmacs_kernel (void)
   scm_c_define ("GM_ECHILD", scm_from_int (ECHILD));
   scm_c_define ("GM_EMFILE", scm_from_int (EMFILE));
   scm_c_define ("GM_ENAMETOOLONG", scm_from_int (ENAMETOOLONG));
+  scm_c_define ("GM_ENOTTY", scm_from_int (ENOTTY));
 
   gm_init_utf8 ();
   gm_init_unicode ();
   gm_init_fds ();
   gm_init_pty ();
+  gm_init_tty ();
   gm_init_pool ();
   gm_init_chunk ();
   gm_init_treesitter ();

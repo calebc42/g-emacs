@@ -429,6 +429,8 @@ sig_watchdog_main (void *arg)
                                 && cur.sa_handler == SIG_DFL);
                   if (!is_ign)
                     {
+                      if (is_dfl)
+                        gm_tty_emergency_restore ();
                       sigset_t unblock, prev;
                       sigemptyset (&unblock);
                       sigaddset (&unblock, signo);

@@ -20,9 +20,105 @@
   #:use-module (guixmacs treesitter)
   #:use-module (guixmacs buffer)
   #:use-module (guixmacs display-map)
+  #:use-module (guixmacs compose snapshot)
+  #:use-module (guixmacs compose slot-table)
+  #:use-module (guixmacs compose changelist)
+  #:use-module (guixmacs compose runtime)
+  #:use-module (guixmacs ui design)
+  #:use-module (guixmacs tty surface)
+  #:use-module (guixmacs tty ansi)
+  #:use-module (guixmacs tty input)
+  #:use-module ((guixmacs ui modifier)
+                #:select (modifier?
+                          modifier-elements
+                          modifier-element-count
+                          modifier-element?
+                          me-type-tag
+                          me-caps
+                          me-props
+                          modifier-node-chain?
+                          modifier-chain-count
+                          modifier-chain-attached?
+                          modifier-chain-aggregate-mask
+                          modifier-chain-modifier
+                          modifier-chain->list
+                          modifier-chain-owner))
+  #:use-module ((guixmacs ui layout)
+                #:select (layout-node?
+                          layout-node-id
+                          layout-node-tag
+                          layout-node-attached?
+                          layout-node-measured?
+                          layout-node-placed?
+                          layout-node-x
+                          layout-node-y
+                          layout-node-width
+                          layout-node-height
+                          layout-node-inner-width
+                          layout-node-inner-height
+                          layout-node-layout-dirty?
+                          layout-node-child-layout-dirty?
+                          layout-node-draw-dirty?
+                          layout-node-child-draw-dirty?
+                          layout-node-subtree-cap-mask
+                          layout-node-children
+                          layout-node-parent
+                          layout-node-modifier-chain
+                          layout-node-subcompose-state
+                          focus-current-id))
+  #:use-module ((guixmacs ui editor-surface)
+                #:select (editor-view-state?
+                          editor-view-buffer
+                          editor-view-display-map
+                          editor-view-display-snapshot
+                          editor-view-point-anchor
+                          editor-view-mark-anchor
+                          editor-view-highlight-query
+                          editor-view-point-offset
+                          editor-view-point-display-point
+                          editor-view-selection-range
+                          editor-view-scroll-row
+                          editor-view-scroll-col
+                          editor-view-gutter-mode
+                          editor-view-wrap-lines?
+                          editor-view-cursor-shape
+                          editor-view-cursor-visible?
+                          editor-view-composable-block-count))
+  #:use-module ((guixmacs applier headless)
+                #:select (headless-session?
+                          headless-session-disposed?
+                          headless-width
+                          headless-height
+                          headless-focus-manager
+                          headless-encoder
+                          headless-theme
+                          headless-stats
+                          headless-lines
+                          headless-cursor
+                          headless-composition
+                          headless-root
+                          headless-surface
+                          headless-input-parser))
   #:use-module (guixmacs kernel reactor)
   #:use-module (guixmacs kernel pool)
   #:use-module (guixmacs kernel pty)
+  #:use-module ((guixmacs applier tty)
+                #:select (tty-session?
+                          tty-session-running?
+                          tty-session-closed?
+                          tty-session-fd
+                          tty-session-raw-mode?
+                          tty-session-width
+                          tty-session-height
+                          tty-session-headless
+                          tty-session-composition
+                          tty-session-root
+                          tty-session-surface
+                          tty-session-encoder
+                          tty-session-focus-manager
+                          tty-session-theme
+                          tty-session-cursor-blink-visible?
+                          tty-session-stats))
   #:use-module (guixmacs image)
   #:autoload (system vm program) (program?
                                   program-code
@@ -1822,6 +1918,625 @@
                 (col . ,(display-point-col val)))))
     #:priority 100)
 
+   (register-describer!
+    'guixmacs:snapshot-id-set snapshot-id-set?
+    (lambda (img val ref)
+      (let ((ids (snapshot-id-set->list val))
+            (lo (snapshot-id-set-lowest val)))
+        (make-description
+         'snapshot-id-set
+         (format #f "<snapshot-id-set count=~a lowest=~a>"
+                 (length ids) lo)
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'ids ids))
+         #:meta `((empty? . ,(snapshot-id-set-empty? val))
+                  (count . ,(length ids))
+                  (lowest . ,lo)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:state-object state-object?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let* ((pol (state-object-policy val))
+                (pname (merge-policy-name pol))
+                (rc (state-record-count val))
+                (arc (state-active-record-count val))
+                (cur (with-exception-handler
+                       (lambda (_ex) "#<unreadable>")
+                       (lambda () (state-peek val))
+                       #:unwind? #t)))
+           (make-description
+            'state-object
+            (format #f "<state-object #~a policy=~a records=~a/~a>"
+                    (state-object-id val) pname arc rc)
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'value cur)
+                          (inspect-make-slot img 'policy pname))
+            #:meta `((id . ,(state-object-id val))
+                     (policy . ,pname)
+                     (record-count . ,rc)
+                     (active-record-count . ,arc)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:derived-state derived-state?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let* ((pname (merge-policy-name (derived-state-policy val)))
+                (cached? (with-exception-handler
+                           (lambda (_ex) #f)
+                           (lambda () (derived-state-cached? val))
+                           #:unwind? #t))
+                (cur (with-exception-handler
+                       (lambda (_ex) "#<unreadable>")
+                       (lambda () (derived-state-peek-cached val "#<uncached>"))
+                       #:unwind? #t))
+                (deps (with-exception-handler
+                        (lambda (_ex) '())
+                        (lambda () (derived-state-cached-dependencies val))
+                        #:unwind? #t))
+                (recomps (derived-state-recompute-count val)))
+           (make-description
+            'derived-state
+            (format #f "<derived-state #~a ~acached deps=~a recomputes=~a>"
+                    (derived-state-id val)
+                    (if cached? "" "un")
+                    (length deps)
+                    recomps)
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'value cur)
+                          (inspect-make-slot img 'dependencies deps))
+            #:meta `((id . ,(derived-state-id val))
+                     (policy . ,pname)
+                     (cached? . ,cached?)
+                     (dependency-count . ,(length deps))
+                     (recompute-count . ,recomps)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:snapshot snapshot?
+    (lambda (img val ref)
+      (let* ((id (snapshot-id val))
+             (kind (snapshot-kind val))
+             (ro? (snapshot-read-only? val))
+             (disp? (snapshot-disposed? val))
+             (wc (snapshot-write-count val))
+             (mod (snapshot-modified val)))
+        (make-description
+         'snapshot
+         (format #f "<snapshot #~a ~a~a writes=~a>"
+                 id kind (if disp? " disposed" "") wc)
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'invalid-set (snapshot-invalid-set val))
+                       (inspect-make-slot img 'modified mod))
+         #:meta `((id . ,id)
+                  (kind . ,kind)
+                  (read-only? . ,ro?)
+                  (disposed? . ,disp?)
+                  (write-count . ,wc)
+                  (modified-count . ,(length mod))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:snapshot-apply-failure snapshot-apply-failure?
+    (lambda (img val ref)
+      (let ((conflicts (snapshot-apply-failure-conflicts val)))
+        (make-description
+         'snapshot-apply-failure
+         (format #f "<snapshot-apply-failure conflicts=~a>" (length conflicts))
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'conflicts conflicts))
+         #:meta `((conflict-count . ,(length conflicts))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:snapshot-observer snapshot-observer?
+    (lambda (_img val ref)
+      (let ((run? (snapshot-observer-running? val)))
+        (make-description
+         'snapshot-observer
+         (format #f "<snapshot-observer running?=~a>" run?)
+         #:object-ref ref
+         #:meta `((running? . ,run?)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:frame-snapshot-observer frame-snapshot-observer?
+    (lambda (img val ref)
+      (let ((run? (frame-observer-running? val))
+            (dirty (frame-observer-dirty-phases val)))
+        (make-description
+         'frame-snapshot-observer
+         (format #f "<frame-snapshot-observer running?=~a dirty=~s>" run? dirty)
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'dirty-phases dirty))
+         #:meta `((running? . ,run?)
+                  (dirty-phases . ,dirty)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:slot-table slot-table?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let ((gc (slot-table-group-count val))
+               (sc (slot-table-slot-count val))
+               (ver (slot-table-version val))
+               (rds (slot-table-active-readers val))
+               (wr? (slot-table-has-writer? val)))
+           (make-description
+            'slot-table
+            (format #f "<slot-table groups=~a slots=~a v~a readers=~a writer?=~a>"
+                    gc sc ver rds wr?)
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'summary-tree (slot-table-summary-tree val)))
+            #:meta `((empty? . ,(slot-table-empty? val))
+                     (group-count . ,gc)
+                     (slot-count . ,sc)
+                     (version . ,ver)
+                     (active-readers . ,rds)
+                     (has-writer? . ,wr?)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:change-list change-list?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let ((cnt (change-list-op-count val)))
+           (make-description
+            'change-list
+            (format #f "<change-list ops=~a>" cnt)
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'operations (change-list->ops-summary val)))
+            #:meta `((empty? . ,(change-list-empty? val))
+                     (op-count . ,cnt)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:composition composition?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let* ((disp? (composition-disposed? val))
+                (deact? (composition-deactivated? val))
+                (tbl (composition-slot-table val))
+                (fobs (composition-frame-observer val))
+                (st (composition-stats val))
+                (gc (slot-table-group-count tbl))
+                (sc (slot-table-slot-count tbl))
+                (root (if disp? #f (composition-root val)))
+                (pend? (composition-peek-pending-work? val)))
+           (make-description
+            'composition
+            (format #f "<composition~a groups=~a frames=~a recomposes=~a skips=~a>"
+                    (cond
+                     (disp? " disposed")
+                     (deact? " deactivated")
+                     (else ""))
+                    gc
+                    (assq-ref st 'frame-count)
+                    (assq-ref st 'recompose-count)
+                    (assq-ref st 'skip-count))
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'root root)
+                          (inspect-make-slot img 'slot-table tbl)
+                          (inspect-make-slot img 'frame-observer fobs)
+                          (inspect-make-slot img 'stats st))
+            #:meta (append `((disposed? . ,disp?)
+                             (deactivated? . ,deact?)
+                             (pending-work? . ,pend?)
+                             (group-count . ,gc)
+                             (slot-count . ,sc))
+                           st))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:composer composer?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let ((comp? (composer-composing? val))
+               (ins? (composer-inserting? val))
+               (skip? (composer-skipping? val)))
+           (make-description
+            'composer
+            (format #f "<composer composing?=~a inserting?=~a skipping?=~a>"
+                    comp? ins? skip?)
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'slot-table (composer-slot-table val))
+                          (inspect-make-slot img 'change-list (composer-change-list val)))
+            #:meta `((composing? . ,comp?)
+                     (inserting? . ,ins?)
+                     (skipping? . ,skip?)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:recompose-scope recompose-scope?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let ((id (recompose-scope-id val))
+               (valid? (recompose-scope-valid? val))
+               (dirty? (recompose-scope-dirty? val)))
+           (make-description
+            'recompose-scope
+            (format #f "<recompose-scope #~a valid?=~a dirty?=~a>" id valid? dirty?)
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'anchor (recompose-scope-anchor val)))
+            #:meta `((id . ,id)
+                     (valid? . ,valid?)
+                     (dirty? . ,dirty?)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:composition-local composition-local?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let ((id (composition-local-id val))
+               (name (composition-local-name val))
+               (st? (composition-local-static? val)))
+           (make-description
+            'composition-local
+            (format #f "<composition-local ~a (~a)>" name (if st? "static" "dynamic"))
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'default-thunk (composition-local-default-thunk val)))
+            #:meta `((id . ,id)
+                     (name . ,name)
+                     (static? . ,st?)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:ui-theme ui-theme?
+    (lambda (img val ref)
+      (let ((name (ui-theme-name val))
+            (faces (ui-theme-face-names val))
+            (caps (ui-theme-capture-names val)))
+        (make-description
+         'ui-theme
+         (format #f "<ui-theme ~a faces=~a captures=~a>" name (length faces) (length caps))
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'faces faces)
+                       (inspect-make-slot img 'captures caps))
+         #:meta `((name . ,name)
+                  (face-count . ,(length faces))
+                  (capture-count . ,(length caps))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:text-surface text-surface?
+    (lambda (img val ref)
+      (let ((rows (surface-rows val))
+            (cols (surface-cols val))
+            (cr (surface-cursor-row val))
+            (cc (surface-cursor-col val))
+            (vis? (surface-cursor-visible? val))
+            (shape (surface-cursor-shape val)))
+        (make-description
+         'text-surface
+         (format #f "<text-surface ~ax~a cursor=(~a,~a) ~a>" rows cols cr cc shape)
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'lines (surface->lines val #:trim-trailing? #t)))
+         #:meta `((rows . ,rows)
+                  (cols . ,cols)
+                  (front-valid? . ,(surface-front-valid? val))
+                  (cursor-row . ,cr)
+                  (cursor-col . ,cc)
+                  (cursor-visible? . ,vis?)
+                  (cursor-shape . ,shape)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:ansi-encoder ansi-encoder?
+    (lambda (img val ref)
+      (let ((cmode (ansi-encoder-color-mode val))
+            (sync? (ansi-encoder-sync-output? val))
+            (last-n (ansi-encoder-last-byte-count val)))
+        (make-description
+         'ansi-encoder
+         (format #f "<ansi-encoder mode=~a sync?=~a last-bytes=~a>" cmode sync? last-n)
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'color-mode cmode)
+                       (inspect-make-slot img 'last-byte-count last-n))
+         #:meta `((color-mode . ,cmode)
+                  (sync-output? . ,sync?)
+                  (last-byte-count . ,last-n)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:tty-input-parser tty-input-parser?
+    (lambda (img val ref)
+      (let ((st (tty-input-parser-state val))
+            (pend? (tty-input-pending-escape? val)))
+        (make-description
+         'tty-input-parser
+         (format #f "<tty-input-parser state=~a pending-esc?=~a>" st pend?)
+         #:object-ref ref
+         #:slots (list (inspect-make-slot img 'state st)
+                       (inspect-make-slot img 'pending-escape? pend?))
+         #:meta `((state . ,st)
+                  (pending-escape? . ,pend?)))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:modifier modifier?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let* ((elems (modifier-elements val))
+                (cnt (vector-length elems))
+                (tag-cap (min cnt %inspect-max-collection-slots))
+                (slot-cap (min cnt (inspect-slot-cap img %inspect-max-collection-slots)))
+                (caps (let lp ((i 0) (m 0))
+                        (if (>= i cnt)
+                            m
+                            (lp (+ i 1) (logior m (me-caps (vector-ref elems i)))))))
+                (tags (let lp ((i 0) (acc '()))
+                        (if (>= i tag-cap)
+                            (reverse acc)
+                            (lp (+ i 1) (cons (me-type-tag (vector-ref elems i)) acc)))))
+                (slots (let lp ((i 0) (acc '()))
+                         (if (>= i slot-cap)
+                             (reverse acc)
+                             (lp (+ i 1)
+                                 (cons (inspect-make-slot img i (vector-ref elems i)) acc))))))
+           (make-description
+            'modifier
+            (format #f "<modifier count=~a caps=#x~a tags=~s>" cnt (number->string caps 16) tags)
+            #:object-ref ref
+            #:slots slots
+            #:meta `((element-count . ,cnt)
+                     (caps . ,caps)
+                     (type-tags . ,tags)
+                     (truncated? . ,(> cnt slot-cap))))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:modifier-element modifier-element?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let ((tag (me-type-tag val))
+               (caps (me-caps val)))
+           (make-description
+            'modifier-element
+            (format #f "<modifier-element ~a caps=#x~a>" tag (number->string caps 16))
+            #:name tag
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'props (me-props val)))
+            #:meta `((type-tag . ,tag)
+                     (caps . ,caps)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:modifier-chain modifier-node-chain?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let ((cnt (modifier-chain-count val))
+               (att? (modifier-chain-attached? val))
+               (mask (modifier-chain-aggregate-mask val)))
+           (make-description
+            'modifier-chain
+            (format #f "<modifier-chain count=~a attached?=~a mask=#x~a>" cnt att? (number->string mask 16))
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'modifier (modifier-chain-modifier val))
+                          (inspect-make-slot img 'nodes (modifier-chain->list val))
+                          (inspect-make-slot img 'owner (modifier-chain-owner val)))
+            #:meta `((count . ,cnt)
+                     (attached? . ,att?)
+                     (aggregate-mask . ,mask)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:layout-node layout-node?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let* ((id (layout-node-id val))
+                (tag (layout-node-tag val))
+                (att? (layout-node-attached? val))
+                (meas? (layout-node-measured? val))
+                (pl? (layout-node-placed? val))
+                (x (layout-node-x val))
+                (y (layout-node-y val))
+                (w (layout-node-width val))
+                (h (layout-node-height val))
+                (iw (layout-node-inner-width val))
+                (ih (layout-node-inner-height val))
+                (ld? (layout-node-layout-dirty? val))
+                (cld? (layout-node-child-layout-dirty? val))
+                (dd? (layout-node-draw-dirty? val))
+                (cdd? (layout-node-child-draw-dirty? val))
+                (cap-mask (layout-node-subtree-cap-mask val))
+                (kids (layout-node-children val))
+                (kcnt (length kids))
+                (sc (layout-node-subcompose-state val)))
+           (make-description
+            'layout-node
+            (format #f "<layout-node #~a tag=~a ~ax~a@(~a,~a) attached?=~a placed?=~a children=~a>"
+                    id tag w h x y att? pl? kcnt)
+            #:name tag
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'modifier-chain (layout-node-modifier-chain val))
+                          (inspect-make-slot img 'children kids)
+                          (inspect-make-slot img 'parent (layout-node-parent val))
+                          (inspect-make-slot img 'subcompose-state sc))
+            #:meta `((id . ,id)
+                     (tag . ,tag)
+                     (attached? . ,att?)
+                     (measured? . ,meas?)
+                     (placed? . ,pl?)
+                     (x . ,x)
+                     (y . ,y)
+                     (width . ,w)
+                     (height . ,h)
+                     (inner-width . ,iw)
+                     (inner-height . ,ih)
+                     (layout-dirty? . ,ld?)
+                     (child-layout-dirty? . ,cld?)
+                     (draw-dirty? . ,dd?)
+                     (child-draw-dirty? . ,cdd?)
+                     (subtree-cap-mask . ,cap-mask)
+                     (child-count . ,kcnt)
+                     (has-subcompose? . ,(and sc #t))))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:headless-session headless-session?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let* ((disp? (headless-session-disposed? val))
+                (w (headless-width val))
+                (h (headless-height val))
+                (fid (if disp? #f (focus-current-id (headless-focus-manager val))))
+                (enc (headless-encoder val))
+                (cmode (ansi-encoder-color-mode enc))
+                (sync? (ansi-encoder-sync-output? enc))
+                (th (headless-theme val))
+                (tname (ui-theme-name th))
+                (stats (headless-stats val))
+                (preview (if disp?
+                             '()
+                             (map (lambda (ln) (truncate-string ln 120))
+                                  (inspect-take-up-to 24 (headless-lines val #:trim-trailing? #t)))))
+                (cur (if disp? #f (headless-cursor val))))
+           (make-description
+            'headless-session
+            (if disp?
+                (format #f "<headless-session ~ax~a disposed>" w h)
+                (format #f "<headless-session ~ax~a theme=~a focus=~s frames=~a>"
+                        w h tname fid (assq-ref stats 'total-frames)))
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'composition (headless-composition val))
+                          (inspect-make-slot img 'root (headless-root val))
+                          (inspect-make-slot img 'surface (headless-surface val))
+                          (inspect-make-slot img 'encoder enc)
+                          (inspect-make-slot img 'focus-manager (headless-focus-manager val))
+                          (inspect-make-slot img 'input-parser (headless-input-parser val))
+                          (inspect-make-slot img 'theme th)
+                          (inspect-make-slot img 'lines preview)
+                          (inspect-make-slot img 'cursor cur)
+                          (inspect-make-slot img 'stats stats))
+            #:meta `((disposed? . ,disp?)
+                     (width . ,w)
+                     (height . ,h)
+                     (focused-id . ,fid)
+                     (color-mode . ,cmode)
+                     (sync-output? . ,sync?)
+                     (theme . ,tname)
+                     (stats . ,stats)
+                     (preview-lines . ,preview)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:editor-view-state editor-view-state?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let* ((buf (editor-view-buffer val))
+                (dmap (editor-view-display-map val))
+                (dsnap (editor-view-display-snapshot val))
+                (bsnap (buffer-snapshot buf))
+                (bname (buffer-name buf))
+                (bver (buffer-snapshot-version bsnap))
+                (sver (buffer-snapshot-syntax-version bsnap))
+                (nrows (display-snapshot-row-count dsnap))
+                (pt-off (editor-view-point-offset val))
+                (dpt (editor-view-point-display-point val))
+                (drow (display-point-row dpt))
+                (dcol (display-point-col dpt))
+                (sel (editor-view-selection-range val))
+                (srow (editor-view-scroll-row val))
+                (scol (editor-view-scroll-col val))
+                (gmode (editor-view-gutter-mode val))
+                (wrap? (editor-view-wrap-lines? val))
+                (cshape (editor-view-cursor-shape val))
+                (cvis? (editor-view-cursor-visible? val))
+                (nblocks (editor-view-composable-block-count val))
+                (hq (editor-view-highlight-query val)))
+           (make-description
+            'editor-view-state
+            (format #f "<editor-view-state buf=~s point=~a@(~a,~a) scroll=(~a,~a) rows=~a>"
+                    bname pt-off drow dcol srow scol nrows)
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'buffer buf)
+                          (inspect-make-slot img 'display-map dmap)
+                          (inspect-make-slot img 'display-snapshot dsnap)
+                          (inspect-make-slot img 'point-anchor (editor-view-point-anchor val))
+                          (inspect-make-slot img 'mark-anchor (editor-view-mark-anchor val))
+                          (inspect-make-slot img 'highlight-query hq))
+            #:meta `((buffer-name . ,bname)
+                     (buffer-version . ,bver)
+                     (syntax-version . ,sver)
+                     (display-rows . ,nrows)
+                     (point-offset . ,pt-off)
+                     (point-display . ,(cons drow dcol))
+                     (selection-range . ,sel)
+                     (scroll-row . ,srow)
+                     (scroll-col . ,scol)
+                     (gutter-mode . ,gmode)
+                     (wrap-lines? . ,wrap?)
+                     (cursor-shape . ,cshape)
+                     (cursor-visible? . ,cvis?)
+                     (composable-blocks . ,nblocks)))))))
+    #:priority 100)
+
+   (register-describer!
+    'guixmacs:tty-session tty-session?
+    (lambda (img val ref)
+      (without-read-observation
+       (lambda ()
+         (let* ((closed? (tty-session-closed? val))
+                (running? (tty-session-running? val))
+                (fd (tty-session-fd val))
+                (raw? (tty-session-raw-mode? val))
+                (w (tty-session-width val))
+                (h (tty-session-height val))
+                (hs (tty-session-headless val))
+                (disp? (or closed? (headless-session-disposed? hs)))
+                (fid (if disp? #f (focus-current-id (tty-session-focus-manager val))))
+                (th (tty-session-theme val))
+                (tname (ui-theme-name th))
+                (blink? (tty-session-cursor-blink-visible? val))
+                (stats (tty-session-stats val))
+                (preview (if disp?
+                             '()
+                             (map (lambda (ln) (truncate-string ln 120))
+                                  (inspect-take-up-to 24 (headless-lines hs #:trim-trailing? #t))))))
+           (make-description
+            'tty-session
+            (if closed?
+                (format #f "<tty-session ~ax~a closed>" w h)
+                (format #f "<tty-session ~ax~a fd=~a running?=~a raw?=~a frames=~a>"
+                        w h fd running? raw? (assq-ref stats 'frames-written)))
+            #:object-ref ref
+            #:slots (list (inspect-make-slot img 'headless-session hs)
+                          (inspect-make-slot img 'composition (tty-session-composition val))
+                          (inspect-make-slot img 'root (tty-session-root val))
+                          (inspect-make-slot img 'surface (tty-session-surface val))
+                          (inspect-make-slot img 'encoder (tty-session-encoder val))
+                          (inspect-make-slot img 'focus-manager (tty-session-focus-manager val))
+                          (inspect-make-slot img 'lines preview)
+                          (inspect-make-slot img 'stats stats))
+            #:meta `((running? . ,running?)
+                     (closed? . ,closed?)
+                     (fd . ,fd)
+                     (raw-mode? . ,raw?)
+                     (width . ,w)
+                     (height . ,h)
+                     (theme . ,tname)
+                     (focused-id . ,fid)
+                     (cursor-blink-visible? . ,blink?)
+                     (stats . ,stats)
+                     (preview-lines . ,preview)))))))
+    #:priority 100)
+
   (register-describer!
    'guixmacs:managed-fd managed-fd?
    (lambda (_img val ref)
@@ -2332,6 +3047,221 @@
        who
        (list (cons 'text (lambda () (display-row-text val)))
              (cons 'segments (lambda () (display-row-segments val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:snapshot-id-set))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'ids (lambda () (snapshot-id-set->list val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:state-object))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'value (lambda ()
+                            (without-read-observation
+                             (lambda ()
+                               (with-exception-handler
+                                 (lambda (_ex) "#<unreadable>")
+                                 (lambda () (state-peek val))
+                                 #:unwind? #t)))))
+             (cons 'policy (lambda () (merge-policy-name (state-object-policy val)))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:derived-state))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'value (lambda ()
+                            (without-read-observation
+                             (lambda ()
+                               (with-exception-handler
+                                 (lambda (_ex) "#<unreadable>")
+                                 (lambda () (derived-state-peek-cached val "#<uncached>"))
+                                 #:unwind? #t)))))
+             (cons 'dependencies (lambda ()
+                                   (without-read-observation
+                                    (lambda ()
+                                      (with-exception-handler
+                                        (lambda (_ex) '())
+                                        (lambda () (derived-state-cached-dependencies val))
+                                        #:unwind? #t))))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:snapshot))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'invalid-set (lambda () (snapshot-invalid-set val)))
+             (cons 'modified (lambda () (snapshot-modified val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:snapshot-apply-failure))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'conflicts (lambda () (snapshot-apply-failure-conflicts val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:frame-snapshot-observer))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'dirty-phases (lambda () (frame-observer-dirty-phases val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:slot-table))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'summary-tree (lambda ()
+                                   (without-read-observation
+                                    (lambda () (slot-table-summary-tree val))))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:change-list))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'operations (lambda ()
+                                 (without-read-observation
+                                  (lambda () (change-list->ops-summary val))))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:composition))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'root (lambda ()
+                           (without-read-observation
+                            (lambda ()
+                              (if (composition-disposed? val) #f (composition-root val))))))
+             (cons 'slot-table (lambda () (composition-slot-table val)))
+             (cons 'frame-observer (lambda () (composition-frame-observer val)))
+             (cons 'stats (lambda () (composition-stats val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:composer))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'slot-table (lambda () (composer-slot-table val)))
+             (cons 'change-list (lambda () (composer-change-list val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:recompose-scope))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'anchor (lambda () (recompose-scope-anchor val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:composition-local))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'default-thunk (lambda () (composition-local-default-thunk val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:ui-theme))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'faces (lambda () (ui-theme-face-names val)))
+             (cons 'captures (lambda () (ui-theme-capture-names val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:text-surface))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'lines (lambda () (surface->lines val #:trim-trailing? #t))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:ansi-encoder))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'color-mode (lambda () (ansi-encoder-color-mode val)))
+             (cons 'last-byte-count (lambda () (ansi-encoder-last-byte-count val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:tty-input-parser))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'state (lambda () (tty-input-parser-state val)))
+             (cons 'pending-escape? (lambda () (tty-input-pending-escape? val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:modifier))
+      (let ((cnt (modifier-element-count val)))
+        (if (exact-nonneg-int? key)
+            (if (< key cnt)
+                (ok (vector-ref (modifier-elements val) key))
+                (err (make-kernel-error who GM_EINVAL
+                                        (format #f "slot index ~a out of range [0, ~a)"
+                                                key cnt))))
+            (err (make-kernel-error who GM_ENOENT (format #f "slot ~s not found" key))))))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:modifier-element))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'props (lambda () (me-props val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:modifier-chain))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'modifier (lambda () (modifier-chain-modifier val)))
+             (cons 'nodes (lambda () (modifier-chain->list val)))
+             (cons 'owner (lambda () (modifier-chain-owner val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:layout-node))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'modifier-chain (lambda ()
+                                     (without-read-observation
+                                      (lambda () (layout-node-modifier-chain val)))))
+             (cons 'children (lambda ()
+                               (without-read-observation
+                                (lambda () (layout-node-children val)))))
+             (cons 'parent (lambda ()
+                             (without-read-observation
+                              (lambda () (layout-node-parent val)))))
+             (cons 'subcompose-state (lambda ()
+                                       (without-read-observation
+                                        (lambda () (layout-node-subcompose-state val))))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:headless-session))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'composition (lambda () (headless-composition val)))
+             (cons 'root (lambda () (headless-root val)))
+             (cons 'surface (lambda () (headless-surface val)))
+             (cons 'encoder (lambda () (headless-encoder val)))
+             (cons 'focus-manager (lambda () (headless-focus-manager val)))
+             (cons 'input-parser (lambda () (headless-input-parser val)))
+             (cons 'theme (lambda () (headless-theme val)))
+             (cons 'lines (lambda ()
+                            (without-read-observation
+                             (lambda ()
+                               (if (headless-session-disposed? val)
+                                   '()
+                                   (map (lambda (ln) (truncate-string ln 120))
+                                        (inspect-take-up-to 24 (headless-lines val #:trim-trailing? #t))))))))
+             (cons 'cursor (lambda ()
+                             (without-read-observation
+                              (lambda ()
+                                (if (headless-session-disposed? val)
+                                    #f
+                                    (headless-cursor val))))))
+             (cons 'stats (lambda () (headless-stats val))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:editor-view-state))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'buffer (lambda () (editor-view-buffer val)))
+             (cons 'display-map (lambda () (editor-view-display-map val)))
+             (cons 'display-snapshot (lambda ()
+                                       (without-read-observation
+                                        (lambda () (editor-view-display-snapshot val)))))
+             (cons 'point-anchor (lambda ()
+                                   (without-read-observation
+                                    (lambda () (editor-view-point-anchor val)))))
+             (cons 'mark-anchor (lambda ()
+                                  (without-read-observation
+                                   (lambda () (editor-view-mark-anchor val)))))
+             (cons 'highlight-query (lambda ()
+                                      (without-read-observation
+                                       (lambda () (editor-view-highlight-query val))))))
+       key))
+     ((and entry (eq? (describer-entry-name entry) 'guixmacs:tty-session))
+      (inspect-lookup-alist-slot
+       who
+       (list (cons 'headless-session (lambda () (tty-session-headless val)))
+             (cons 'composition (lambda () (tty-session-composition val)))
+             (cons 'root (lambda () (tty-session-root val)))
+             (cons 'surface (lambda () (tty-session-surface val)))
+             (cons 'encoder (lambda () (tty-session-encoder val)))
+             (cons 'focus-manager (lambda () (tty-session-focus-manager val)))
+             (cons 'lines (lambda ()
+                            (without-read-observation
+                             (lambda ()
+                               (let ((hs (tty-session-headless val)))
+                                 (if (or (tty-session-closed? val)
+                                         (headless-session-disposed? hs))
+                                     '()
+                                     (map (lambda (ln) (truncate-string ln 120))
+                                          (inspect-take-up-to 24 (headless-lines hs #:trim-trailing? #t)))))))))
+             (cons 'stats (lambda () (tty-session-stats val))))
        key))
      (entry #f)
      ((pair? val)

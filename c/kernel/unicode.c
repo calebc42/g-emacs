@@ -1138,6 +1138,196 @@ gm_utf8_wrap_line_x (SCM s_bv, SCM s_off, SCM s_len,
   return scm_from_size_t (nrows);
 }
 
+/* ============================================================================
+ * Zero-Allocation UAX #29 Cluster Scanners for TextSurface (M2C-1)
+ *   Output layout: 4 x uint32_t per cluster:
+ *     [0] start offset (bytes for utf8, chars for string, relative to slice start)
+ *     [1] length       (bytes for utf8, chars for string)
+ *     [2] display width (0, 1, or 2)
+ *     [3] single codepoint (0..0x10FFFF) or 0xFFFFFFFFU for multi-cp cluster
+ *   Returns cluster count (>= 0), or -required_u32_words (< 0) on overflow.
+ * ============================================================================ */
+
+static SCM
+gm_utf8_scan_clusters_x (SCM s_bv, SCM s_off, SCM s_len, SCM s_out_u32)
+{
+  size_t off = 0U;
+  size_t len = 0U;
+  gm_bytevector_slice_bounds (s_bv, 1, s_off, s_len, &off, &len, "gm-utf8-scan-clusters!");
+  gm_assert_mutable_bytevector (s_out_u32, 4, "gm-utf8-scan-clusters!");
+  size_t out_bytes = SCM_BYTEVECTOR_LENGTH (s_out_u32);
+  if ((out_bytes & 3U) != 0U)
+    scm_wrong_type_arg_msg ("gm-utf8-scan-clusters!", 4, s_out_u32, "u32vector");
+  size_t out_cap = out_bytes / sizeof (uint32_t);
+  if (len == 0U)
+    return scm_from_size_t (0U);
+  if (len > (size_t) UINT32_MAX)
+    scm_misc_error ("gm-utf8-scan-clusters!", "slice exceeds 32-bit offset range", SCM_EOL);
+
+  const uint8_t *bv = (const uint8_t *) SCM_BYTEVECTOR_CONTENTS (s_bv) + off;
+  uint32_t *out = (uint32_t *) SCM_BYTEVECTOR_CONTENTS (s_out_u32);
+  size_t pos = 0U;
+  size_t out_pos = 0U;
+  size_t n_clusters = 0U;
+  int overflow = 0;
+
+  while (pos < len)
+    {
+      size_t c_len = 0U;
+      uint32_t cp = utf8_decode_one (bv + pos, len - pos, &c_len);
+      uint16_t entry = gm_unicode_lookup (cp);
+      size_t cur = pos + c_len;
+      uint32_t width;
+      uint32_t cp_field;
+
+      if (cp < 0x80U && cp != 0x0DU
+          && (cur >= len || (bv[cur] < 0x80U && bv[cur] >= 0x20U && bv[cur] < 0x7FU)))
+        {
+          width = GM_UNI_WIDTH (entry);
+          cp_field = cp;
+        }
+      else
+        {
+          gm_gbreak_state_t st;
+          memset (&st, 0, sizeof (st));
+          (void) gbreak_step (&st, entry);
+          gm_cluster_acc_t acc;
+          cluster_acc_start (&acc, cp, entry);
+
+          while (cur < len)
+            {
+              size_t n_len = 0U;
+              uint32_t next_cp = utf8_decode_one (bv + cur, len - cur, &n_len);
+              uint16_t next_entry = gm_unicode_lookup (next_cp);
+              uint8_t prev_ep_state = st.ep_state;
+              if (gbreak_step (&st, next_entry))
+                break;
+              cluster_acc_add (&acc, next_cp, next_entry, prev_ep_state);
+              cur += n_len;
+            }
+          gm_cluster_metrics_t cm = cluster_acc_finish (&acc);
+          width = cm.width;
+          cp_field = (acc.cp_count == 1U) ? cp : 0xFFFFFFFFU;
+        }
+
+      if (!overflow && out_pos + 4U <= out_cap)
+        {
+          out[out_pos + 0U] = (uint32_t) pos;
+          out[out_pos + 1U] = (uint32_t) (cur - pos);
+          out[out_pos + 2U] = width;
+          out[out_pos + 3U] = cp_field;
+        }
+      else
+        {
+          overflow = 1;
+        }
+      out_pos += 4U;
+      n_clusters++;
+      pos = cur;
+    }
+
+  scm_remember_upto_here_2 (s_bv, s_out_u32);
+  if (overflow)
+    return scm_from_int64 (-(int64_t) out_pos);
+  return scm_from_size_t (n_clusters);
+}
+
+static SCM
+gm_string_scan_clusters_x (SCM s_str, SCM s_start, SCM s_end, SCM s_out_u32)
+{
+  if (!scm_is_string (s_str))
+    scm_wrong_type_arg ("gm-string-scan-clusters!", 1, s_str);
+  size_t slen = scm_c_string_length (s_str);
+  size_t start = scm_to_size_t (s_start);
+  size_t end = scm_to_size_t (s_end);
+  if (start > slen || end > slen || start > end)
+    scm_out_of_range ("gm-string-scan-clusters!", s_end);
+  gm_assert_mutable_bytevector (s_out_u32, 4, "gm-string-scan-clusters!");
+  size_t out_bytes = SCM_BYTEVECTOR_LENGTH (s_out_u32);
+  if ((out_bytes & 3U) != 0U)
+    scm_wrong_type_arg_msg ("gm-string-scan-clusters!", 4, s_out_u32, "u32vector");
+  size_t out_cap = out_bytes / sizeof (uint32_t);
+  if (start == end)
+    return scm_from_size_t (0U);
+  if ((end - start) > (size_t) UINT32_MAX)
+    scm_misc_error ("gm-string-scan-clusters!", "slice exceeds 32-bit offset range", SCM_EOL);
+
+  uint32_t *out = (uint32_t *) SCM_BYTEVECTOR_CONTENTS (s_out_u32);
+  size_t pos = start;
+  size_t out_pos = 0U;
+  size_t n_clusters = 0U;
+  int overflow = 0;
+
+  while (pos < end)
+    {
+      uint32_t cp = (uint32_t) SCM_CHAR (scm_c_string_ref (s_str, pos));
+      uint16_t entry = gm_unicode_lookup (cp);
+      size_t cur = pos + 1U;
+      uint32_t width;
+      uint32_t cp_field;
+
+      if (cp < 0x80U && cp != 0x0DU && cur < end)
+        {
+          uint32_t next_cp = (uint32_t) SCM_CHAR (scm_c_string_ref (s_str, cur));
+          if (next_cp < 0x80U && next_cp >= 0x20U && next_cp < 0x7FU)
+            {
+              width = GM_UNI_WIDTH (entry);
+              cp_field = cp;
+              goto emit_sc;
+            }
+        }
+      if (cp < 0x80U && cp != 0x0DU && cur >= end)
+        {
+          width = GM_UNI_WIDTH (entry);
+          cp_field = cp;
+          goto emit_sc;
+        }
+
+      {
+        gm_gbreak_state_t st;
+        memset (&st, 0, sizeof (st));
+        (void) gbreak_step (&st, entry);
+        gm_cluster_acc_t acc;
+        cluster_acc_start (&acc, cp, entry);
+
+        while (cur < end)
+          {
+            uint32_t next_cp = (uint32_t) SCM_CHAR (scm_c_string_ref (s_str, cur));
+            uint16_t next_entry = gm_unicode_lookup (next_cp);
+            uint8_t prev_ep_state = st.ep_state;
+            if (gbreak_step (&st, next_entry))
+              break;
+            cluster_acc_add (&acc, next_cp, next_entry, prev_ep_state);
+            cur++;
+          }
+        gm_cluster_metrics_t cm = cluster_acc_finish (&acc);
+        width = cm.width;
+        cp_field = (acc.cp_count == 1U) ? cp : 0xFFFFFFFFU;
+      }
+
+    emit_sc:
+      if (!overflow && out_pos + 4U <= out_cap)
+        {
+          out[out_pos + 0U] = (uint32_t) (pos - start);
+          out[out_pos + 1U] = (uint32_t) (cur - pos);
+          out[out_pos + 2U] = width;
+          out[out_pos + 3U] = cp_field;
+        }
+      else
+        {
+          overflow = 1;
+        }
+      out_pos += 4U;
+      n_clusters++;
+      pos = cur;
+    }
+
+  scm_remember_upto_here_2 (s_str, s_out_u32);
+  if (overflow)
+    return scm_from_int64 (-(int64_t) out_pos);
+  return scm_from_size_t (n_clusters);
+}
+
 void
 gm_init_unicode (void)
 {
@@ -1149,6 +1339,8 @@ gm_init_unicode (void)
   GM_DEF_GSUBR ("gm-string-first-non-ws-end", 1, 0, 0, gm_string_first_non_ws_end);
   GM_DEF_GSUBR ("gm-string-align-breaks", 2, 0, 0, gm_string_align_breaks);
   GM_DEF_GSUBR ("gm-bv-find-byte", 4, 0, 0, gm_bv_find_byte);
+  GM_DEF_GSUBR ("gm-utf8-scan-clusters!", 4, 0, 0, gm_utf8_scan_clusters_x);
+  GM_DEF_GSUBR ("gm-string-scan-clusters!", 4, 0, 0, gm_string_scan_clusters_x);
   scm_c_define_gsubr ("gm-utf8-wrap-line!", 8, 0, 0,
                       gm_subr ((gm_fn_t) gm_utf8_wrap_line_x));
 }
